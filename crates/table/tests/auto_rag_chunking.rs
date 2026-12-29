@@ -127,6 +127,8 @@ fn deterministic_index_and_retrieval() {
         assert_eq!(run(None).unwrap().compacted_vectors, count);
     };
     compact(&eng, 1, 2);
+    let sealed = eng.seal_cold_vector_lists(TableId(7), "vec", None).unwrap();
+    assert!(sealed.sealed_lists > 0);
     let get_t = |t, k: &str, i| {
         let j = format!(
             r#"{{"table_id":{t},"key":{{"pk":{{"String":"{k}"}},"sk":{{"String":"{}"}}}},"consistent_read":true,"projection_expr":null,"expr_attr_names":{{}}}}"#,

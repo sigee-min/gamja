@@ -1,5 +1,6 @@
+use crate::test_slab;
 use bytes::Bytes;
-use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort};
+use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabPort};
 use model::{Error, Result, cdc::Sketch};
 use parking_lot::Mutex;
 use std::{
@@ -22,6 +23,7 @@ struct SlabState {
 #[derive(Default)]
 pub struct ContentSlab {
     pub before_read: super::Fault,
+    pins: crate::TestPins,
     every_attempt: bool,
     next_id: AtomicU64,
     state: Mutex<SlabState>,
@@ -59,6 +61,7 @@ impl ContentSlab {
 }
 
 impl SlabPort for ContentSlab {
+    crate::test_slab_acquisitions!();
     fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
         let cid = ContentId::from_bytes(raw);
         let mut g = self.state.lock();
@@ -69,9 +72,7 @@ impl SlabPort for ContentSlab {
             .or_insert_with(|| (1, Bytes::copy_from_slice(raw)));
         Ok(ExtentPtr {
             content_id: cid,
-            slab_id: SlabId(
-                self.next_id.fetch_add(1, Ordering::Relaxed) + u64::from(!self.every_attempt),
-            ),
+            slab_id: test_slab(self.next_id.fetch_add(1, Ordering::Relaxed) + 1),
             byte_offset: 0,
             stored_len: raw.len() as u32,
             raw_len: raw.len() as u32,

@@ -357,13 +357,13 @@ pub struct AdminOpReply {
     pub payload_json: Option<String>,
 }
 
-/// Emergency break-glass sub-quorum manual recovery request (`POST /v1/ctrl/admin/force-recover`).
+/// Emergency quorum manual recovery request (`POST /v1/ctrl/admin/force-recover`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForceRecoverRequest {
     pub group_id: ReplicaGroupId,
     pub target_replica: ReplicaId,
-    pub confirm_subquorum_recovery: bool,
+    pub confirm_recovery: bool,
     #[serde(default)]
     pub actor: String,
     #[serde(default)]
@@ -374,9 +374,9 @@ impl ForceRecoverRequest {
     pub fn validate(&self) -> Result<()> {
         self.group_id.validate()?;
         self.target_replica.validate()?;
-        if !self.confirm_subquorum_recovery {
+        if !self.confirm_recovery {
             return Err(Error::InvalidArgument(
-                "force-recover requires confirm_subquorum_recovery = true".into(),
+                "force-recover requires confirm_recovery = true".into(),
             ));
         }
         if self.actor.len() > MAX_AUDIT_FIELD_BYTES || self.reason.len() > MAX_AUDIT_DETAIL_BYTES {
@@ -388,7 +388,7 @@ impl ForceRecoverRequest {
     }
 }
 
-/// Outcome of an audited emergency break-glass sub-quorum recovery (`POST /v1/ctrl/admin/force-recover`).
+/// Outcome of an audited emergency quorum recovery (`POST /v1/ctrl/admin/force-recover`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForceRecoverReply {

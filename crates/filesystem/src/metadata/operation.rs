@@ -3,11 +3,8 @@ use super::format::*;
 use ::model::*;
 use contracts::MetadataPort;
 use contracts::branch_cow::HistoryChangeKind;
+use contracts::storage::Transaction as _;
 impl MetadataPort for MetadataStore {
-    fn decision_outbox(&self) -> &dyn contracts::DecisionOutbox {
-        self
-    }
-
     fn begin_upload(&self, request: &UploadRequest) -> Result<()> {
         request.validate()?;
         let key = operation_key(request.dataset_id, request.operation_id);
@@ -26,11 +23,9 @@ impl MetadataPort for MetadataStore {
                 if matches!(record.outcome, Outcome::Aborted) {
                     return Err(Error::conflict("operation was already aborted"));
                 }
-                super::outbox::admit_upload(&self.outbox_len, &transaction, request)?;
                 return Ok(());
             }
-            super::outbox::admit_upload(&self.outbox_len, &transaction, request)?;
-            let bytes = OperationRecord::pending(request.clone()).encode()?;
+            let bytes = OperationRecord::pending(request.clone(), &transaction)?.encode()?;
             table.insert(key.as_slice(), bytes.as_slice())?;
         }
         transaction.commit()
@@ -60,13 +55,12 @@ impl MetadataPort for MetadataStore {
             };
             if !matches!(record.outcome, Outcome::Pending) {
                 let decision = record.decision()?;
-                super::outbox::enqueue(&self.outbox_len, &transaction, &record)?;
-                drop(table);
-                transaction.commit()?;
                 return Ok(decision);
             }
             record.outcome = Outcome::Aborted;
-            super::outbox::enqueue(&self.outbox_len, &transaction, &record)?;
+            if let Some(roots) = &self.allocator {
+                roots.cancel(&transaction, dataset, operation)?;
+            }
             let bytes = record.encode()?;
             table.insert(key.as_slice(), bytes.as_slice())?;
             decision = record.decision()?;
@@ -102,8 +96,7 @@ impl MetadataPort for MetadataStore {
 pub(crate) enum PreconditionRejectionPolicy {
     /// Leave the operation `Pending` on namespace precondition/generation conflict.
     KeepPending,
-    /// Atomically transition the `Pending` operation to `Aborted` and enqueue the
-    /// terminal decision in the outbox before returning the rejection error.
+    /// Atomically transition the `Pending` operation to `Aborted` and cancel its reference before returning the rejection error.
     AbortPending,
 }
 
@@ -124,7 +117,8 @@ pub(crate) struct CommitRecordParams<'a> {
 fn check_namespace_precondition(
     current: Option<&CommittedObject>,
     condition: ObjectCondition,
-    expected_generation: u64,
+    record: &OperationRecord,
+    deleted: u64,
 ) -> Result<u64> {
     match condition {
         ObjectCondition::Any => {}
@@ -141,10 +135,11 @@ fn check_namespace_precondition(
         }
     }
     let current_generation = current.map_or(0, |object| object.generation);
-    if current_generation != expected_generation {
+    if current_generation != record.request.expected_generation || deleted != record.deleted {
         return Err(Error::conflict("namespace generation changed"));
     }
     current_generation
+        .max(deleted)
         .checked_add(1)
         .ok_or_else(|| Error::conflict("namespace generation exhausted"))
 }
@@ -198,7 +193,7 @@ impl MetadataStore {
     ///
     /// When `policy` is [`PreconditionRejectionPolicy::AbortPending`], a definitive namespace
     /// precondition or generation conflict transitions the `Pending` operation to `Aborted`
-    /// and enqueues the terminal decision inside `transaction`, returning
+    /// and cancels the prepared reference inside `transaction`, returning
     /// [`CommitRecordOutcome::Rejected`] so the caller commits that terminal transition before
     /// surfacing the conflict.
     pub(crate) fn commit_object_record_in(
@@ -240,7 +235,6 @@ impl MetadataStore {
                     ));
                 }
                 let object = record.committed_object()?;
-                super::outbox::enqueue(&self.outbox_len, transaction, &record)?;
                 return Ok(CommitRecordOutcome::Committed(ObjectCommit::replayed(
                     object,
                 )));
@@ -282,14 +276,17 @@ impl MetadataStore {
         let generation = match check_namespace_precondition(
             current.as_ref(),
             condition,
-            request.expected_generation,
+            &record,
+            deleted_in(transaction, &namespace_key)?,
         ) {
             Ok(generation) => generation,
             Err(rejection @ Error::Conflict(_))
                 if policy == PreconditionRejectionPolicy::AbortPending =>
             {
                 record.outcome = Outcome::Aborted;
-                super::outbox::enqueue(&self.outbox_len, transaction, &record)?;
+                if let Some(roots) = &self.allocator {
+                    roots.cancel(transaction, request.dataset_id, request.operation_id)?;
+                }
                 let bytes = record.encode()?;
                 operations.insert(key.as_slice(), bytes.as_slice())?;
                 return Ok(CommitRecordOutcome::Rejected(rejection));
@@ -302,7 +299,9 @@ impl MetadataStore {
             receipt: receipt.clone(),
         };
         record.application_metadata = metadata.to_vec();
-        super::outbox::enqueue(&self.outbox_len, transaction, &record)?;
+        if let Some(references) = &self.allocator {
+            references.publish(transaction, receipt)?;
+        }
         let bytes = record.encode()?;
         objects.insert(namespace_key.as_slice(), bytes.as_slice())?;
         operations.insert(key.as_slice(), bytes.as_slice())?;
@@ -310,8 +309,7 @@ impl MetadataStore {
         if let Some(pre) = preimage {
             self.stage_cow_preimages(transaction, &[pre])?;
         }
-        let delta = contracts::ops::signed_usage_delta(receipt.logical_bytes, prev_size);
-        self.stage_dataset_bytes_delta(transaction, request.dataset_id, delta)?;
+        transaction.replace_usage(request.dataset_id, prev_size, receipt.logical_bytes)?;
         record
             .committed_object()
             .map(ObjectCommit::applied)

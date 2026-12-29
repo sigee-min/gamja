@@ -5,12 +5,12 @@ use contracts::{
     agent::*,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     branch_rpc::*,
-    controller::{VoteReply, VoteRequest},
     events::{LiveEventsRpcReq, LiveEventsRpcResp},
     files::*,
     replication::*,
+    replication::{Ballot, BallotReply},
     routing::{OwnerEpoch, ShardId},
-    slab::{SlabId, SlabShardIo},
+    slab::{SlabRef, SlabShardIo},
     table::{
         AttributeValue, BranchTableRpcReq, BranchTableRpcResp, Item, PartitionDirectoryPort,
         PartitionDirectorySnapshot, PartitionRange, PutItemReq, PutItemResp, ReturnValues, TableId,
@@ -18,6 +18,7 @@ use contracts::{
         platform_specs::{S3_NOTIFICATIONS_TABLE, s3_notifications_spec},
     },
 };
+use contracts_test_support::test_slab;
 use model::{DatasetId, Error, ErrorKind, ObjectCondition, Result, io::Class};
 use nfs::remote::RemoteExports;
 use pki::{PeerRole, peer_principal, peer_writer_identity};
@@ -126,10 +127,7 @@ impl MockAdmin {
                         sealed_segments_total: 3,
                         ..Default::default()
                     },
-                    orphan_gc: OrphanShardGcStats {
-                        pending_deletes: 2,
-                        ..Default::default()
-                    },
+                    left_behind_shards: 2,
                 }),
                 activity: StoreActivity {
                     transactions: 1,
@@ -198,7 +196,7 @@ impl AgentAdmin for MockAdmin {
     fn promote_term(&self, r: PromoteTermRequest) -> Result<PromoteTermReply> {
         r.validate()?;
         Ok(PromoteTermReply {
-            term: r.new_term,
+            term: AuthorityTerm(2),
             leader: ReplicaId(id16(1)),
             durable_order: 120,
         })
@@ -893,7 +891,7 @@ fn loopback_bearer_auth_and_prometheus_metrics_health_endpoints() -> Result<()> 
         "gamja_disk_bytes{kind=\"capacity\"}",
         "gamja_memory_bytes{kind=\"budget\"}",
         "gamja_ec_auto_sealed_segments_total 3",
-        "gamja_ec_orphan_pending_deletes 2",
+        "gamja_ec_left_behind_shards 2",
         "gamja_rpc_requests_total{route=\"agent_read\",status=\"ok\"} 1",
         "gamja_rpc_requests_total{route=\"agent_read\",status=\"unauthorized\"} 1",
     ] {
@@ -1074,10 +1072,10 @@ impl Latch {
         assert!(!self.1.lock().unwrap().recv().unwrap(), "latched");
         Err(Error::NotFound)
     }
-    /// Slab 1 waits at the latch, slab 0 succeeds, slab `n` is uncertain with `n` detail bytes.
-    fn slab<T>(&self, slab: SlabId, done: T) -> Result<T> {
-        match slab.0 {
-            0 => Ok(done),
+    /// Slab 1 waits at the latch, slab 3 succeeds, slab `n` is uncertain with `n` detail bytes.
+    fn slab<T>(&self, slab: SlabRef, done: T) -> Result<T> {
+        match slab.slot.0 {
+            3 => Ok(done),
             1 => self.hold(),
             n => Err(Error::OutcomeUnknown("u".repeat(n as usize).into())),
         }
@@ -1103,7 +1101,7 @@ impl SlabShardIo for Latch {
     fn append_stripe(
         &self,
         _: ReplicaId,
-        s: SlabId,
+        s: SlabRef,
         _: u8,
         _: &[u8],
         _: &[u8],
@@ -1111,23 +1109,23 @@ impl SlabShardIo for Latch {
     ) -> Result<u64> {
         self.slab(s, 0)
     }
-    fn read_range(&self, _: ReplicaId, s: SlabId, _: u8, at: u64, len: usize) -> Result<Vec<u8>> {
+    fn read_range(&self, _: ReplicaId, s: SlabRef, _: u8, at: u64, len: usize) -> Result<Vec<u8>> {
         self.slab(s, vec![7; len + at as usize]) // The offset pads a success past its bound.
     }
-    fn repair_range(&self, _: ReplicaId, s: SlabId, _: u8, _: u64, _: &[u8]) -> Result<()> {
-        self.slab(s, ())
-    }
-    fn delete_shard(&self, _: ReplicaId, s: SlabId, _: u8) -> Result<()> {
+    fn repair_range(&self, _: ReplicaId, s: SlabRef, _: u8, _: u64, _: &[u8]) -> Result<()> {
         self.slab(s, ())
     }
 }
 impl SlabRpcHandler for Latch {
-    fn describe_slab(&self, _: ReplicaId, _: SlabId) -> Result<Vec<u8>> {
+    fn describe_slab(&self, _: ReplicaId, _: SlabRef) -> Result<Vec<u8>> {
         self.hold()
     }
 }
 
 impl QuorumReplica for Latch {
+    fn owner(&self, replica: ReplicaId) -> Option<&str> {
+        (replica == ReplicaId(id16(2))).then_some("a")
+    }
     fn replica_id(&self) -> ReplicaId {
         ReplicaId(id16(1))
     }
@@ -1137,7 +1135,7 @@ impl QuorumReplica for Latch {
     fn read_fence(&self, _: ReadFenceRequest) -> Result<ReadFenceReply> {
         self.hold()
     }
-    fn request_vote(&self, _: VoteRequest) -> Result<VoteReply> {
+    fn ballot(&self, _: Ballot) -> Result<BallotReply> {
         self.hold()
     }
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
@@ -1145,6 +1143,7 @@ impl QuorumReplica for Latch {
             .or_else(|error| (request.after_order > 0).then_some(()).ok_or(error))?; // Cursor 0 fails; others get over 256 KiB.
         let payload = bytes::Bytes::from(vec![7; 1 << 20]);
         Ok(FetchLogReply {
+            source_store: [1; 16],
             term: request.min_term,
             leader_commit: 1,
             earliest_retained_order: 1,
@@ -1193,12 +1192,21 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
     let server = cert.serve(cfg, services)?;
     let (addr, metrics) = (server.address(), server.rpc_metrics());
     let (ca, crt, key) = (&cert.ca_pem, &cert.cert_pem, &cert.key_pem);
+    assert!(matches!(
+        DirectPeerPool::new_plaintext().replication_client(
+            ReplicaId(id16(1)),
+            addr,
+            Duration::from_secs(1)
+        ),
+        Err(Error::Unauthorized)
+    ));
     let direct = DirectPeerPool::new_mtls(ca, crt, key)?;
     let (short, long) = (Duration::from_millis(300), Duration::from_secs(10));
     let poll = serde_json::from_str(r#"{"account":"a","namespace":"n","limit":1}"#).unwrap();
     let fetch = |addr, wait, after_order| {
         let client = direct.replication_client(ReplicaId(id16(1)), addr, wait)?;
         client.fetch_log(FetchLogRequest {
+            requester_store: [1; 16],
             group: ReplicaGroupId(id16(9)),
             requester: ReplicaId(id16(2)),
             min_term: AuthorityTerm(1),
@@ -1215,7 +1223,7 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
             .map(drop),
         "slab" => direct
             .slab_client(addr, wait)?
-            .describe_slab(ReplicaId(id16(1)), SlabId(1))
+            .describe_slab(ReplicaId(id16(1)), test_slab(1))
             .map(drop),
         _ => {
             let mut config = AgentPoolConfig::mtls(ca, crt, key)?;
@@ -1341,26 +1349,26 @@ fn slab_reply_ceiling_follows_the_status() -> Result<()> {
         data: b"d",
     };
     // A short detail and one the server cuts to the largest it encodes.
-    for (slab, detail) in [(SlabId(28), 28), (SlabId(4096), 2048)] {
+    for (slab, detail) in [(test_slab(28), 28), (test_slab(4096), 2048)] {
         for got in [
             slabs.read_range(replica, slab, 0, 0, 1).map(drop),
             slabs.append_batch(&[item(slab)]).map(drop),
             slabs.append_batch(&[item(slab), item(slab)]).map(drop),
             slabs.repair_range(replica, slab, 0, 0, b"d"),
-            slabs.delete_shard(replica, slab, 0),
         ] {
             let error = got.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::OutcomeUnknown, "{error}");
             assert_eq!(error.message(), Some("u".repeat(detail).as_str()));
         }
     }
-    let (ok, over) = (SlabId(0), Some("RPC reply exceeds limit"));
+    let (ok, over) = (test_slab(3), Some("RPC reply exceeds limit"));
     let error = slabs.read_range(replica, ok, 0, 1, 16).unwrap_err();
     assert_eq!(error.message(), over);
     assert_eq!(slabs.read_range(replica, ok, 0, 0, 16)?, [7; 16]);
     assert_eq!(slabs.append_batch(&[item(ok), item(ok)])?, [0, 0]);
     let cut = client(relay([server.address(); 2], 1024)?.0)?;
-    let error = cut.delete_shard(replica, SlabId(4096), 0).unwrap_err();
+    let error = cut.repair_range(replica, test_slab(4096), 0, 0, b"d");
+    let error = error.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::OutcomeUnknown, "{error}");
     // Replies the server never writes. An unfinished one is answered only by a bounded reader.
     let ln = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -1382,7 +1390,7 @@ fn slab_reply_ceiling_follows_the_status() -> Result<()> {
                 frame[10..14].copy_from_slice(&(reply.len() as u32).to_be_bytes());
                 stream.write_all(&[&frame[..], &reply].concat()).unwrap();
             });
-            peer.delete_shard(replica, SlabId(2), 0)
+            peer.repair_range(replica, test_slab(2), 0, 0, b"d")
         });
         assert_eq!(got.as_ref().err().and_then(Error::message), want);
     }

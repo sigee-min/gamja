@@ -27,9 +27,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
 };
-use transport::{
-    PreboundListener, bootstrap::agents_to_endpoints_with_groups, control::GroupPromotionResult,
-};
+use transport::{PreboundListener, bootstrap::agents_to_endpoints_with_groups};
 
 /// Deterministic directed TCP relay matrix simulating arbitrary asymmetric partitions
 /// between 3 real mTLS `ControllerNode`s without needing root privileges or firewall rules.
@@ -462,6 +460,15 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
         })?;
     }
 
+    let group_row = |leader, term| {
+        let mut row = mk_group(grp, leader, vec![r_stale, r_new, r_fol]);
+        row.term = AuthorityTerm(term);
+        Cmd::UpsertReplicaGroup {
+            record: Box::new(row),
+        }
+    };
+    c.propose_ok(group_row(r_stale, 1))?;
+
     let ephemeral = c.node().ephemeral();
     ephemeral.on_become_leader(expired_ts);
     let wait_rt = tokio::runtime::Builder::new_current_thread()
@@ -488,33 +495,12 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
         .unwrap();
     assert!(
         stale1.node_state == NodeState::Fenced
-            && g1.term == AuthorityTerm(2)
+            && g1.term == AuthorityTerm(1)
             && !g1.sub_quorum_fail_closed
     );
 
-    c.propose_ok(Cmd::RecordPromotionAudit(Box::new(
-        gamja_controller::store::RecordPromotionAuditCmd {
-            epoch: 2,
-            promotions: vec![GroupPromotionResult {
-                group_id: grp,
-                new_leader: r_new,
-                term: AuthorityTerm(2),
-                durable_order: 10,
-                surviving_members: vec![r_new, r_fol],
-            }],
-            reported_at_ms: now_ms(),
-            audit: AuditInput {
-                timestamp_ms: now_ms(),
-                actor: "writer-new".into(),
-                actor_role: PeerRole::Agent,
-                action: "promotion_audit".into(),
-                target: "epoch:2".into(),
-                confirmation_digest: None,
-                outcome: "ok".into(),
-                detail: "promoted writer-new after expired lease fence".into(),
-            },
-        },
-    )))?;
+    // The epoch names no winner; the elected leader's group row does.
+    c.propose_ok(group_row(r_new, 2))?;
 
     let stale_peer = api.peer(PeerRole::Agent, "writer-stale");
     let send_stale_hb = |role, term| {
@@ -638,7 +624,6 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
             c.propose_ok(Cmd::AdminAuditAndState {
                 audit: Box::new(audit),
                 agent_state_update: Some((r_stale, st)),
-                group_update: None,
             })?;
         }
         if bump {

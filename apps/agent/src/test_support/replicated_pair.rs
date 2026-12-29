@@ -32,6 +32,7 @@ pub fn gid(n: u8) -> ReplicaGroupId {
 }
 
 pub struct TestAgentPki {
+    ca: CaAuthority,
     _dir: tempfile::TempDir,
     tls_dir: std::path::PathBuf,
     ca_pem: Vec<u8>,
@@ -49,6 +50,23 @@ pub struct TestAgentPki {
 }
 
 impl TestAgentPki {
+    pub fn leaf(&self, role: PeerRole, node: &str) -> (Vec<u8>, Vec<u8>) {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(100);
+        sign_leaf(
+            &self.ca,
+            now_secs(),
+            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            role,
+            node,
+        )
+        .unwrap()
+    }
+    pub fn node_dir(&self, root: &Path, node: &str) -> std::path::PathBuf {
+        let (cert, key) = self.leaf(PeerRole::Agent, node);
+        let dir = root.join("node-pki");
+        write_pki_files_atomic(&dir, &self.ca_pem, &cert, &key).unwrap();
+        dir
+    }
     pub fn tls_dir(&self) -> &Path {
         &self.tls_dir
     }
@@ -72,6 +90,15 @@ impl TestAgentPki {
             &self.ca_pem,
             &self.console_cert,
             &self.console_key,
+        )
+    }
+
+    pub fn s3_catalog(&self, addr: SocketAddr) -> Result<CatalogClient> {
+        CatalogClient::with_tls(
+            ClientConfig::mtls(addr),
+            &self.ca_pem,
+            &self.s3_cert,
+            &self.s3_key,
         )
     }
 
@@ -113,11 +140,7 @@ impl TestAgentPki {
     }
 
     pub fn platform_table(&self, addr: SocketAddr) -> Result<TableClient> {
-        Ok(
-            transport::DirectPeerPool::new_mtls(&self.ca_pem, &self.ctrl_cert, &self.ctrl_key)?
-                .table_client(addr, Duration::from_secs(30))?
-                .with_platform(),
-        )
+        Ok(self.table(addr)?.with_platform())
     }
 
     pub fn block(&self, addr: SocketAddr) -> Result<transport::BlockClient> {
@@ -178,6 +201,7 @@ pub fn test_pki() -> &'static TestAgentPki {
             nfs_key,
             csi_cert,
             csi_key,
+            ca,
         }
     })
 }
@@ -245,7 +269,7 @@ pub fn attach_repl(cfg: &mut AgentConfig, spec: ReplSpec<'_>) {
     cfg.identity.replica_id = Some(rid(spec.replica_id));
     let catchup_dir = spec.root.join("clog");
     let repl_toml = format!(
-        "replica_id=\"{}\"\ngroup_id=\"{}\"\nrole={:?}\nterm=1\ncatchup_directory={:?}\nmax_catchup_bytes=16777216\nrpc_timeout_ms=1000\n[reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n[[peers]]\nreplica_id=\"{}\"\nnode={:?}\nrack={:?}\naddress={:?}\nquorum=true\n",
+        "replica_id=\"{}\"\ngroup_id=\"{}\"\nrole={:?}\ncatchup_directory={:?}\nmax_catchup_bytes=16777216\nrpc_timeout_ms=1000\n[reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n[[peers]]\nreplica_id=\"{}\"\nnode={:?}\nrack={:?}\naddress={:?}\nquorum=true\n",
         rid(spec.replica_id).to_hex(),
         gid(spec.group_id).to_hex(),
         spec.role,
@@ -281,28 +305,21 @@ impl K4ReplicatedAgentPair {
 
     pub fn start_with_members(tag: &str, group_id: u8, members: [u8; 2]) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let mut pair = Self::start_in_with_members(dir.path(), tag, group_id, 1, false, members)?;
+        let mut pair = Self::start_in_with_members(dir.path(), tag, group_id, false, members)?;
         pair._dir = Some(dir);
         Ok(pair)
     }
 
     /// The caller keeps both replica directories alive across process exits.
     /// Promotion changes roles while replica IDs, racks and data paths stay fixed.
-    pub fn start_in(
-        root: &Path,
-        tag: &str,
-        group_id: u8,
-        term: u64,
-        promote_follower: bool,
-    ) -> Result<Self> {
-        Self::start_in_with_members(root, tag, group_id, term, promote_follower, [1, 2])
+    pub fn start_in(root: &Path, tag: &str, group_id: u8, promote_follower: bool) -> Result<Self> {
+        Self::start_in_with_members(root, tag, group_id, promote_follower, [1, 2])
     }
 
     fn start_in_with_members(
         root: &Path,
         tag: &str,
         group_id: u8,
-        term: u64,
         promote_follower: bool,
         members: [u8; 2],
     ) -> Result<Self> {
@@ -310,13 +327,9 @@ impl K4ReplicatedAgentPair {
             root,
             tag,
             group_id,
-            term,
             promote_follower,
             members,
-            (
-                test_pki().tls_dir(),
-                std::sync::Arc::new(model::time::SystemClock),
-            ),
+            (None, std::sync::Arc::new(model::time::SystemClock)),
         )
     }
 
@@ -324,52 +337,43 @@ impl K4ReplicatedAgentPair {
         root: &Path,
         tag: &str,
         group_id: u8,
-        term: u64,
         promote_follower: bool,
-        [first, second]: [u8; 2],
-        (tls, clock): (&Path, std::sync::Arc<dyn model::time::Clock>),
+        members: [u8; 2],
+        (tls, clock): (
+            Option<[std::path::PathBuf; 2]>,
+            std::sync::Arc<dyn model::time::Clock>,
+        ),
     ) -> Result<Self> {
-        let mut listeners = bind_ephemeral_listeners(2).into_iter();
-        let p_listener = listeners.next().unwrap();
-        let f_listener = listeners.next().unwrap();
+        let [p_listener, f_listener]: [_; 2] = bind_ephemeral_listeners(2).try_into().ok().unwrap();
         let (p_addr, f_addr) = (p_listener.addr(), f_listener.addr());
 
-        let p_root = root.join("primary");
-        let p_name = format!("{tag}-primary");
-        let f_name = format!("{tag}-follower");
-        let mut p_cfg = k4_agent_cfg(&p_name, "rack-a", &p_root.join("data"), p_addr, false, 32);
-        attach_repl(
-            &mut p_cfg,
-            ReplSpec {
-                role: "primary",
-                replica_id: first,
-                group_id,
-                peer_id: second,
-                peer_node: &f_name,
-                peer_rack: "rack-b",
-                peer_addr: f_addr,
-                root: &p_root,
-            },
-        );
-
-        let f_root = root.join("follower");
-        let mut f_cfg = k4_agent_cfg(&f_name, "rack-b", &f_root.join("data"), f_addr, false, 32);
-        attach_repl(
-            &mut f_cfg,
-            ReplSpec {
-                role: "follower",
-                replica_id: second,
-                group_id,
-                peer_id: first,
-                peer_node: &p_name,
-                peer_rack: "rack-a",
-                peer_addr: p_addr,
-                root: &f_root,
-            },
-        );
-        for cfg in [&mut p_cfg, &mut f_cfg] {
-            cfg.security.tls_dir = Some(tls.to_owned());
-        }
+        let names = [format!("{tag}-primary"), format!("{tag}-follower")];
+        let racks = ["rack-a", "rack-b"];
+        let addrs = [p_addr, f_addr];
+        let [p_cfg, f_cfg] = [0, 1].map(|i| {
+            let role = ["primary", "follower"][i];
+            let root = root.join(role);
+            let mut cfg =
+                k4_agent_cfg(&names[i], racks[i], &root.join("data"), addrs[i], false, 32);
+            cfg.security.tls_dir = Some(tls.as_ref().map_or_else(
+                || test_pki().node_dir(&root, &names[i]),
+                |paths| paths[i].clone(),
+            ));
+            attach_repl(
+                &mut cfg,
+                ReplSpec {
+                    role,
+                    replica_id: members[i],
+                    group_id,
+                    peer_id: members[1 - i],
+                    peer_node: &names[1 - i],
+                    peer_rack: racks[1 - i],
+                    peer_addr: addrs[1 - i],
+                    root: &root,
+                },
+            );
+            cfg
+        });
         let mut pair = Self {
             clock,
             _dir: None,
@@ -378,7 +382,7 @@ impl K4ReplicatedAgentPair {
             primary: None,
             follower: None,
         };
-        pair.launch(p_listener, f_listener, term, promote_follower, true)?;
+        pair.launch(p_listener, f_listener, promote_follower)?;
         Ok(pair)
     }
 
@@ -390,40 +394,95 @@ impl K4ReplicatedAgentPair {
         self.follower.as_ref().expect("follower node running")
     }
 
-    /// Boot an empty replacement and let normal startup catch-up hydrate its lanes.
+    /// Both old voters stay up through the joint decision.
     pub fn replace_follower(&mut self, id: u8, root: &Path) -> Result<()> {
-        self.follower_cfg.datasets.devices = vec![root.join("data")];
-        super::create_storage_images(&self.follower_cfg, 64 << 20)?;
-        self.follower_cfg.identity.replica_id = Some(rid(id));
-        let follower = self.follower_cfg.replication.as_mut().unwrap();
-        follower.replica_id = rid(id);
-        follower.catchup_directory = root.join("clog");
-        self.primary_cfg.replication.as_mut().unwrap().peers[0].replica_id = rid(id);
-        self.restart_with_order(false, false)
+        use crate::config::MembershipChange;
+        self.stop()?;
+        let [primary, old, incoming]: [_; 3] = bind_ephemeral_listeners(3).try_into().ok().unwrap();
+        let mut next = self.follower_cfg.clone();
+        next.identity.node_id = format!("learner-{id}");
+        next.identity.rack = format!("rack-{id}");
+        next.security.tls_dir = Some(test_pki().node_dir(root, &next.identity.node_id));
+        next.identity.replica_id = Some(rid(id));
+        next.datasets.devices = vec![root.join("data")];
+        next.network.rpc_bind = incoming.addr();
+        let member = next.replication.as_mut().unwrap();
+        let change = Some(MembershipChange::Replace {
+            retiring: member.replica_id,
+            learner: rid(id),
+        });
+        member.replica_id = rid(id);
+        member.catchup_directory = root.join("clog");
+        member.peers[0].address = primary.addr();
+        let config = self.primary_cfg.replication.as_mut().unwrap();
+        let mut outgoing = config.peers[0].clone();
+        outgoing.address = old.addr();
+        member.peers.push(outgoing.clone());
+        member.membership = change;
+        outgoing.address = incoming.addr();
+        outgoing.replica_id = rid(id);
+        outgoing.node = next.identity.node_id.clone();
+        outgoing.rack = Some(next.identity.rack.clone());
+        config.membership = change;
+        config.peers.push(outgoing);
+        let timeout = member.rpc_timeout();
+        super::create_storage_images(&next, 64 << 20)?;
+        self.launch(primary, old, false)?;
+        let fresh =
+            AgentNode::start_with_listener_and_clock(next.clone(), incoming, self.clock.clone())?;
+        let started = std::time::Instant::now();
+        let switched = || -> Result<bool> {
+            for (lane, shard) in fresh.microstore_router().shards().iter().enumerate() {
+                let Some(config) = shard.repl_state().configuration()? else {
+                    return Ok(false);
+                };
+                if !config.voters.contains_key(&rid(id)) || !config.joint.is_empty() {
+                    return Ok(false);
+                }
+                for old in [self.primary(), self.follower()] {
+                    if old.microstore_router().shards()[lane]
+                        .repl_state()
+                        .configuration()?
+                        .as_ref()
+                        != Some(&config)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        };
+        while !fresh.replication_cluster().unwrap().ready() || !switched()? {
+            if started.elapsed() >= timeout * 10 {
+                return Err(model::Error::conflict("replacement did not finish"));
+            }
+            std::thread::park_timeout(Duration::from_millis(5));
+        }
+        assert!(!self.follower().replication_cluster().unwrap().ready());
+        self.follower.replace(fresh).unwrap().shutdown()?;
+        self.follower_cfg = next;
+        let config = self.primary_cfg.replication.as_mut().unwrap();
+        config.membership = None;
+        config.peers.remove(0);
+        let config = self.follower_cfg.replication.as_mut().unwrap();
+        config.membership = None;
+        config.peers.pop();
+        Ok(())
     }
 
     /// Restart both nodes from their persisted data, optionally promoting the follower.
     pub fn restart(&mut self, swap_roles: bool) -> Result<()> {
-        self.restart_with_order(swap_roles, true)
-    }
-
-    fn restart_with_order(&mut self, swap_roles: bool, concurrent: bool) -> Result<()> {
         assert!(self.primary.is_some() && self.follower.is_some());
         self.stop()?;
-        let mut listeners = bind_ephemeral_listeners(2).into_iter();
-        let primary = listeners.next().unwrap();
-        let follower = listeners.next().unwrap();
-        let term = self.primary_cfg.replication.as_ref().unwrap().term + 1;
-        self.launch(primary, follower, term, swap_roles, concurrent)
+        let [primary, follower]: [_; 2] = bind_ephemeral_listeners(2).try_into().ok().unwrap();
+        self.launch(primary, follower, swap_roles)
     }
 
     fn launch(
         &mut self,
         primary: transport::PreboundListener,
         follower: transport::PreboundListener,
-        term: u64,
         swap_roles: bool,
-        concurrent: bool,
     ) -> Result<()> {
         use crate::config::ReplicationRole;
         if swap_roles {
@@ -446,69 +505,59 @@ impl K4ReplicatedAgentPair {
             cfg.network.rpc_bind = addr;
             let repl = cfg.replication.as_mut().unwrap();
             repl.role = role;
-            repl.term = term;
             repl.peers[0].address = peer;
         }
-        if concurrent {
-            // Start both nodes together so the primary never probes or sends background
-            // read fences to a pre-bound follower socket whose server thread has not started.
-            let p_cfg = self.primary_cfg.clone();
-            let f_cfg = self.follower_cfg.clone();
-            let p_clock = self.clock.clone();
-            let f_clock = self.clock.clone();
-            let (p_res, f_res) = std::thread::scope(|scope| {
-                let p_handle = scope.spawn(move || {
-                    AgentNode::start_with_listener_and_clock(p_cfg, primary, p_clock)
-                });
-                let f_res = AgentNode::start_with_listener_and_clock(f_cfg, follower, f_clock);
-                let p_res = p_handle.join().unwrap_or_else(|_| {
-                    Err(model::Error::backend_message("primary start panicked"))
-                });
-                (p_res, f_res)
-            });
-            match (p_res, f_res) {
-                (Ok(p), Ok(f)) => {
-                    self.primary = Some(p);
-                    self.follower = Some(f);
-                }
-                (Err(err), Ok(f)) => {
-                    let _ = f.shutdown();
-                    return Err(err);
-                }
-                (Ok(p), Err(err)) => {
-                    let _ = p.shutdown();
-                    return Err(err);
-                }
-                (Err(err), Err(_)) => return Err(err),
+        // Start both nodes together so the primary never probes or sends background
+        // read fences to a pre-bound follower socket whose server thread has not started.
+        let p_cfg = self.primary_cfg.clone();
+        let f_cfg = self.follower_cfg.clone();
+        let p_clock = self.clock.clone();
+        let f_clock = self.clock.clone();
+        let (p_res, f_res) = std::thread::scope(|scope| {
+            let p_handle = scope
+                .spawn(move || AgentNode::start_with_listener_and_clock(p_cfg, primary, p_clock));
+            let f_res = AgentNode::start_with_listener_and_clock(f_cfg, follower, f_clock);
+            let p_res = p_handle
+                .join()
+                .unwrap_or_else(|_| Err(model::Error::backend_message("primary start panicked")));
+            (p_res, f_res)
+        });
+        match (p_res, f_res) {
+            (Ok(p), Ok(f)) => {
+                self.primary = Some(p);
+                self.follower = Some(f);
             }
-        } else {
-            self.primary = Some(AgentNode::start_with_listener_and_clock(
-                self.primary_cfg.clone(),
-                primary,
-                self.clock.clone(),
-            )?);
-            self.follower = Some(AgentNode::start_with_listener_and_clock(
-                self.follower_cfg.clone(),
-                follower,
-                self.clock.clone(),
-            )?);
+            (Err(err), Ok(f)) => {
+                let _ = f.shutdown();
+                return Err(err);
+            }
+            (Ok(p), Err(err)) => {
+                let _ = p.shutdown();
+                return Err(err);
+            }
+            (Err(err), Err(_)) => return Err(err),
         }
-        assert_eq!(
-            self.primary().microstore_router().shards().len(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-        assert_eq!(
-            self.follower().microstore_router().shards().len(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-        assert_eq!(
-            self.primary().replication_cluster().unwrap().lane_count(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-        assert_eq!(
-            self.follower().replication_cluster().unwrap().lane_count(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
+        let nodes = [self.primary(), self.follower()];
+        for node in nodes {
+            let cluster = node.replication_cluster().unwrap();
+            assert_eq!(
+                node.microstore_router().shards().len(),
+                DEFAULT_TEST_SHARD_COUNT
+            );
+            assert_eq!(cluster.lane_count(), DEFAULT_TEST_SHARD_COUNT);
+        }
+        // Room for one election retry, which waits up to four RPC timeouts.
+        let bound = self.primary_cfg.replication.as_ref().unwrap().rpc_timeout() * 5;
+        let start = std::time::Instant::now();
+        while !nodes
+            .iter()
+            .all(|node| node.replication_cluster().unwrap().ready())
+        {
+            if start.elapsed() >= bound {
+                return Err(model::Error::conflict("pair did not become ready"));
+            }
+            std::thread::park_timeout(Duration::from_millis(5));
+        }
         // Confirm every shard lane can complete a real quorum read fence against the peer
         // before handing the pair to callers.
         for shard in self.primary().microstore_router().shards().iter() {
@@ -578,5 +627,69 @@ pub fn k4_table_spec(name: String) -> TableSpec {
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
         stream_specification: None,
+    }
+}
+
+use contracts::{
+    containers::{Container, Create, Directory},
+    ownership::{Claims, NamespaceRecord},
+    table::{PlatformTableClient, platform_specs::auth_policies_spec},
+};
+
+// The test controllers have no platform directory. Provision the same
+// single-member replica before enrollment, with its actual group identity.
+pub fn before_enrollment(cfg: &mut AgentConfig) -> Result<AgentNode> {
+    cfg.identity.replica_id.get_or_insert_with(|| rid(7));
+    let mut direct = cfg.clone();
+    direct.security.tls_dir = direct.cluster.take().map(|c| c.pki_dir);
+    AgentNode::start(direct)
+}
+
+pub fn fixture_tenant(tables: &PlatformTableClient) -> Result<(&'static str, u64, u64)> {
+    tables.ensure_table(&auth_policies_spec())?;
+    let claims = Claims::open(tables)?;
+    let ns = "catalog-tenant";
+    let id = match claims.incarnation(ns) {
+        Ok(id) => id,
+        Err(model::Error::Unauthorized) => claims.create_namespace(
+            &NamespaceRecord {
+                namespace: ns.into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+                created_at: now_secs(),
+                updated_at: now_secs(),
+            },
+            contracts::authz::DEFAULT_MAX_NAMESPACES,
+        )?,
+        Err(e) => return Err(e),
+    };
+    Ok((ns, id, claims.epoch()?))
+}
+
+pub fn reserved(tables: &PlatformTableClient, mut request: Create) -> Result<Create> {
+    let (ns, id, epoch) = fixture_tenant(tables)?;
+    let claim = Claims::open(tables)?.reserve(ns, id, epoch, request.clone())?;
+    request.creation_token = Some(claim.token());
+    Ok(request)
+}
+
+impl TestAgentPki {
+    pub fn create(&self, addr: SocketAddr, request: Create) -> Result<Container> {
+        let tables =
+            PlatformTableClient::from_unified(std::sync::Arc::new(self.platform_table(addr)?));
+        self.catalog(addr)?.create(reserved(&tables, request)?)
+    }
+}
+
+#[cfg(test)]
+impl crate::catalog::Catalog {
+    pub(crate) fn create_fixture(&self, request: Create) -> Result<Container> {
+        let tables = self.claim_tables.get_or_init(|| {
+            PlatformTableClient::from_unified(std::sync::Arc::new(
+                contracts_test_support::MemTable::new(),
+            ))
+        });
+        self.create(reserved(tables, request)?)
     }
 }

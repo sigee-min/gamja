@@ -320,20 +320,21 @@ impl ApprovalJournal {
                     writer = Some(tx);
                     return Ok(false);
                 }
-                let (mut tx, applied) = if decision.is_barrier() {
-                    (tx, true)
-                } else {
-                    tx.set_reserved_write_cost(
-                        retire_cost
-                            + WriteCost {
-                                operations: tail.operations.saturating_sub(HEADROOM.operations),
-                                bytes: tail.bytes.saturating_sub(HEADROOM.bytes),
-                            },
-                    );
-                    let (mut tx, applied) = apply(&context, tx, payload, record, decision)?;
-                    tx.set_reserved_write_cost(WriteCost::default());
-                    (tx, applied)
-                };
+                let (mut tx, applied) =
+                    if decision.is_barrier() || decision.configuration()?.is_some() {
+                        (tx, true)
+                    } else {
+                        tx.set_reserved_write_cost(
+                            retire_cost
+                                + WriteCost {
+                                    operations: tail.operations.saturating_sub(HEADROOM.operations),
+                                    bytes: tail.bytes.saturating_sub(HEADROOM.bytes),
+                                },
+                        );
+                        let (mut tx, applied) = apply(&context, tx, payload, record, decision)?;
+                        tx.set_reserved_write_cost(WriteCost::default());
+                        (tx, applied)
+                    };
                 if applied {
                     if let Some(digest) = route {
                         if frontier.routes.len() == super::merge::WINDOW as usize {
@@ -524,6 +525,88 @@ impl ApprovalJournal {
     }
 
     /// Highest durable global approval decision order assigned or applied in this journal.
+    pub fn checkpoint_view(&self, order: u64, term: u64) -> Result<crate::Snapshot> {
+        let _gate = self.lock_replication_gate()?;
+        self.healthy()?;
+        let snapshot = self.store().snapshot()?;
+        let cut = Frontier::read(snapshot.get(&checkpoint_key(&self.lanes))?.as_deref())?;
+        if order == 0 || (cut.order, cut.term) != (order, term) || self.projected_order() != order {
+            return Err(Error::conflict("checkpoint differs from decided prefix"));
+        }
+        cut.validate(&snapshot)?;
+        Ok(snapshot)
+    }
+
+    pub fn install_checkpoint(
+        &self,
+        order: u64,
+        term: u64,
+        local: fn(&[u8]) -> bool,
+        mut incoming: impl FnMut() -> Result<Option<(Vec<u8>, Vec<u8>)>>,
+    ) -> Result<()> {
+        let _gate = self.lock_replication_gate()?;
+        let _checkpoint = self
+            .checkpoint
+            .try_lock()
+            .map_err(|_| Error::conflict("checkpoint busy"))?;
+        self.healthy()?;
+        if order <= self.projected_order() || term == 0 {
+            return Err(Error::conflict(
+                "snapshot must advance the committed prefix",
+            ));
+        }
+        let mut positions = self.scan_lock()?;
+        let key = checkpoint_key(&self.lanes);
+        let mut retired = None;
+        let first = self.lanes[0].state()?.committed;
+        let second = self.lanes[1].state()?.committed;
+        let ends = [first, second];
+        let cuts = self
+            .lanes
+            .iter()
+            .zip(ends)
+            .map(|(lane, end)| {
+                let id = lane.identity;
+                (id.checkpoint_key().to_vec(), id.encode_cursor(end).to_vec())
+            })
+            .collect();
+        let discard = |key: &[u8]| {
+            self.lanes
+                .iter()
+                .any(|lane| lane.identity.batch_head_start(key).is_some())
+        };
+        self.store()
+            .install_replica_tree(local, cuts, discard, self.last_order() == 0, || {
+                let row = incoming()?;
+                if let Some((k, v)) = &row {
+                    if k.as_slice() == key {
+                        let cut = Frontier::read(Some(v))?;
+                        if (cut.order, cut.term) != (order, term) {
+                            return Err(Error::corruption("checkpoint order mismatch"));
+                        }
+                        retired = Some(cut.retired);
+                    }
+                } else if retired.is_none() {
+                    return Err(Error::corruption("checkpoint missing its frontier"));
+                }
+                Ok(row)
+            })?;
+        *positions = Default::default();
+        self.truncation_generation.fetch_add(1, Ordering::Release);
+        for (index, end) in ends.into_iter().enumerate() {
+            self.lanes[index].state()?.checkpointed = end;
+            self.visible[index].store(end.sequence, Ordering::SeqCst);
+            self.origins.lock()[index].fill(None);
+        }
+        drop(positions);
+        self.retired
+            .store(retired.unwrap_or_default(), Ordering::Release);
+        self.term.store(term, Ordering::Release);
+        self.order.store(order, Ordering::Release);
+        self.projected.store(order, Ordering::Release);
+        self.recount_pages()
+    }
+
     pub fn last_order(&self) -> u64 {
         self.order.load(Ordering::Acquire)
     }

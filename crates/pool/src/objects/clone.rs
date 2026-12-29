@@ -58,7 +58,6 @@ impl SmallObjects {
 
     fn commit_native_with_retry(
         &self,
-        dataset: DatasetId,
         fallback_meta: Option<&[u8]>,
         retry_exhausted_msg: &'static str,
         mut prepare_kv: impl FnMut(
@@ -89,10 +88,7 @@ impl SmallObjects {
                     };
                     return ObjectInfo::from_blob(object, meta);
                 }
-                Ok(NativeCommit::OperationCollision(_)) => {
-                    drop(guard);
-                    self.blob.allocate_operation(dataset)?;
-                }
+                Ok(NativeCommit::OperationCollision(_)) => continue,
                 Err(error @ Error::OutcomeUnknown(_)) => {
                     guard.armed = false;
                     return Err(error);
@@ -128,7 +124,6 @@ impl contracts::ObjectCloning for SmallObjects {
         };
         self.check_domain(domain, "native clone domain differs")?;
         self.commit_native_with_retry(
-            source.dataset_id,
             Some(metadata),
             "native clone retry limit reached",
             |raw, _| self.blob.clone_receipt_kv(raw, receipt),
@@ -151,7 +146,6 @@ impl contracts::ObjectCloning for SmallObjects {
         self.check_domain(domain, "native compose domain differs")?;
         let (dataset, receipts) = extract_compose_receipts(sources)?;
         self.commit_native_with_retry(
-            dataset,
             None,
             "native compose retry limit reached",
             |raw, pins| self.blob.compose_receipts_kv(raw, &receipts, pins),
@@ -194,7 +188,6 @@ impl ObjectPublication for SmallObjects {
             ));
         }
         self.commit_native_with_retry(
-            dataset,
             None,
             "native composed publication retry limit reached",
             |raw, pins| self.blob.compose_receipts_kv(raw, &receipts, pins),

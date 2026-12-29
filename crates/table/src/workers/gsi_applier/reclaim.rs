@@ -183,7 +183,9 @@ impl GsiApplier<'_> {
                 if *seq <= upper
                     && let Some(raw) = tx.get(key)?
                 {
-                    if !crate::engine::cdc_gate::pins::retire(tx, table_id, *seq, &raw)? {
+                    if !contracts::slab::acquisition::row::owned(&raw)
+                        && !crate::engine::cdc_gate::pins::retire(tx, table_id, *seq, &raw)?
+                    {
                         release_slab_blob_tx(tx, Some(&raw))?;
                     }
                     tx.delete(key)?;

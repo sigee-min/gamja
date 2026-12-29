@@ -32,7 +32,7 @@ pub use node::AgentNode;
 #[cfg(test)]
 pub(crate) use node::drain_shards;
 pub use projection_rpc::AgentProjectionRpc;
-pub use quota::{AgentQuotaRuntime, QuotaFilesPort, QuotaObjectService, parse_quota_scope};
+pub use quota::{AgentQuotaRuntime, parse_quota_scope};
 pub use s3_events::{
     FunctionEventInvoker, FunctionInvocation, S3EventDispatcherMetrics, S3EventDispatcherRuntime,
     S3EventMetricsSnapshot, S3EventSubscriberRegistry, ShardDispatchReport,

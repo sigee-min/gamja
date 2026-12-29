@@ -95,7 +95,7 @@ impl QueueRuntime {
                 }
                 ReceiptCheck::Current => {}
             }
-            let Some((stored, raw)) = self.durable.get_message_raw(&self.qhash, cell, seq)? else {
+            let Some((_, raw)) = self.durable.get_message_raw(&self.qhash, cell, seq)? else {
                 // Durable record already gone: reconcile the stale index, nothing to release.
                 self.forget_deleted(queue, cell_idx, seq, receipt_gen);
                 return Ok(false);
@@ -105,7 +105,6 @@ impl QueueRuntime {
                 .delete_message_if_eq(&self.qhash, cell, seq, &raw)?
             {
                 self.forget_deleted(queue, cell_idx, seq, receipt_gen);
-                self.durable.release_payload(&stored.payload);
                 return Ok(true);
             }
         }

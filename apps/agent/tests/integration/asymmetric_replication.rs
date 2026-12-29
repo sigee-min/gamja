@@ -11,8 +11,9 @@ use contracts::{
         ReplicaRole,
     },
     routing::{OwnerEpoch, ShardId},
-    slab::{SlabId, SlabPort, SlabShardIo},
+    slab::{SlabPort, SlabRef, SlabShardIo},
 };
+use contracts_test_support::test_slab;
 use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Error, ObjectCondition, Result};
 use pki::{CaAuthority, PeerRole, now_secs};
@@ -22,9 +23,8 @@ use pool::{
     approval::{Owner, Runtime},
 };
 use replication::{
-    ApprovalApplyPort, BlockTransport, CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer,
-    ReplState, ReplicaApplier, ReplicatedLog, ShardTransport, SlabConfig, SlabFabric,
-    slab::SlabDescribePayload,
+    BlockTransport, CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
+    ReplicaApplier, ShardTransport, SlabConfig, SlabFabric, slab::SlabDescribePayload,
 };
 use std::{
     collections::HashMap,
@@ -40,13 +40,12 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::{
-    AgentClient, BlockClient, ClientConfig, DirectPeerPool, ExtensionRbacPolicy, MultiplexServices,
+    AgentClient, ClientConfig, DirectPeerPool, ExtensionRbacPolicy, MultiplexServices,
     ReplicationClient, ServerConfig, ServerHandle, SlabAppendItem, SlabRpcExtension,
-    SlabRpcHandler, bootstrap::write_pki_files_atomic, start_replication,
+    SlabRpcHandler, start_replication_tls,
 };
 use volume::Limits;
 
-const TOK: &str = "gamja-asymmetric-replication-test-token-32b";
 pub(super) const VOL_ID: VolumeId =
     VolumeId([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 
@@ -111,14 +110,7 @@ pub(crate) struct QuorumTcpCluster {
     worker: Option<thread::JoinHandle<Result<()>>>,
 }
 impl QuorumTcpCluster {
-    pub(crate) fn start(
-        dir: &Path,
-        grp: ReplicaGroupId,
-        term: AuthorityTerm,
-        tok: &str,
-        cap: u64,
-        fol: bool,
-    ) -> Result<Self> {
+    pub(crate) fn start(dir: &Path, grp: ReplicaGroupId, cap: u64, fol: bool) -> Result<Self> {
         let (img_p, img_f1, img_f2) = (dir.join("p.img"), dir.join("f1.img"), dir.join("f2.img"));
         for p in [&img_p, &img_f1, &img_f2] {
             drop(Pool::create_image(p, cap, Limits::default())?);
@@ -133,6 +125,8 @@ impl QuorumTcpCluster {
             rt_f2.set_follower_mode();
         }
         let st_p = Arc::new(ReplState::new(rt_p.pool().raw_store()));
+        let pki = super::test_pki();
+        let (cert, key) = pki.leaf(PeerRole::Agent, "node-1");
         let mk_srv = |id, rt: &Arc<Runtime>, tag| -> Result<ServerHandle> {
             let raw = rt.pool().raw_store();
             let cl = Arc::new(CatchupLog::open(dir.join(tag), raw.clone(), 4 << 20)?);
@@ -140,19 +134,39 @@ impl QuorumTcpCluster {
                 grp,
                 rid(id),
                 rt.clone(),
-                Arc::new(ReplState::new(raw)),
+                Arc::new(ReplState::new(raw.clone())),
                 cl,
+                (1..=3).map(rid),
+                [(rid(id), raw.block_container().store_id())].into(),
             )?);
-            start_replication(ServerConfig::loopback(0, tok), Some(app))
+            let router = replication::MultiShardQuorumReplica::new(
+                rid(id),
+                (1..=3).map(|n| (rid(n), format!("node-{n}"))),
+                [(grp, app)],
+            )?;
+            let (c, k) = pki.leaf(PeerRole::Agent, &format!("node-{id}"));
+            start_replication_tls(
+                ServerConfig::mtls(([127, 0, 0, 1], 0).into()),
+                Some(Arc::new(router)),
+                &c,
+                &k,
+                pki.ctrl_tls().0,
+            )
         };
         let (srv_f1, srv_f2) = (mk_srv(2, &rt_f1, "cl-f1")?, mk_srv(3, &rt_f2, "cl-f2")?);
         let mk_cli = |id, a| -> Result<Arc<ReplicationClient>> {
-            let mut c = ClientConfig::new(a, tok);
+            let mut c = ClientConfig::mtls(a);
             c.timeout = Duration::from_secs(2);
-            Ok(Arc::new(ReplicationClient::with_config(rid(id), c)?))
+            Ok(Arc::new(ReplicationClient::with_tls(
+                rid(id),
+                c,
+                pki.ctrl_tls().0,
+                &cert,
+                &key,
+            )?))
         };
         let (cli_f1, cli_f2) = (mk_cli(2, srv_f1.address())?, mk_cli(3, srv_f2.address())?);
-        let mut qcfg = QuorumConfig::new(grp, rid(1), term);
+        let mut qcfg = QuorumConfig::new(grp, rid(1));
         qcfg.rpc_timeout = Duration::from_secs(2);
         let cl_p = Arc::new(CatchupLog::open(
             dir.join("cl-p"),
@@ -171,9 +185,16 @@ impl QuorumTcpCluster {
                 client: cli_f2.clone(),
             },
         ];
-        let journal_p: Arc<dyn ApprovalApplyPort> = rt_p.clone();
-        let log_p = ReplicatedLog::new(grp, rid(1), &journal_p, cl_p)?;
-        let coord = QuorumCoordinator::new(qcfg, peers, st_p.clone(), log_p)?;
+        let coord = ReplicaApplier::new(
+            grp,
+            rid(1),
+            rt_p.clone(),
+            st_p.clone(),
+            cl_p,
+            (1..=3).map(rid),
+            [(rid(1), st_p.member(rid(1)).store)].into(),
+        )?
+        .campaign(qcfg, peers)?;
         rt_p.attach_quorum(coord.clone())?;
         let r = rt_p.clone();
         let worker = thread::spawn(move || -> Result<()> {
@@ -238,7 +259,7 @@ impl SlabShardIo for CountingSlabHandler {
     fn append_stripe(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         segment_header: &[u8],
         stripe_header: &[u8],
@@ -259,7 +280,7 @@ impl SlabShardIo for CountingSlabHandler {
     fn read_range(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         len: usize,
@@ -271,7 +292,7 @@ impl SlabShardIo for CountingSlabHandler {
     fn repair_range(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         data: &[u8],
@@ -279,13 +300,10 @@ impl SlabShardIo for CountingSlabHandler {
         self.inner
             .repair_range(replica, slab_id, shard_index, offset, data)
     }
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
-        self.inner.delete_shard(replica, slab_id, shard_index)
-    }
 }
 
 impl SlabRpcHandler for CountingSlabHandler {
-    fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>> {
+    fn describe_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Vec<u8>> {
         self.inner.describe_slab(replica, slab_id)
     }
 }
@@ -307,7 +325,7 @@ impl SlabShardIo for TcpSlabClientTransport {
     fn append_stripe(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         segment_header: &[u8],
         stripe_header: &[u8],
@@ -326,7 +344,7 @@ impl SlabShardIo for TcpSlabClientTransport {
     fn read_range(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         len: usize,
@@ -343,7 +361,7 @@ impl SlabShardIo for TcpSlabClientTransport {
     fn repair_range(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         data: &[u8],
@@ -357,19 +375,16 @@ impl SlabShardIo for TcpSlabClientTransport {
             data,
         )
     }
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
-        let addr = self.peer(replica)?;
-        self.pool
-            .slab_client(addr, self.timeout)?
-            .delete_shard(replica, slab_id, shard_index)
-    }
 }
 
 impl ShardTransport for TcpSlabClientTransport {
+    fn delete_shard(&self, _: ReplicaId, _: SlabRef, _: u8) -> Result<()> {
+        Err(Error::NotFound)
+    }
     fn describe_slab(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
     ) -> Result<Option<SlabDescribePayload>> {
         let addr = self.peer(replica)?;
         let raw = self
@@ -384,21 +399,19 @@ impl ShardTransport for TcpSlabClientTransport {
     }
 }
 
-struct NodeFix {
+pub(super) struct NodeFix {
     image: PathBuf,
     cfg_path: PathBuf,
-    config: AgentConfig,
+    pub(super) config: AgentConfig,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prep_node(
+pub(super) fn prep_node(
     base: &Path,
     idx: usize,
     role: &str,
     bind: SocketAddr,
     writer: [u8; 16],
     peers: &[(usize, SocketAddr)],
-    tls: Option<&Path>,
     cap: u64,
 ) -> NodeFix {
     let root = base.join(format!("node-{idx}"));
@@ -426,12 +439,10 @@ fn prep_node(
     )).collect();
     let tls_l = format!(
         "tls_dir={:?}\n",
-        tls.unwrap_or_else(|| super::test_pki().tls_dir())
-            .to_str()
-            .unwrap()
+        super::test_pki().node_dir(&root, &format!("node-{idx}"))
     );
     let txt = format!(
-        "node_id=\"node-{idx}\"\nrack=\"rack-{idx}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{bind}\"\nheartbeat_interval_ms=5000\nmax_blocking_workers=4\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n{tls_l}[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[block]\nshard=1\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=2500\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=true\n{peers_toml}",
+        "node_id=\"node-{idx}\"\nrack=\"rack-{idx}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{bind}\"\nheartbeat_interval_ms=5000\nmax_blocking_workers=4\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n{tls_l}[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[block]\nshard=1\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=2500\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=true\n{peers_toml}",
         rid(idx as u8).to_hex(),
         image.to_str().unwrap(),
         rid(idx as u8).to_hex(),
@@ -469,27 +480,11 @@ pub(crate) fn flip_shard_byte(path: &Path, off: u64) {
 fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
     let dir = tempfile::tempdir().unwrap();
     let now = now_secs();
-    let (_, ca) = CaAuthority::generate("repl-test-ca", now).unwrap();
-    let ca_pem = ca.cert_pem().as_bytes().to_vec();
-    let ndirs: Vec<_> = (1..=3usize)
-        .map(|i| {
-            let (c, k) = sign_leaf(
-                &ca,
-                now,
-                i as u64 + 1,
-                PeerRole::Agent,
-                &format!("node-{i}"),
-            )
-            .unwrap();
-            let d = dir.path().join(format!("pki-{i}"));
-            write_pki_files_atomic(&d, &ca_pem, &c, &k).unwrap();
-            d
-        })
-        .collect();
-    let (ag_c, ag_k) = sign_leaf(&ca, now, 10, PeerRole::Agent, "peer-probe").unwrap();
-    let (adm_c, adm_k) = sign_leaf(&ca, now, 11, PeerRole::CliAdmin, "cli-adm").unwrap();
-    let (csi_c, csi_k) = sign_leaf(&ca, now, 12, PeerRole::CsiNode, "csi-1").unwrap();
-    let csi_w = pki::peer_writer_identity(&csi_c).unwrap();
+    let pki = super::test_pki();
+    let ca_pem = pki.ctrl_tls().0;
+    let (ag_c, ag_k) = pki.leaf(PeerRole::Agent, "node-1");
+    let (adm_c, adm_k) = pki.leaf(PeerRole::CliAdmin, "cli-adm");
+    let csi_w = pki.csi_writer_id();
     let (_, bad_ca) = CaAuthority::generate("untrusted", now).unwrap();
     let (rog_c, rog_k) = sign_leaf(&bad_ca, now, 20, PeerRole::Agent, "rogue").unwrap();
 
@@ -497,7 +492,7 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
     let a0 = l1.addr();
     let ephemeral = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let placeholder_peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
-    let tls_adm = (ca_pem.as_slice(), adm_c.as_slice(), adm_k.as_slice());
+    let tls_adm = (ca_pem, adm_c.as_slice(), adm_k.as_slice());
 
     // Start follower daemons on `:0` first and discover their live OS-bound addresses
     // before wiring the primary, eliminating any drop-then-rebind TOCTOU window on
@@ -509,11 +504,10 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
         ephemeral,
         csi_w,
         &[(1, a0), (2, placeholder_peer)],
-        Some(&ndirs[2]),
         64 << 20,
     );
     let mut p3 = ProcessGuard::spawn(&n3.cfg_path);
-    let a2 = p3.wait_ready_ephemeral(tls_adm);
+    let a2 = p3.wait_listener();
 
     let n2 = prep_node(
         dir.path(),
@@ -522,11 +516,10 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
         ephemeral,
         csi_w,
         &[(1, a0), (3, a2)],
-        Some(&ndirs[1]),
         64 << 20,
     );
     let mut p2 = ProcessGuard::spawn(&n2.cfg_path);
-    let a1 = p2.wait_ready_ephemeral(tls_adm);
+    let a1 = p2.wait_listener();
 
     let n1 = prep_node(
         dir.path(),
@@ -535,7 +528,6 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
         a0,
         csi_w,
         &[(2, a1), (3, a2)],
-        Some(&ndirs[0]),
         64 << 20,
     );
     let ns = [n1, n2, n3];
@@ -543,7 +535,9 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
     let primary = AgentNode::start_with_listener(ns[0].config.clone(), l1).unwrap();
 
     let mk_adm =
-        |addr| AgentClient::with_tls(ClientConfig::mtls(addr), &ca_pem, &adm_c, &adm_k).unwrap();
+        |addr| AgentClient::with_tls(ClientConfig::mtls(addr), ca_pem, &adm_c, &adm_k).unwrap();
+    assert_eq!(p2.wait_ready_ephemeral(tls_adm), a1);
+    assert_eq!(p3.wait_ready_ephemeral(tls_adm), a2);
     let adm1 = mk_adm(a[0]);
     let st1 = adm1.replication_status().unwrap().unwrap();
     assert!(
@@ -554,7 +548,7 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
     );
 
     let access = acc(csi_w);
-    let cli = BlockClient::with_tls(ClientConfig::mtls(a[0]), &ca_pem, &csi_c, &csi_k).unwrap();
+    let cli = pki.block(a[0]).unwrap();
     let (pa, pb) = (pat(8 * SECTOR_BYTES, 0x11), pat(8 * SECTOR_BYTES, 0x42));
     cli.write(access, 0, &pa).unwrap();
     cli.flush(access).unwrap();
@@ -610,23 +604,29 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
         slab_payload.as_slice()
     );
 
+    let authorized =
+        ReplicationClient::with_tls(rid(1), ClientConfig::mtls(a[0]), ca_pem, &ag_c, &ag_k)
+            .unwrap();
     assert!(
-        ReplicationClient::with_tls(rid(1), ClientConfig::mtls(a[0]), &ca_pem, &rog_c, &rog_k)
+        ReplicationClient::with_tls(rid(1), ClientConfig::mtls(a[0]), ca_pem, &rog_c, &rog_k)
             .unwrap()
             .read_fence(rf(gid(1), 1, 1, 1))
             .is_err()
     );
     assert!(matches!(
-        ReplicationClient::with_tls(rid(1), ClientConfig::mtls(a[0]), &ca_pem, &ag_c, &ag_k)
-            .unwrap()
-            .read_fence(rf(gid(1), 1, 1, 1))
-            .unwrap(),
+        authorized.read_fence(rf(gid(1), 1, 1, 1)).unwrap(),
         ReadFenceReply::Confirmed {
             term: AuthorityTerm(1),
             ..
         }
     ));
 
+    for id in [2, 99] {
+        let mut req = rf(gid(1), 2, 1, 1);
+        req.leader = rid(id);
+        assert!(authorized.read_fence(req).is_err());
+    }
+    assert!(authorized.read_fence(rf(gid(1), 1, 1, 1)).is_ok());
     let oa = adm1.replication_status().unwrap().unwrap().committed_order;
     p3.kill_and_wait();
     cli.write(access, (8 * SECTOR_BYTES) as u64, &pb).unwrap();
@@ -678,27 +678,30 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
     // 1. Real TCP 2-down fail-closed + ReadFence higher-term durable step-down.
     {
         let dir = tempfile::tempdir()?;
-        let mut c =
-            QuorumTcpCluster::start(dir.path(), gid(2), AuthorityTerm(1), TOK, 64 << 20, false)?;
+        let mut c = QuorumTcpCluster::start(dir.path(), gid(2), 64 << 20, false)?;
         put_u(&c.rt_p, 21, "k1", b"alpha")?;
         // Success requires a durable quorum at return. Both peer workers still receive the batch.
-        assert_eq!(c.rt_p.last_order(), 1);
+        assert_eq!(c.rt_p.last_order(), 2);
         let follower_orders = || (c.rt_f1.last_order(), c.rt_f2.last_order());
         let mut orders = follower_orders();
         assert!(
-            orders.0 == 1 || orders.1 == 1,
+            orders.0 == 2 || orders.1 == 2,
             "write returned without a durable follower: {orders:?}"
         );
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while orders != (1, 1) && Instant::now() < deadline {
+        while orders != (2, 2) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
             orders = follower_orders();
         }
-        assert_eq!(orders, (1, 1), "healthy followers did not reach order 1");
+        assert_eq!(
+            orders,
+            (2, 2),
+            "healthy followers did not reach the first write"
+        );
         c.srv_f2.take().unwrap().shutdown()?;
         put_u(&c.rt_p, 21, "k2", b"beta")?;
-        assert_eq!((c.rt_p.last_order(), c.rt_f1.last_order()), (2, 2));
+        assert_eq!((c.rt_p.last_order(), c.rt_f1.last_order()), (3, 3));
         c.srv_f1.take().unwrap().shutdown()?;
         let (vis, ord) = (c.rt_p.visible_sequences(), c.rt_p.last_order());
         assert!(matches!(
@@ -716,12 +719,15 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
     {
         let dir = tempfile::tempdir()?;
         let grp = gid(3);
-        let c = QuorumTcpCluster::start(dir.path(), grp, AuthorityTerm(2), TOK, 64 << 20, false)?;
+        let c = QuorumTcpCluster::start(dir.path(), grp, 64 << 20, false)?;
         put_u(&c.rt_p, 22, "ok", b"ok")?;
         c.rt_p.read_fence()?;
         for cli in [&c.cli_f1, &c.cli_f2] {
+            let mut forged = rf(grp, 3, 1, 1);
+            forged.leader = rid(4);
+            assert!(cli.read_fence(forged).is_err());
             assert!(matches!(
-                cli.read_fence(rf(grp, 3, 4, 1))?,
+                cli.read_fence(rf(grp, 3, 1, 1))?,
                 ReadFenceReply::Confirmed {
                     term: AuthorityTerm(3),
                     ..
@@ -748,13 +754,17 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             raw.clone(),
             4 << 20,
         )?);
-        let q = QuorumConfig::new(grp, rid(1), AuthorityTerm(2));
-        let journal2: Arc<dyn ApprovalApplyPort> = rt2.clone();
-        let log2 = ReplicatedLog::new(grp, rid(1), &journal2, cl2)?;
-        assert!(matches!(
-            QuorumCoordinator::new(q, vec![], Arc::new(ReplState::new(raw)), log2),
-            Err(Error::Conflict(_))
-        ));
+        let q = QuorumConfig::new(grp, rid(1));
+        let app = ReplicaApplier::new(
+            grp,
+            rid(1),
+            rt2,
+            Arc::new(ReplState::new(raw.clone())),
+            cl2,
+            [rid(1)],
+            [(rid(1), raw.block_container().store_id())].into(),
+        )?;
+        assert!(matches!(app.campaign(q, vec![]), Err(Error::Conflict(_))));
     }
     // 2. Real TCP mTLS Tier 2 LRC(12,2,2) seal + exact k/l=6 local XOR repair + 3-shard degraded read.
     {
@@ -863,7 +873,7 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             pool,
             Duration::from_secs(5),
         );
-        let (sid, seg, sh) = (SlabId(7), b"seg-hdr", b"str-hdr");
+        let (sid, seg, sh) = (test_slab(7), b"seg-hdr", b"str-hdr");
         let it = |r, idx, s, d| SlabAppendItem {
             replica: r,
             slab_id: sid,
@@ -899,13 +909,12 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
         peer_io.repair_range(rr, sid, 0, rem[0], b"q0")?;
         assert_eq!(rpc_io.read_range(rr, sid, 0, rem[0], 2)?, b"q0");
         assert_eq!(peer_io.read_range(rr, sid, 0, rem[0], 2)?, b"q0");
-        assert!(peer.describe_slab(rr, SlabId(9999))?.is_none());
-        assert!(rpc_h.describe_slab(rr, SlabId(9999))?.is_empty());
+        assert!(peer.describe_slab(rr, test_slab(9999))?.is_none());
+        assert!(rpc_h.describe_slab(rr, test_slab(9999))?.is_empty());
         assert_eq!(
             rpc_h.describe_slab(rr, slab_id)?,
             peer.describe_slab(rr, slab_id)?.unwrap().encode()?
         );
-        peer_io.delete_shard(rr, sid, 1)?;
         assert!(blks[li].fence_disk(lr, "test-fence"));
         assert!(matches!(
             peer.append_batch(&[it(lr, 0, seg, b"p0")]),
@@ -924,26 +933,26 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             (lr, 1, mix[2], b"p2"),
             (rr, 0, rem[0], b"q0"),
             (rr, 0, rem[1], b"p1"),
+            (rr, 1, mix[1], b"p1"),
         ] {
             assert_eq!(reopened.read_range(r, sid, idx, off, want.len())?, want);
         }
-        assert!(reopened.read_range(rr, sid, 1, mix[1], 2).is_err());
         drop(reopened);
         use volume::block_container::{BlockContainer, BlockSlabAppendItem};
         let rpath = dir.path().join(format!("s-{:02}.img", ri as u8 + 1));
         let region_c = BlockContainer::open(&rpath)?;
         let reg = region_c.slab_region();
         let mk = |s, i, d| BlockSlabAppendItem {
-            slab_id: s,
+            slab_id: test_slab(s),
             shard_index: i,
             segment_header: seg,
             stripe_header: sh,
             data: d,
         };
         let b1 = reg.append_batch(&[mk(9, 0, b"a0"), mk(9, 0, b"a1"), mk(9, 1, b"b0")])?;
-        let slot9_0 = reg.slot_physical_offset(9, 0).unwrap();
+        let slot9_0 = reg.slot_physical_offset(test_slab(9), 0).unwrap();
         let live_before = reg.list_shards().len();
-        reg.delete_shard(9, 0)?;
+        reg.delete_shard(test_slab(9), 0)?;
         let big = vec![0u8; reg.slot_bytes() as usize + 1];
         assert!(matches!(
             reg.append_batch(&[mk(10, 0, b"c0"), mk(10, 1, &big)]),
@@ -952,8 +961,8 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
         assert_eq!(reg.list_shards().len(), live_before - 1);
         let b2 = reg.append_batch(&[mk(10, 0, b"c0"), mk(10, 0, b"c1"), mk(11, 0, b"d0")])?;
         assert!(b1[1] > b1[0] && b2[1] > b2[0]);
-        assert_eq!(reg.slot_physical_offset(10, 0), Some(slot9_0));
-        assert_ne!(reg.slot_physical_offset(11, 0), Some(slot9_0));
+        assert_eq!(reg.slot_physical_offset(test_slab(10), 0), Some(slot9_0));
+        assert_ne!(reg.slot_physical_offset(test_slab(11), 0), Some(slot9_0));
         drop(region_c);
         let reg = BlockContainer::open(&rpath)?;
         for (s, i, o, w) in [
@@ -962,7 +971,7 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             (11, 0, b2[2], b"d0"),
             (9, 1, b1[2], b"b0"),
         ] {
-            assert_eq!(reg.slab_region().read_range(s, i, o, 2)?, w);
+            assert_eq!(reg.slab_region().read_range(test_slab(s), i, o, 2)?, w);
         }
     }
     Ok(())

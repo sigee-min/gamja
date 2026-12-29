@@ -26,6 +26,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 return Err(Error::Invalid);
             }
             let mut prepared = Vec::new();
+            let mut tail = None;
             let mut truncate = None;
             if let Some(size) = attributes.size
                 && size < node.attrs.size
@@ -36,12 +37,21 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     let mut buffer = [0; BLOCK_BYTES];
                     self.load_block(inode, block, &mut buffer)?;
                     buffer[(size % BLOCK_BYTES as u64) as usize..].fill(0);
-                    prepared.push((block, self.prepare_block(inode, block, &buffer)?.receipt));
+                    if let Some(writer) = &self.adapters.atomic_writer {
+                        tail = Some(super::write::TailBlock {
+                            number: block,
+                            hash: ::model::ChunkId::from_bytes(&buffer),
+                            plan: writer.encode(self.dataset, &[&buffer])?,
+                        });
+                    } else {
+                        prepared.push((block, self.prepare_block(inode, block, &buffer)?.receipt));
+                    }
                 }
             }
             self.publish_blocks(
                 inode,
                 &prepared,
+                tail,
                 attributes.size,
                 Some(attributes),
                 truncate,

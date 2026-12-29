@@ -4,7 +4,7 @@ use super::{
     AuthorityTerm, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_ENTRY_BYTES, MAX_FETCH_LOG_BYTES,
     MAX_FETCH_LOG_ENTRIES, ReplicaGroupId, ReplicaId,
 };
-use crate::controller::{VoteReply, VoteRequest};
+use super::{Ballot, BallotReply};
 use bytes::Bytes;
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -110,7 +110,7 @@ pub struct ReplicatedBatch {
     pub entry_term: AuthorityTerm,
     /// Leader's known quorum-committed global order (piggybacked commit notification).
     pub leader_commit: u64,
-    /// `1..=MAX_BATCH_ENTRIES` strictly contiguous entries.
+    /// Contiguous entries, empty for a heartbeat.
     pub entries: Vec<ReplicatedEntry>,
 }
 
@@ -128,7 +128,7 @@ impl ReplicatedBatch {
                 "invalid replicated batch predecessor cursor or term".into(),
             ));
         }
-        if self.entries.is_empty() || self.entries.len() > MAX_BATCH_ENTRIES {
+        if self.entries.len() > MAX_BATCH_ENTRIES {
             return Err(Error::InvalidArgument(
                 "replicated batch entry count outside bound".into(),
             ));
@@ -175,7 +175,7 @@ impl ReplicatedBatch {
     }
 
     pub fn last_order(&self) -> u64 {
-        self.entries.last().map_or(0, |e| e.order)
+        self.entries.last().map_or(self.prev_order, |e| e.order)
     }
 
     pub fn total_payload_bytes(&self) -> usize {
@@ -249,19 +249,6 @@ pub struct ReadFenceRequest {
 }
 
 impl ReadFenceRequest {
-    /// A term probe sent by a replica that does not (yet) lead `term`: an election candidate or a
-    /// restarting primary checking for a newer term. It fences peers up to `term` and collects
-    /// their log cursors but carries no read index (`read_order == 0`), because the sender knows
-    /// no commit index that a peer could adopt within its prefix matched to `term`'s leader.
-    pub fn probe(group: ReplicaGroupId, term: AuthorityTerm, sender: ReplicaId) -> Self {
-        Self {
-            group,
-            term,
-            leader: sender,
-            read_order: 0,
-        }
-    }
-
     pub fn validate(&self) -> Result<()> {
         self.group.validate()?;
         self.term.validate()?;
@@ -273,7 +260,7 @@ impl ReadFenceRequest {
 /// Follower response to `QuorumReplica::read_fence`.
 ///
 /// A read fence only confirms or fences authority; it never grants leadership. Leadership of a
-/// term is granted exclusively through `QuorumReplica::request_vote`.
+/// term is granted exclusively through `QuorumReplica::ballot`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadFenceReply {
@@ -289,9 +276,39 @@ pub enum ReadFenceReply {
 }
 
 /// Bounded log catch-up request sent by a lagging or restarted replica.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Fetch {
+    Entries(FetchLogRequest),
+    Checkpoint(CheckpointRequest),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CheckpointRequest {
+    pub group: ReplicaGroupId,
+    pub learner: super::Member,
+    pub term: AuthorityTerm,
+    pub generation: u64,
+    pub page: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointPage {
+    pub source: super::Member,
+    pub term: AuthorityTerm,
+    pub generation: u64,
+    pub page: u64,
+    pub cursor: LogCursor,
+    pub membership: super::Configuration,
+    pub complete: bool,
+    #[serde(with = "super::bytes_serde")]
+    pub rows: Bytes,
+    pub digest: [u8; 32],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FetchLogRequest {
+    pub requester_store: [u8; 16],
     pub group: ReplicaGroupId,
     pub requester: ReplicaId,
     pub min_term: AuthorityTerm,
@@ -322,6 +339,7 @@ impl FetchLogRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FetchLogReply {
+    pub source_store: [u8; 16],
     pub term: AuthorityTerm,
     pub leader_commit: u64,
     pub earliest_retained_order: u64,
@@ -343,6 +361,17 @@ impl FetchLogReply {
 /// Implemented by `replication::ReplicaApplier` locally and by
 /// `transport::replication::ReplicationClient` over authenticated TCP/mTLS.
 pub trait QuorumReplica: Send + Sync {
+    fn owner(&self, _replica: ReplicaId) -> Option<&str> {
+        None
+    }
+    fn require_owner(&self, replica: ReplicaId, node: &str) -> Result<()> {
+        if !node.is_empty() && self.owner(replica) == Some(node) {
+            Ok(())
+        } else {
+            Err(Error::Unauthorized)
+        }
+    }
+
     fn replica_id(&self) -> ReplicaId;
 
     /// Durably persist and deterministically apply `batch` before returning `Accepted`.
@@ -351,12 +380,11 @@ pub trait QuorumReplica: Send + Sync {
     /// Confirm the caller's `AuthorityTerm` is still current without requiring disk sync.
     fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply>;
 
-    /// Grant or deny this replica's single vote for `request.term` (Raft `RequestVote`).
-    ///
-    /// A replica grants at most one candidate per term (durably recorded before replying) and
-    /// only a candidate whose last log cursor is at least as up-to-date as its own.
-    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply>;
+    fn ballot(&self, request: Ballot) -> Result<BallotReply>;
 
     /// Return committed batches strictly after `request.after_order` for catch-up sync.
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply>;
+    fn checkpoint_page(&self, _request: CheckpointRequest) -> Result<CheckpointPage> {
+        Err(Error::conflict("no storage checkpoint on this endpoint"))
+    }
 }

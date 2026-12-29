@@ -2,7 +2,7 @@
 
 use contracts::{
     replication::ReplicaId,
-    slab::{SlabAppendItem, SlabId, SlabShardIo},
+    slab::{SlabAppendItem, SlabRef, SlabShardIo},
 };
 use model::Result;
 use replication::slab::ShardTransport;
@@ -24,7 +24,7 @@ impl SlabShardIo for SlabRpcService {
     fn append_stripe(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         segment_header: &[u8],
         stripe_header: &[u8],
@@ -47,7 +47,7 @@ impl SlabShardIo for SlabRpcService {
     fn read_range(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         len: usize,
@@ -59,7 +59,7 @@ impl SlabShardIo for SlabRpcService {
     fn repair_range(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         data: &[u8],
@@ -67,14 +67,10 @@ impl SlabShardIo for SlabRpcService {
         self.local
             .repair_range(replica, slab_id, shard_index, offset, data)
     }
-
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
-        self.local.delete_shard(replica, slab_id, shard_index)
-    }
 }
 
 impl SlabRpcHandler for SlabRpcService {
-    fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>> {
+    fn describe_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Vec<u8>> {
         match self.local.describe_slab(replica, slab_id)? {
             Some(payload) => payload.encode(),
             None => Ok(Vec::new()),

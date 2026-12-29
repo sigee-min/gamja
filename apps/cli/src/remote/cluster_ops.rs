@@ -12,10 +12,10 @@ use model::{Error, Result};
 use std::ffi::OsString;
 
 const NODE_USAGE: &str = "usage: gamja node <cordon|uncordon|drain|maintenance> <node-id> [reason]";
-const REPL_USAGE: &str = "usage: gamja repl <status [node-id] | reconcile <node-id> | step-down <node-id> <group-32hex> <expected-term> | promote <node-id> <group-32hex> <new-term> <min-order> | force-recover --group <id> --target <replica-id> --confirm-subquorum-recovery>";
+const REPL_USAGE: &str = "usage: gamja repl <status [node-id] | reconcile <node-id> | step-down <node-id> <group-32hex> <expected-term> | promote <node-id> <group-32hex> <min-order> | force-recover --group <id> --target <replica-id> --confirm-recovery>";
 const REPL_STEP_DOWN_USAGE: &str =
     "usage: gamja repl step-down <node-id> <group-32hex> <expected-term> [--timeout-ms <ms>]";
-const REPL_FORCE_RECOVER_USAGE: &str = "usage: gamja repl force-recover --group <id> --target <replica-id> --confirm-subquorum-recovery [--reason <text>]";
+const REPL_FORCE_RECOVER_USAGE: &str = "usage: gamja repl force-recover --group <id> --target <replica-id> --confirm-recovery [--reason <text>]";
 const GC_USAGE: &str = "usage: gamja gc <node-id> [--dry-run] [--timeout-ms <ms>]";
 const DEFAULT_STEP_DOWN_TIMEOUT_MS: u64 = 10_000;
 
@@ -186,9 +186,7 @@ fn execute_mutation(conn: &ConnectionFlags, op: AdminOpKind, format: OutputForma
             AdminOpKind::PromoteTerm {
                 target_node_id,
                 request,
-            } => {
-                format.present(&agent.call_for_node(&target_node_id, |c| c.promote_term(request))?)
-            }
+            } => format.present(&agent.call_for_node(&target_node_id, |c| request.execute_on(c))?),
             _ => unreachable!("execute_mutation only accepts cluster mutation ops"),
         },
     }
@@ -208,27 +206,22 @@ fn parse_group_id(raw: &str) -> Result<ReplicaGroupId> {
 }
 
 fn parse_repl_term_op(promote: bool, args: &[OsString]) -> Result<AdminOpKind> {
-    if promote && args.len() != 4 {
+    if promote && args.len() != 3 {
         return Err(Error::InvalidArgument(REPL_USAGE.into()));
     }
-    let [node_os, group_os, term_os, rest @ ..] = args else {
+    let [node_os, group_os, value, rest @ ..] = args else {
         return Err(Error::InvalidArgument(REPL_USAGE.into()));
     };
     let target_node_id = parse_node_target(node_os)?;
     let group = parse_group_id(text(group_os)?)?;
-    let term = AuthorityTerm(number(term_os)?);
+
     if promote {
-        let [min_order_os] = rest else {
-            return Err(Error::InvalidArgument(REPL_USAGE.into()));
-        };
         return Ok(AdminOpKind::PromoteTerm {
             target_node_id,
             request: PromoteTermRequest {
                 group,
-                new_term: term,
-                min_required_order: number(min_order_os)?,
+                min_required_order: number(value)?,
                 peers: Vec::new(),
-                force_subquorum: false,
             },
         });
     }
@@ -242,7 +235,7 @@ fn parse_repl_term_op(promote: bool, args: &[OsString]) -> Result<AdminOpKind> {
         target_node_id,
         request: StepDownRequest {
             group,
-            expected_term: term,
+            expected_term: AuthorityTerm(number(value)?),
             drain_timeout_ms,
         },
     })
@@ -251,7 +244,7 @@ fn parse_repl_term_op(promote: bool, args: &[OsString]) -> Result<AdminOpKind> {
 fn parse_force_recover_args(args: &[OsString], actor: String) -> Result<ForceRecoverRequest> {
     let mut group: Option<ReplicaGroupId> = None;
     let mut target: Option<ReplicaId> = None;
-    let mut confirm_subquorum_recovery = false;
+    let mut confirm_recovery = false;
     let mut reason = String::new();
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
@@ -267,7 +260,7 @@ fn parse_force_recover_args(args: &[OsString], actor: String) -> Result<ForceRec
                     "invalid 32-hex replica ID",
                 )?));
             }
-            "--confirm-subquorum-recovery" => confirm_subquorum_recovery = true,
+            "--confirm-recovery" => confirm_recovery = true,
             "--reason" => reason = cursor.next_string("--reason requires a value")?,
             _ => return Err(Error::InvalidArgument(REPL_FORCE_RECOVER_USAGE.into())),
         }
@@ -278,15 +271,15 @@ fn parse_force_recover_args(args: &[OsString], actor: String) -> Result<ForceRec
     let target_replica = target.ok_or(Error::InvalidArgument(
         "force-recover requires --target <32-hex-replica-id>".into(),
     ))?;
-    if !confirm_subquorum_recovery {
+    if !confirm_recovery {
         return Err(Error::InvalidArgument(
-            "force-recover requires explicit --confirm-subquorum-recovery flag".into(),
+            "force-recover requires explicit --confirm-recovery flag".into(),
         ));
     }
     Ok(ForceRecoverRequest {
         group_id,
         target_replica,
-        confirm_subquorum_recovery,
+        confirm_recovery,
         actor,
         reason,
     })

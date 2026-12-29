@@ -48,7 +48,6 @@ pub(super) struct AgentIdentity {
 pub(super) struct DataPlaneHandles {
     pub(super) microstore: Arc<MicroStoreRouter>,
     pub(super) catalog: Option<Arc<Catalog>>,
-    pub(super) root_files: Option<Arc<pool::Files>>,
     pub(super) block_admin: Option<Arc<MicroStoreBlockStripeAdmin>>,
     pub(super) block_router: Option<Arc<MicroStoreBlockRouter>>,
     pub(super) table_router: Option<Arc<MicroStoreTableRouter>>,
@@ -125,11 +124,7 @@ impl AgentNode {
         let Some(catalog) = &self.data.catalog else {
             return Ok(0);
         };
-        let (steps, finalized) = catalog.retire_all_with_finalized(max_steps)?;
-        for ds in finalized {
-            self.data.quota.evict_dataset(ds);
-        }
-        Ok(steps)
+        catalog.retire_all_until_done(max_steps)
     }
 
     pub fn slab_fabric(&self) -> &Arc<replication::SlabFabric> {
@@ -345,12 +340,8 @@ impl AgentNode {
         if let Some(catalog) = &self.data.catalog {
             catalog.suspend_reclamation();
         }
-        if let Some(root) = &self.data.root_files {
-            root.suspend_reclamation();
-        }
-
         // Stop & join supervised background threads in LIFO order:
-        // heartbeat -> maintenance -> online_gc -> auto_seal -> orphan_gc -> healer.
+        // heartbeat -> maintenance -> online_gc -> auto_seal -> reclaim -> healer.
         capture(&mut failure, self.runtime.workers.shutdown());
 
         // Stop :7000 multiplexed RPC server so no new operations enter the Pool.
@@ -375,7 +366,6 @@ impl AgentNode {
         }
         drop(self.data.block_admin.take());
         drop(self.data.block_router.take());
-        drop(self.data.root_files.take());
         drop(self.data.catalog.take());
 
         if let Some(mut workers) = self.runtime.approval_workers.take() {

@@ -73,6 +73,8 @@ pub(crate) struct ReclaimState {
 }
 
 pub(crate) struct Inner {
+    pub(crate) admission_policy:
+        std::sync::OnceLock<std::sync::Arc<dyn crate::kv::PublicationPolicy>>,
     pub(super) decision_clock: std::sync::Arc<dyn model::time::Clock>,
     pub(crate) journal: JournalBackings,
     pub metrics: crate::telemetry::Metrics,

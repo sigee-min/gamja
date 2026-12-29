@@ -2,6 +2,8 @@
 
 Gamja enforces disk-class storage profiles end-to-end across foreground object writes, copies, multipart compositions, physical ILM transitions to Cold, repair, rebalance, and compaction using the validated per-disk inventory (`DiskInventoryRecord` / `MicroStoreDiskSettings`) and one typed, revisioned profile authority in the controller ops store.
 
+Treat a disk restored from an older image as a replacement and format it anew before joining, because rollback can reuse slab generations and erase votes.
+
 ## Core Guarantees
 
 - **Strict class selection**: `disk_class` is matched as a required label (`disk_class=<value>`), never a media preference.
@@ -103,4 +105,34 @@ After startup, check StatefulSet and PVC scheduling in the release namespace bef
 ```sh
 kubectl -n storage get gamjastoragetopologies,statefulsets,pvc,pods -o wide
 gamja storage-profile list
+```
+
+## Replacing a voting disk
+
+Every agent starts as a follower. A configured primary, a manual promotion and a controller election all need a current majority on every lane and a committed entry in the new term before serving clients. A pair needs both members. If a majority is unavailable, preserve the original devices and restore connectivity before proceeding.
+
+For a planned replacement, keep both the outgoing voter and its replacement reachable. Use a fresh store and a distinct replica ID for the replacement. Configure the existing voters and the learner as Tier 1 endpoints and give the learner the follower role. Set the same request on the participating agents, substituting the replica IDs from your deployment.
+
+```toml
+[replication.membership]
+action = "replace"
+retiring = "00000000000000000000000000000002"
+learner = "00000000000000000000000000000003"
+```
+
+The learner takes a checkpoint and catches up with later decisions. It must prove its assigned bodies before joining the vote. While the two voter sets overlap, elections and writes need a majority of each. If either majority is lost, restore the missing members. Keep the original devices until every lane has applied the final configuration. Then remove the outgoing endpoint and the membership request.
+
+To withdraw a learner before any lane enters joint membership, use `action = "withdraw"` with the same `learner` and omit `retiring`. Once a lane enters joint membership, finish the replacement.
+
+A replacement needs at least as many disks as the retiring member. The group pairs their disk IDs in sorted order and records the destination of each historical disk ID. Use fresh member and disk IDs. Each member can list up to 64 disks. The group can retain up to 64 historical disk IDs. Enrollment checks that both the joint and final configurations fit the 3,800-byte record limit.
+
+In a three-member group with equally sized inventories, one disk per member permits 64 replacements. Four disks permit 16 replacements and eight disks permit eight. An inventory change can change the remaining capacity.
+
+To add a disk to an existing member, provision the corresponding lanes on the participating agents and submit its disk ID. A device with multiple shard targets needs one registration per target. Keep each request until every lane records the addition. Placement excludes that target until all lanes agree on its store. Finish registration before replacing the member. Removing a single disk requires relocation.
+
+```toml
+[replication.membership]
+action = "add_disk"
+member = "00000000000000000000000000000002"
+disk = "00000000000000000000000000000005"
 ```

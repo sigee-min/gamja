@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     config::AgentConfig,
-    lifecycle::{AutoSealWorker, HealerWorker, OrphanGcWorker},
+    lifecycle::{AutoSealWorker, HealerWorker, ReclaimWorker},
 };
 use contracts::{
     agent::{AgentAdmin, MaintenanceKind, NodeState, OnlineGcRequest},
@@ -26,6 +26,7 @@ use transport::{
 };
 
 struct AgentMetricsSource {
+    replication: Option<Arc<crate::lifecycle::ReplicationCluster>>,
     admin: Arc<super::super::AgentAdminService>,
     router: Arc<pool::MicroStoreRouter>,
     rpc: Arc<RpcMetrics>,
@@ -57,7 +58,9 @@ impl MetricsSource for AgentMetricsSource {
         );
         let table = Some(self.table.telemetry_snapshot(self.rpc.table_snapshot()));
         MetricsSnapshot {
-            ready: !fenced && node_state != NodeState::Maintenance,
+            ready: !fenced
+                && node_state != NodeState::Maintenance
+                && self.replication.as_ref().is_none_or(|r| r.ready()),
             fenced,
             node_state,
             telemetry,
@@ -178,13 +181,17 @@ pub(super) fn start_rpc_and_metrics(
     if let Some(repl) = &repl_shield.replication {
         data.table_router.attach_decision_cluster(repl)?;
         repl.attach_peer_pool(Arc::clone(&storage.peer_pool))?;
-        repl.startup_follower_catchup()?;
+        let cluster = Arc::clone(repl);
+        server_cfg.ready = Some(Arc::new(move || cluster.require_ready()));
     }
 
     if let Some(handle) = &storage.bootstrap_handle
         && let Some(ctrl) = handle.controller().cloned()
     {
         let map = handle.cluster_map().clone();
+        if let Some(repl) = &repl_shield.replication {
+            repl.attach_cluster_map(map.clone());
+        }
         let peers = storage.peer_pool.clone();
         let leader = move |group| -> Result<transport::AgentEndpoint> {
             let lookup = || map.read(|state| state.group_leader(group));
@@ -224,9 +231,9 @@ pub(super) fn start_rpc_and_metrics(
         .unwrap_or_else(|| rpc_addr.to_string());
     repl_shield.admin.set_rpc_addr(advertised);
     *storage.server_slot.lock() = Some(server);
-
     let metrics = if let Some(metrics_bind) = config.network.metrics_bind {
         let source = Arc::new(AgentMetricsSource {
+            replication: repl_shield.replication.clone(),
             admin: repl_shield.admin.clone(),
             router: Arc::clone(&storage.microstore_router),
             rpc: rpc_metrics.clone(),
@@ -261,12 +268,43 @@ pub(super) fn spawn_background_workers(
     let node_budget = storage.microstore_router.memory_budget();
 
     if let Some(repl) = &repl_shield.replication {
+        let cluster = Arc::clone(repl);
+        // Startup waits for one attempt. It can submit durable writes, so the
+        // election worker must run it even when the caller is a Tokio task.
+        let (started, first) = std::sync::mpsc::channel();
+        let mut startup = Some(started);
+        workers
+            .spawn_periodic(
+                "gamja-replica-election",
+                config
+                    .replication
+                    .as_ref()
+                    .ok_or_else(|| Error::conflict("replication configuration missing"))?
+                    .rpc_timeout()
+                    .div_f32(4.0)
+                    .clamp(Duration::from_millis(50), Duration::from_millis(500)),
+                move || {
+                    if let Err(error) = cluster.tick() {
+                        log::warn(
+                            "gamja-agent",
+                            "replica not ready",
+                            &[Field::display("reason", &error)],
+                        );
+                    }
+                    if let Some(tx) = startup.take() {
+                        let _ = tx.send(());
+                    }
+                    Ok(())
+                },
+            )?
+            .wake();
+        first
+            .recv()
+            .map_err(|_| Error::backend_message("election worker stopped during startup"))?;
         if let Some(interval) = repl.sweep_interval() {
             HealerWorker::register(&workers, repl, node_budget, interval)?;
         }
-        if let Some(interval) = repl.orphan_scrub_interval() {
-            OrphanGcWorker::register(&workers, repl, node_budget, interval)?;
-        }
+        ReclaimWorker::register(&workers, repl, node_budget, repl.reclaim_interval())?;
         if let Some(interval) = repl.auto_seal_interval() {
             AutoSealWorker::register(&workers, repl, node_budget, interval)?;
         }
@@ -313,10 +351,8 @@ pub(super) fn spawn_background_workers(
     // Background catalog retirement & share orphan maintenance thread.
     let publications = crate::StackPublicationService::new(data.table_router.clone());
     let maint_catalog = data.catalog.clone();
-    let maint_quota = data.quota.clone();
-    let maint_root = storage.root_files.clone();
     workers.spawn("gamja-agent-maint", move |signal| {
-        maintenance_loop(publications, maint_catalog, maint_quota, maint_root, signal);
+        maintenance_loop(publications, maint_catalog, signal);
         Ok(())
     })?;
 

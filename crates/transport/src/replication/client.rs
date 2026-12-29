@@ -2,7 +2,7 @@
 
 use super::wire as repl_wire;
 use crate::client::{ClientConfig, Connection};
-use contracts::controller::{VoteReply, VoteRequest};
+use contracts::replication::{Ballot, BallotReply, CheckpointPage, CheckpointRequest, Fetch};
 use contracts::replication::{
     FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaId,
     ReplicateReply, ReplicatedBatch,
@@ -27,16 +27,7 @@ impl ReplicationClient {
         })
     }
 
-    /// Connect to a loopback-only plaintext replication peer (rejects non-loopback).
-    pub fn with_config(replica: ReplicaId, config: ClientConfig) -> Result<Self> {
-        replica.validate()?;
-        Ok(Self {
-            replica,
-            connection: Connection::replication_peer(config, None)?,
-        })
-    }
-
-    /// Connect to a replication peer authenticated with mutual TLS and Bearer token.
+    /// Connect to a peer with mutual TLS.
     pub fn with_tls(
         replica: ReplicaId,
         config: ClientConfig,
@@ -85,16 +76,25 @@ impl QuorumReplica for ReplicationClient {
         )
     }
 
-    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
-        request.validate()?;
+    fn ballot(&self, request: Ballot) -> Result<BallotReply> {
+        request.group().validate()?;
         let encoder = repl_wire::encode_req(repl_wire::CMD_REQUEST_VOTE, &request)?;
         self.connection
             .message(repl_wire::PATH_QUORUM_VOTE, encoder, repl_wire::decode_wire)
     }
 
+    fn checkpoint_page(&self, request: CheckpointRequest) -> Result<CheckpointPage> {
+        let encoder = repl_wire::encode_req(repl_wire::CMD_FETCH_LOG, &Fetch::Checkpoint(request))?;
+        self.connection.message(
+            repl_wire::PATH_QUORUM_FETCH,
+            encoder,
+            repl_wire::decode_wire,
+        )
+    }
+
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
         request.validate()?;
-        let encoder = repl_wire::encode_req(repl_wire::CMD_FETCH_LOG, &request)?;
+        let encoder = repl_wire::encode_req(repl_wire::CMD_FETCH_LOG, &Fetch::Entries(request))?;
         let response = self
             .connection
             .post(repl_wire::PATH_QUORUM_FETCH, encoder.finish()?)?;

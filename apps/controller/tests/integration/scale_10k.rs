@@ -194,7 +194,7 @@ fn leader_grace_window_suppresses_expired_lease_during_grace_and_fences_after_gr
             (r2, NodeState::Active),
             (r3, NodeState::Active),
         ],
-        AuthorityTerm(2),
+        AuthorityTerm(1),
         2,
     )?;
     assert!(!c.admin.cluster_snapshot()?.replica_groups[0].sub_quorum_fail_closed);

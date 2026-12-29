@@ -586,7 +586,7 @@ fn start_mock_controller(
                         AdminOpKind::SetRebalanceThrottle { target, mbps } => { g.throttle_limits.push(RebalanceThrottleRecord { target: target.clone(), mbps: *mbps, updated_at_ms: now_ms }); format!("throttle={mbps}") }
                         AdminOpKind::SetNodeState { target_node_id, request } => { g.agents.iter_mut().filter(|a| a.node_id == *target_node_id).for_each(|a| a.node_state = request.state); format!("state={}", request.state.as_str()) }
                         AdminOpKind::DrainRack { rack_id, .. } => { let mut n = 0; for a in g.agents.iter_mut().filter(|a| a.rack == *rack_id) { a.node_state = NodeState::Draining; n += 1; } if n == 0 { return Chr::json(404, transport::http_json::encode_status_error_body(404, "empty rack")); } format!("drained {n}") }
-                        AdminOpKind::PromoteTerm { target_node_id, request } => { let rid = g.agents.iter().find(|a| a.node_id == *target_node_id).unwrap().replica_id; for gr in g.groups.iter_mut().filter(|gr| gr.group_id == request.group) { (gr.leader_replica, gr.term, gr.sub_quorum_fail_closed) = (rid, request.new_term, false); } format!("promoted {target_node_id}") }
+                        AdminOpKind::PromoteTerm { target_node_id, request } => { let rid = g.agents.iter().find(|a| a.node_id == *target_node_id).unwrap().replica_id; for gr in g.groups.iter_mut().filter(|gr| gr.group_id == request.group) { (gr.leader_replica, gr.term, gr.sub_quorum_fail_closed) = (rid, gr.term.next().unwrap(), false); } format!("promoted {target_node_id}") }
                         _ => "ok".into(),
                     };
                     let mut e = AuditEntry { seq: g.audit.len() as u64 + 1, timestamp_ms: now_ms, actor: op.on_behalf_of.clone(), actor_role: PeerRole::Console, action: op.op.action_name().into(), target: op.op.target_label(), confirmation_digest: Some(op.confirmation_digest.clone()), outcome: "ok".into(), detail: detail.clone(), prev_hash: g.audit.last().map_or([0; 32], |x| x.entry_hash), entry_hash: [0; 32] };
@@ -1033,7 +1033,7 @@ GET /v1/autopilot/status | 200 | - | {{"chain_valid":true}}
             && !wire[0].contains("sk-or-v1-leaked")
             && ops.len() == 3
             && audit.entries.len() == 3
-            && matches!(&ops[0].op, AdminOpKind::PromoteTerm { target_node_id, request } if target_node_id == "node-02" && request.group == grp(9) && request.force_subquorum)
+            && matches!(&ops[0].op, AdminOpKind::PromoteTerm { target_node_id, request } if target_node_id == "node-02" && request.group == grp(9))
             && matches!(&ops[1].op, AdminOpKind::DrainRack { rack_id, .. } if rack_id == "rack-a")
             && matches!(&ops[2].op, AdminOpKind::SetNodeState { target_node_id, request } if target_node_id == "node-03" && request.state == NodeState::Draining)
     );

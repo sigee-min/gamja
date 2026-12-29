@@ -34,7 +34,10 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
-use volume::Snapshot;
+use volume::{
+    PAGE_BYTES, Snapshot, budget::MAX_WRITE_BYTES, journal::approval::ProjectionOrigin,
+    tree::max_appended_pages,
+};
 
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const REGISTRY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -263,8 +266,8 @@ impl S3EventDispatcherRuntime {
             .map(|advance| advance.new_cursor)
             .min()
             .unwrap_or(0);
-        let (prune_keys, more_to_prune) = collect_prunable_keys(head, min_cursor)?;
-        commit_cursors_and_prunes(shard, &updates, &prune_keys)?;
+        let (pruned, more_to_prune) =
+            commit_cursors_and_prunes(shard, &updates, &head, min_cursor)?;
         let fn_adv = &advances[0];
         let rag_adv = &advances[1];
 
@@ -300,10 +303,10 @@ impl S3EventDispatcherRuntime {
                 .expired_auto_rag
                 .fetch_add(rag_adv.expired as u64, Ordering::Relaxed);
         }
-        if !prune_keys.is_empty() {
+        if pruned != 0 {
             self.metrics
                 .pruned_events
-                .fetch_add(prune_keys.len() as u64, Ordering::Relaxed);
+                .fetch_add(pruned as u64, Ordering::Relaxed);
         }
 
         Ok(ShardDispatchReport {
@@ -311,7 +314,7 @@ impl S3EventDispatcherRuntime {
             dispatched_auto_rag: rag_adv.dispatched,
             expired_function: fn_adv.expired,
             expired_auto_rag: rag_adv.expired,
-            pruned: prune_keys.len(),
+            pruned,
             more_work: advances.iter().any(|adv| adv.hit_batch_cap) || more_to_prune,
         })
     }
@@ -551,32 +554,12 @@ fn scan_s3_events_bounded(
     Ok(entries)
 }
 
-fn collect_prunable_keys(
-    entries: Vec<(Vec<u8>, Vec<u8>)>,
-    min_cursor: u64,
-) -> Result<(Vec<Vec<u8>>, bool)> {
-    if min_cursor == 0 {
-        return Ok((Vec::new(), false));
-    }
-    let mut keys = Vec::new();
-    for (key, _) in entries {
-        let seq = decode_s3_event_key(&key)
-            .ok_or_else(|| Error::corruption("invalid S3 object-event outbox key"))?;
-        if seq <= min_cursor {
-            keys.push(key);
-        } else {
-            break;
-        }
-    }
-    let more = keys.len() >= S3_EVENT_DISPATCH_BATCH_MAX;
-    Ok((keys, more))
-}
-
 fn commit_cursors_and_prunes(
     shard: &MicroStoreShard,
     cursors: &[(&str, u64)],
-    prune_keys: &[Vec<u8>],
-) -> Result<()> {
+    entries: &[(Vec<u8>, Vec<u8>)],
+    min_cursor: u64,
+) -> Result<(usize, bool)> {
     let cursor_rows: Vec<_> = cursors
         .iter()
         .map(|(subscriber, seq)| {
@@ -586,18 +569,32 @@ fn commit_cursors_and_prunes(
             )
         })
         .collect();
-    let mut ops = Vec::with_capacity(prune_keys.len() + cursor_rows.len());
+    let mut ops = Vec::with_capacity(entries.len() + cursor_rows.len());
+    let mut pages = ProjectionOrigin::max_pages();
     for (key, value) in &cursor_rows {
+        pages += max_appended_pages([(key.len(), Some(value.len()))]);
         ops.push(KvBatchOp::Put(key, value));
     }
-    for key in prune_keys {
+    let mut more = false;
+    for (key, _) in entries {
+        let seq = decode_s3_event_key(key)
+            .ok_or_else(|| Error::corruption("invalid S3 object-event outbox key"))?;
+        if seq > min_cursor {
+            break;
+        }
+        pages += max_appended_pages([(key.len(), None)]);
+        if pages > MAX_WRITE_BYTES / PAGE_BYTES {
+            more = true;
+            break;
+        }
         ops.push(KvBatchOp::Delete(key));
     }
-    if ops.is_empty() {
-        return Ok(());
+    if !ops.is_empty() {
+        let cap_hint = ops.len().saturating_mul(48);
+        shard
+            .kv_durability()
+            .commit_replicated_batch(DatasetId::SYSTEM.0, &ops, cap_hint)?;
     }
-    let cap_hint = ops.len().saturating_mul(48);
-    shard
-        .kv_durability()
-        .commit_replicated_batch(DatasetId::SYSTEM.0, &ops, cap_hint)
+    let pruned = ops.len() - cursor_rows.len();
+    Ok((pruned, more || pruned == S3_EVENT_DISPATCH_BATCH_MAX))
 }

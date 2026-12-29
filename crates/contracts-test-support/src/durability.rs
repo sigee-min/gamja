@@ -1,3 +1,4 @@
+use contracts::slab::publication::{Decision, Epoch};
 use contracts::storage::KvDurabilityPort;
 use model::Result;
 use parking_lot::Mutex;
@@ -91,6 +92,15 @@ impl LocalDurability {
     }
 }
 impl KvDurabilityPort for LocalDurability {
+    fn acquisition_epoch(&self) -> Result<Epoch> {
+        Ok(Default::default())
+    }
+    fn approve_acquisition(&self, decision: &Decision<'_>) -> Result<u64> {
+        if decision.publishing() {
+            self.commit.check()?;
+        }
+        decision.apply_local()
+    }
     fn read_fence(&self, _: u64, _: Option<&[u8]>) -> Result<()> {
         self.reads.record();
         Ok(())

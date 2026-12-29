@@ -15,16 +15,15 @@ use crate::{
     projection::keys::{self, ProjectionCatalogRecord},
 };
 use contracts::{
-    BlobPort, OperationAllocator,
     files::FilesError,
     storage::KvDurabilityPort,
     unified_view::{
         ProjectedChunkSpan, ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode,
-        ProjectionRef, encode_receipt_span_bytes, validate_entry_name,
+        encode_receipt_span_bytes, validate_entry_name,
     },
 };
-use model::{CommittedObject, Error, OperationDecision, PreparedReceipt, Result};
-use std::{collections::HashSet, io::Cursor, sync::Arc};
+use model::{DatasetId, Error, Result};
+use std::{collections::HashSet, sync::Arc};
 use volume::{KvOp, Store};
 
 /// Borrowed store and durability dependencies for projection overlay metadata mutations.
@@ -39,8 +38,7 @@ pub(in crate::projection) struct OverlayStoreContext<'a> {
 pub(in crate::projection) struct OverlayWriteContext<'a> {
     pub(in crate::projection) store: &'a Arc<Store>,
     pub(in crate::projection) durability: &'a Arc<dyn KvDurabilityPort>,
-    pub(in crate::projection) blob: &'a dyn BlobPort,
-    pub(in crate::projection) allocator: &'a dyn OperationAllocator,
+    pub(in crate::projection) runtime: &'a crate::approval::Runtime,
 }
 
 fn open_overlay_view(
@@ -89,43 +87,56 @@ pub(in crate::projection) fn write_file_overlay(
         "projected write offset overflow".into(),
     ))?;
 
-    let receipt = prepare_and_commit_blob(ctx.blob, ctx.allocator, record, inode_id, data)?;
-    let previous_live = live_receipt_operations(Some(&inode))?;
-    let new_span = ProjectedChunkSpan::from_receipt(offset, write_len, &receipt);
-    let new_spans = splice_spans(&inode.spans, new_span)?;
-    inode.spans = new_spans;
-    inode.size_bytes = inode.size_bytes.max(write_end);
-    inode.mtime_secs = now_secs;
+    let runtime = ctx.runtime;
+    runtime.require_writable()?;
+    let submit = |bytes| runtime.stage_pages(DatasetId::SYSTEM, bytes);
+    let mut stream = crate::blob::journal::Stream::new(DatasetId::SYSTEM)?;
+    let result = (|| {
+        stream.prepare(&runtime.pool().blob(), &mut &data[..], submit)?;
+        let receipt = stream.stage.receipt(DatasetId::SYSTEM, stream.attempt)?;
+        let previous_live = live_receipt_operations(Some(&inode))?;
+        let new_span = ProjectedChunkSpan::from_receipt(offset, write_len, &receipt);
+        let new_spans = splice_spans(&inode.spans, new_span)?;
+        inode.spans = new_spans;
+        inode.size_bytes = inode.size_bytes.max(write_end);
+        inode.mtime_secs = now_secs;
 
-    let encoded_inode = keys::encode_inode(&inode)?;
-    let rkey = keys::proj_overlay_receipt_key(
-        &record.projection_id,
-        inc,
-        inode_id,
-        receipt.operation_id.0,
-    );
-    let rpayload = crate::branch::keys::encode_receipt_payload(&receipt, &[])?;
-    let live = live_receipt_operations(Some(&inode))?;
-    let fixed = [
-        KvOp::Put(&ikey, &encoded_inode),
-        KvOp::Put(&rkey, &rpayload),
-    ];
-    if previous_live.is_subset(&live) {
-        // Appends and partial writes that preserve every previous receipt require no
-        // retirement scan or intent, even for an inode with many receipt pages.
-        mutation.write_batch(&fixed)?;
-    } else {
-        publish_with_retirement(
-            &view,
-            &mutation,
+        let encoded_inode = keys::encode_inode(&inode)?;
+        let rkey = keys::proj_overlay_receipt_key(
             &record.projection_id,
             inc,
             inode_id,
-            &live,
+            receipt.operation_id.0,
+        );
+        let rpayload = crate::branch::keys::encode_receipt_payload(&receipt, &[])?;
+        let live = live_receipt_operations(Some(&inode))?;
+        let fixed = [
+            KvOp::Put(&ikey, &encoded_inode),
+            KvOp::Put(&rkey, &rpayload),
+        ];
+        let retire = !previous_live.is_subset(&live);
+        let intent = keys::proj_retirement_key(&record.projection_id, inc, inode_id);
+        mutation.publish_projection(
+            runtime,
+            &stream,
             &fixed,
+            retire.then_some(intent.as_slice()),
         )?;
+        if retire {
+            report_retirement_result(
+                &record.projection_id,
+                drain_retirement(&view, &mutation, &record.projection_id, inc, inode_id),
+            );
+        }
+        Ok(write_len)
+    })();
+    if let Err(error) = &result
+        && !matches!(error, Error::OutcomeUnknown(_))
+        && runtime.require_healthy().is_ok()
+    {
+        stream.cancel(submit)?;
     }
-    Ok(write_len)
+    result
 }
 
 pub(in crate::projection) fn create_entry_overlay(
@@ -347,25 +358,6 @@ fn load_dir_inode(
         return Err(FilesError::NotDirectory.into());
     }
     Ok(inode)
-}
-
-fn prepare_and_commit_blob(
-    blob: &dyn BlobPort,
-    allocator: &dyn OperationAllocator,
-    record: &ProjectionRef,
-    inode_id: u64,
-    data: &[u8],
-) -> Result<PreparedReceipt> {
-    let op_id = allocator.allocate_operation(model::DatasetId::SYSTEM)?;
-    let mut cursor = Cursor::new(data);
-    let receipt = blob.prepare(model::DatasetId::SYSTEM, op_id, &mut cursor)?;
-    blob.apply_decision(&OperationDecision::Committed(CommittedObject {
-        dataset_id: model::DatasetId::SYSTEM,
-        key: format!("proj/{}/inode/{}", record.projection_id, inode_id),
-        generation: 1,
-        receipt: receipt.clone(),
-    }))?;
-    Ok(receipt)
 }
 
 /// Splice `new_span` into sorted non-overlapping `existing` spans, preserving untouched

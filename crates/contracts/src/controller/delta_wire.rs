@@ -189,6 +189,7 @@ impl NodeDescriptor {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeartbeatQuorum {
+    pub election: Option<crate::replication::ElectionReport>,
     pub fenced: bool,
     pub draining: bool,
     #[serde(with = "crate::binary_serde::vec_u8_len")]
@@ -198,6 +199,7 @@ pub struct HeartbeatQuorum {
 impl HeartbeatQuorum {
     pub fn from_status(status: &crate::agent::AgentStatus) -> Option<Self> {
         status.replication.as_ref().map(|r| Self {
+            election: None,
             fenced: r.fenced,
             draining: status.activity.draining,
             peers: r.peers.clone(),

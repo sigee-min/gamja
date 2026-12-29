@@ -6,7 +6,7 @@
 //! pin bounds into one [`PinBounds`] and walk the stage keyspace exactly once, while each visited
 //! stage still carries per-domain [`PinDomains`] attribution for extent auditing.
 
-use super::{RootReason, RootReference};
+use super::RootReference;
 use crate::blob::{format as blob_format, gc as blob_gc, keys as blob_keys};
 use model::{DatasetId, OperationId, Result};
 use volume::Snapshot;
@@ -129,7 +129,7 @@ pub(crate) fn visit_pinned_committed_stages(
     Ok(())
 }
 
-/// Emit the receipt of every committed stage retained by `bounds` as a [`RootReason::Live`] root.
+/// Emit the receipt of every committed stage retained by `bounds`.
 pub fn visit_pinned_stage_receipts(
     source: &Snapshot,
     bounds: PinBounds,
@@ -138,7 +138,6 @@ pub fn visit_pinned_stage_receipts(
     visit_pinned_committed_stages(source, bounds, &mut |pinned| {
         emit(RootReference {
             receipt: pinned.stage.receipt(pinned.dataset, pinned.operation)?,
-            reason: RootReason::Live,
         })
     })
 }

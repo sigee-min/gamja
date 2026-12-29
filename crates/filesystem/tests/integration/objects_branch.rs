@@ -96,41 +96,38 @@ impl ObjectBranchView for BranchView {
         }
         Ok(snap.get(key)?.map(|v| v.as_slice().to_vec()))
     }
-    fn put(&self, key: &[u8], val: &[u8]) -> Result<()> {
+    fn publish(
+        &self,
+        key: &[u8],
+        input: &mut dyn std::io::Read,
+        encode: &dyn Fn(&model::PreparedReceipt) -> model::Result<Vec<u8>>,
+        check: &dyn Fn(Option<&[u8]>) -> model::Result<model::ObjectMutation>,
+    ) -> model::Result<(contracts::PreparedBlob, model::ObjectMutation)> {
+        let (ds, _) = filesystem::objects::parse_dataset_obj_key(key).ok_or(Error::Unauthorized)?;
+        let body = TestBlob(self.store.clone()).prepare_with_size(
+            ds,
+            OperationId((self.store.generation()? as u128) << 64),
+            input,
+        )?;
+        let mutation = self.edit(&[(key, &encode(&body.receipt)?)], check)?;
+        Ok((body, mutation))
+    }
+    fn edit(
+        &self,
+        edits: &[(&[u8], &[u8])],
+        check: &dyn Fn(Option<&[u8]>) -> Result<ObjectMutation>,
+    ) -> Result<ObjectMutation> {
         if self.id.is_main() {
             return Err(Error::InvalidArgument("main write".into()));
         }
-        let (ok, enc) = (self.okey(key), [&[1u8], val].concat());
-        self.store
-            .transaction_wait(Duration::from_secs(2), |tx| tx.put(&ok, &enc))
-    }
-    fn put_receipt(
-        &self,
-        key: &[u8],
-        r: &PreparedReceipt,
-        meta: &[u8],
-        classify: &dyn Fn(Option<&[u8]>) -> Result<ObjectMutation>,
-    ) -> Result<ObjectMutation> {
-        let mutation = classify(self.get(key)?.as_deref())?;
-        let b = [
-            b"\x82BR_RCPT\0".as_slice(),
-            &r.dataset_id.0.to_be_bytes(),
-            &r.operation_id.0.to_be_bytes(),
-            &r.content_hash.0,
-            &r.logical_bytes.to_be_bytes(),
-            meta,
-        ]
-        .concat();
-        self.put(key, &b)?;
+        let mutation = check(self.get(edits[0].0)?.as_deref())?;
+        self.store.transaction_wait(Duration::from_secs(2), |tx| {
+            for (key, value) in edits {
+                tx.put(&self.okey(key), &[&[1u8][..], *value].concat())?;
+            }
+            Ok(())
+        })?;
         Ok(mutation)
-    }
-    fn delete(&self, key: &[u8]) -> Result<()> {
-        if self.id.is_main() {
-            return Err(Error::InvalidArgument("main delete".into()));
-        }
-        let ok = self.okey(key);
-        self.store
-            .transaction_wait(Duration::from_secs(2), |tx| tx.put(&ok, &[0]))
     }
     fn scan_prefix(
         &self,
@@ -222,15 +219,10 @@ fn open_fo(
     BranchFo,
     Arc<BranchedObjectService>,
 ) {
-    let (store, meta, blob, fs) = open_fs_ports(img, create);
+    let (store, _, blob, fs) = open_fs_ports(img, create);
     let bs = Arc::new(BranchStore::new(store));
     let fo = Arc::new(FileObjects::new(fs).unwrap());
-    let branched = Arc::new(BranchedObjectService::new(
-        fo.clone(),
-        bs.clone(),
-        blob.clone(),
-        meta,
-    ));
+    let branched = Arc::new(BranchedObjectService::new(fo.clone(), bs.clone()));
     (bs, blob, fo, branched)
 }
 
@@ -388,7 +380,7 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
         Err(Error::NotFound)
     ));
 
-    // Large (> 48 KiB) and small payloads both route through SyncBlobPort and support rename.
+    // Large (> 48 KiB) and small payloads both route through immutable receipts and support rename.
     let large = vec![0x5Au8; 64 * 1024];
     put_br(&branched, "large.bin", &large, b"meta-lg", Some(&fa));
     assert_eq!(read_br(&branched, "large.bin", Some(&fa)).1, large);

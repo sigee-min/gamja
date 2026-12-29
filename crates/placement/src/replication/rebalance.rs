@@ -55,7 +55,7 @@ impl ClusterMap {
         }
 
         let indices = self.select_replacement_indices(
-            replacement_key(slab_loc.slab_id, epoch),
+            replacement_key(slab_loc.slab_id.slot, epoch),
             shard_bytes,
             policy,
             exclude_replicas,

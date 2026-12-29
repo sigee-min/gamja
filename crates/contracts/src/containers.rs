@@ -55,7 +55,7 @@ pub struct Container {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_token: Option<String>,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
     pub kind: Kind,
@@ -112,7 +112,7 @@ pub trait Directory: Send + Sync {
 
     fn bucket_instance(&self, name: &str) -> Result<BucketInstance> {
         match self.bucket_lifecycle(name)? {
-            BucketLifecycle::Active(c) => Ok(c.bucket_instance()),
+            BucketLifecycle::Active(c) => c.bucket_instance(),
             _ => Err(model::Error::NotFound),
         }
     }
@@ -173,21 +173,35 @@ pub struct BucketInstance {
 }
 
 /// The ownership reservation and the catalog share this token format.
-pub fn bucket_creation_token(bucket: &str, generation: u64, attempt: u64) -> String {
-    format!("{bucket}:{generation}:{attempt}")
+pub fn bucket_creation_token(
+    bucket: &str,
+    generation: u64,
+    attempt: u64,
+    nonce: [u8; 16],
+) -> String {
+    format!(
+        "{bucket}:{generation:016x}{attempt:016x}{}",
+        model::hex::encode(&nonce)
+    )
 }
 
-pub fn bucket_owner_generation(bucket: &str, token: &str) -> Option<u64> {
-    let (name, suffix) = token.split_once(':')?;
-    let (generation, attempt) = suffix.split_once(':')?;
-    let positive = |part: &str| {
-        if part.starts_with(['0', '+']) {
-            return None;
-        }
-        part.parse::<u64>().ok()
+pub fn bucket_attempt(bucket: &str, token: &str) -> Result<(u64, u64)> {
+    let raw = token
+        .strip_prefix(bucket)
+        .and_then(|t| t.strip_prefix(':'))
+        .filter(|t| {
+            t.len() == 64
+                && t.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        .ok_or(model::Error::Unauthorized)?;
+    let number = |s: &str| {
+        u64::from_str_radix(s, 16)
+            .ok()
+            .filter(|n| *n != 0)
+            .ok_or(model::Error::Unauthorized)
     };
-    positive(attempt)?;
-    (name == bucket).then_some(positive(generation)?)
+    Ok((number(&raw[..16])?, number(&raw[16..32])?))
 }
 impl BucketInstance {
     pub fn id(self) -> String {
@@ -195,20 +209,18 @@ impl BucketInstance {
     }
 }
 impl Container {
-    pub fn bucket_instance(&self) -> BucketInstance {
-        BucketInstance {
+    pub fn bucket_instance(&self) -> Result<BucketInstance> {
+        Ok(BucketInstance {
             dataset: DatasetId(self.dataset),
             revision: self.revision,
-            owner_generation: self
-                .creation_token
-                .as_deref()
-                .and_then(|token| bucket_owner_generation(&self.name, token))
-                .unwrap_or_default(),
-        }
+            owner_generation: match &self.creation_token {
+                Some(token) => bucket_attempt(&self.name, token)?.0,
+                None => 0,
+            },
+        })
     }
-    /// Stable S3 ownership identity across deletion and same-name recreation.
     pub fn bucket_instance_id(&self) -> String {
-        self.bucket_instance().id()
+        format!("{}:{}", self.dataset, self.revision)
     }
 }
 
@@ -294,6 +306,15 @@ pub mod ownership {
 
     pub const BUCKET_OWNER_S3_PREFIX: &str = "authz-bucket-owner/v1/s3/";
 
+    pub fn set_record_value(item: &mut crate::table::Item, value: Vec<u8>) {
+        use crate::table::AttributeValue::B;
+        item.insert(
+            "rev".into(),
+            B(model::ChunkId::from_bytes(&value).0.to_vec()),
+        );
+        item.insert("val".into(), B(value));
+    }
+
     /// Exact revision guard used by auth record writes, including owner closure.
     pub fn revision_condition(rev: model::ChunkId) -> crate::table::ConditionExpr {
         crate::table::ConditionExpr {
@@ -348,7 +369,7 @@ pub mod ownership {
         }
 
         pub fn into_action(self, bucket: &Container) -> Result<TransactWriteAction> {
-            if self.bucket != bucket.name || self.instance != bucket.bucket_instance() {
+            if self.bucket != bucket.name || self.instance != bucket.bucket_instance()? {
                 return Err(model::Error::Unauthorized);
             }
             Ok(self.action)
@@ -386,4 +407,26 @@ pub mod ownership {
             write: &PolicyWrite,
         ) -> Result<PolicyPlan>;
     }
+}
+
+pub fn validate_create(r: &Create) -> Result<()> {
+    let name = &r.name;
+    if !(3..=63).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || name.starts_with('-')
+        || name.ends_with('-')
+        || r.mode.is_some_and(|m| m > 0o777)
+        || r.creation_token
+            .as_deref()
+            .is_some_and(|t| t.is_empty() || t.len() > 128 || t.chars().any(char::is_control))
+        || (r.kind == Kind::Bucket
+            && (r.read_only || r.uid.is_some() || r.gid.is_some() || r.mode.is_some()))
+    {
+        return Err(model::Error::InvalidArgument(
+            "invalid container name or settings".into(),
+        ));
+    }
+    Ok(())
 }

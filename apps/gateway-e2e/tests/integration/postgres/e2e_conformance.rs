@@ -772,16 +772,16 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
     }
     assert_eq!(prod.query_ok("COMMIT").await.tx_status, b'I');
 
-    let rr = ReceiveMessageReq {
+    let mut rr = ReceiveMessageReq {
+        wait_time_seconds: Some(5),
         queue_url: q.queue_url.clone(),
         max_number_of_messages: Some(10),
         ..Default::default()
     };
     let recv = sqs.receive_message(&rr).await.unwrap();
-    assert_eq!(
-        (recv.messages.len(), recv.messages[0].body.as_str()),
-        (1, "pgwire-tx-event")
-    );
+    rr.wait_time_seconds = None;
+    assert_eq!(recv.messages.len(), 1);
+    assert_eq!(recv.messages[0].body, "pgwire-tx-event");
     assert_eq!(
         prod.query_ok("SELECT id, label FROM items ORDER BY id ASC")
             .await

@@ -500,7 +500,9 @@ pub(crate) async fn buckets(
             &req,
             "s3:ListBucket",
             Some(bucket),
-            container.bucket_instance(),
+            container
+                .bucket_instance()
+                .map_err(crate::object::storage_error)?,
             None,
         )
         .await?

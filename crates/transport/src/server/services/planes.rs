@@ -70,6 +70,7 @@ crate::cfg_items! {
         #[derive(Clone, Default)]
         pub struct FilesServices {
             pub default: Option<Arc<dyn FilesPort>>,
+            pub default_dataset: Option<DatasetId>,
             pub datasets: std::collections::BTreeMap<u64, Arc<dyn FilesPort>>,
             pub resolver: Option<Arc<FilesDatasetResolver>>,
             pub admission: Option<Arc<FilesAdmissionHook>>,
@@ -104,6 +105,7 @@ crate::cfg_items! {
                 &self,
                 dataset: Option<DatasetId>,
             ) -> model::Result<ResolvedFilesPort> {
+                let dataset = dataset.or(self.default_dataset);
                 let lease = match (dataset, &self.admission) {
                     (Some(ds), Some(admit)) => Some(admit(ds)?),
                     _ => None,

@@ -88,14 +88,9 @@ pub(super) struct WholeDigest {
 }
 
 impl WholeDigest {
-    pub(super) fn new(expected_chunks: u64) -> Self {
-        Self::new_mode(expected_chunks, false)
-    }
-
     pub(super) fn new_mode(expected_chunks: u64, merkle_digest: bool) -> Self {
         let mode = if merkle_digest {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(b"gamja/blob/merkle-manifest/v1\0");
+            let hasher = super::super::format::manifest_hasher();
             DigestMode::Merkle(hasher)
         } else {
             DigestMode::Raw((expected_chunks != 1).then(blake3::Hasher::new))
@@ -254,7 +249,7 @@ impl NativeBlob {
         self.manifest_at(snapshot, receipt, offset, active, memory)
     }
 
-    pub(super) fn manifest_borrowed<'a>(
+    pub(crate) fn manifest_borrowed<'a>(
         &self,
         snapshot: &'a Snapshot,
         receipt: &PreparedReceipt,

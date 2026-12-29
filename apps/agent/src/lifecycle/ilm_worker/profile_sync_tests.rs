@@ -7,7 +7,7 @@ use crate::{
 };
 use contracts::{
     ObjectService,
-    containers::{BucketInstance, Create, Directory, Kind as ContainerKind, UploadActivity},
+    containers::{BucketInstance, Directory, UploadActivity},
     controller::{AgentRecord, ControllerRoute, DiskInventoryRecord},
     object_meta,
     ops::{
@@ -15,7 +15,6 @@ use contracts::{
         StorageProtectionPolicy, StorageTier,
     },
     replication::ReplicaId,
-    slab::SlabId,
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
 use parking_lot::Mutex;
@@ -206,21 +205,13 @@ fn enrolled_profile_sync_gates_startup_and_keeps_complete_snapshots() -> Result<
         Arc::new(NoUploads),
     )?;
     let mk_b = |name: &str| {
-        cat.create(Create {
-            kind: ContainerKind::Bucket,
-            name: name.into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        })
+        cat.create_fixture(crate::test_support::outbox_fixture::create_bucket_req(name))
     };
     let (b1, b2) = (mk_b("bound")?, mk_b("unbound")?);
     let (ds1, inst1, inst2) = (
         DatasetId(b1.dataset),
-        b1.bucket_instance(),
-        b2.bucket_instance(),
+        b1.bucket_instance()?,
+        b2.bucket_instance()?,
     );
     let reg = Arc::new(StorageProfileRegistry::new());
     let obj: Arc<dyn ObjectService> = Arc::new(
@@ -359,7 +350,7 @@ fn enrolled_profile_sync_gates_startup_and_keeps_complete_snapshots() -> Result<
     assert!(
         !sp.slab_ids.is_empty()
             && sp.shard_nodes.len() == 3
-            && fabric.slab_storage_profile(SlabId(sp.slab_ids[0])).as_ref() == Some(&p1)
+            && fabric.slab_storage_profile(sp.slab_ids[0]).as_ref() == Some(&p1)
     );
     assert!(reg.resolve_for_bucket(inst2)?.is_none());
     assert!(matches!(
@@ -440,15 +431,10 @@ fn enrolled_profile_sync_gates_startup_and_keeps_complete_snapshots() -> Result<
         backing_devices: vec![],
     }];
     let node = AgentNode::start(dcfg)?;
-    let db = test_pki().catalog(node.rpc_addr())?.create(Create {
-        kind: ContainerKind::Bucket,
-        name: "direct".into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    })?;
+    let db = test_pki().create(
+        node.rpc_addr(),
+        crate::test_support::outbox_fixture::create_bucket_req("direct"),
+    )?;
     test_pki()
         .s3_objects(node.rpc_addr(), "user")?
         .put_object_bytes(
@@ -587,19 +573,16 @@ fn enrolled_zero_ilm_interval_retries_and_refreshes_bindings() -> Result<()> {
         shards_override: Some(1),
         backing_devices: vec!["dev-0".into()],
     }];
+    let node = crate::replicated_pair::before_enrollment(&mut cfg)?;
+    let b = test_pki().create(
+        node.rpc_addr(),
+        crate::test_support::outbox_fixture::create_bucket_req("bound"),
+    )?;
+    node.shutdown()?;
     let node = AgentNode::start(cfg)?;
-    let b = test_pki().catalog(node.rpc_addr())?.create(Create {
-        kind: ContainerKind::Bucket,
-        name: "bound".into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    })?;
     let (ds, inst, obj) = (
         DatasetId(b.dataset),
-        b.bucket_instance(),
+        b.bucket_instance()?,
         test_pki().s3_objects(node.rpc_addr(), "user")?,
     );
     let mk_p = |rev| StorageProfile {
@@ -683,7 +666,7 @@ fn enrolled_zero_ilm_interval_retries_and_refreshes_bindings() -> Result<()> {
         );
         assert_eq!(
             node.slab_fabric()
-                .slab_storage_profile(SlabId(sp.slab_ids[0]))
+                .slab_storage_profile(sp.slab_ids[0])
                 .as_ref(),
             Some(want),
             "{key}"

@@ -1,7 +1,7 @@
 //! Binary on-disk headers, stripe geometry, and adaptive erasure profile definitions for `SlabFabric`.
 #![forbid(unsafe_code)]
 
-use contracts::slab::{SLAB_BYTES, ShardLoc, SlabId, SlabLoc};
+use contracts::slab::{SLAB_BYTES, ShardLoc, SlabLoc, SlabRef};
 use model::{
     Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian, Magic, seal_blake3_frame, verify_blake3_frame},
@@ -176,7 +176,7 @@ pub fn encode_slab_loc_into(w: &mut BinaryWriter, loc: &SlabLoc) -> Result<()> {
             "SlabLoc requires nonzero slab_id and primary_node".into(),
         ));
     }
-    w.write_u64_be(loc.slab_id.0);
+    w.write_bytes(&loc.slab_id.to_bytes());
     w.write_str_u16(&loc.primary_node, 256, "primary_node", Endian::Big)?;
     w.write_bytes(&loc.primary_replica);
     let count = u8::try_from(loc.shards.len())
@@ -191,7 +191,7 @@ pub fn encode_slab_loc_into(w: &mut BinaryWriter, loc: &SlabLoc) -> Result<()> {
 }
 
 pub fn decode_slab_loc(r: &mut BinaryReader<'_>, label: &'static str) -> Result<SlabLoc> {
-    let slab_id = SlabId(r.read_u64_be()?);
+    let slab_id = SlabRef::read(r)?;
     let primary_node = r.read_str_u16(256, label, Endian::Big)?.to_owned();
     let primary_replica = r.read_bytes::<16>()?;
     let count = usize::from(r.read_u8()?);
@@ -221,7 +221,7 @@ pub fn decode_slab_loc(r: &mut BinaryReader<'_>, label: &'static str) -> Result<
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentHeader {
     pub version: u16,
-    pub slab_id: SlabId,
+    pub slab_id: SlabRef,
     pub shard_index: u8,
     pub profile: ErasureProfile,
     pub epoch: u64,
@@ -277,7 +277,7 @@ impl SegmentHeader {
         self.validate()?;
         let mut writer = BinaryWriter::with_capacity(128);
         writer.write_u16_be(self.version);
-        writer.write_u64_be(self.slab_id.0);
+        writer.write_bytes(&self.slab_id.to_bytes());
         writer.write_u8(self.shard_index);
         self.profile.encode_fields(&mut writer);
         writer.write_u64_be(self.epoch);
@@ -293,7 +293,7 @@ impl SegmentHeader {
         let body = verify_blake3_frame(bytes, &Magic::SlabSegmentHeader.as_8(), 60)?;
         let mut reader = BinaryReader::new(body, "SegmentHeader");
         let version = reader.read_u16_be()?;
-        let slab_id = SlabId(reader.read_u64_be()?);
+        let slab_id = SlabRef::read(&mut reader)?;
         let shard_index = reader.read_u8()?;
         let profile = ErasureProfile::decode_fields(&mut reader)?;
         let epoch = reader.read_u64_be()?;
@@ -318,7 +318,7 @@ impl SegmentHeader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StripeHeader {
     pub version: u16,
-    pub slab_id: SlabId,
+    pub slab_id: SlabRef,
     pub stripe_index: u32,
     pub logical_offset: u32,
     pub payload_bytes: u32,
@@ -378,7 +378,7 @@ impl StripeHeader {
 
     pub(super) fn encode_fields(&self, writer: &mut BinaryWriter) {
         writer.write_u16_be(self.version);
-        writer.write_u64_be(self.slab_id.0);
+        writer.write_bytes(&self.slab_id.to_bytes());
         writer.write_u32_be(self.stripe_index);
         writer.write_u32_be(self.logical_offset);
         writer.write_u32_be(self.payload_bytes);
@@ -390,7 +390,7 @@ impl StripeHeader {
     pub(super) fn decode_fields(reader: &mut BinaryReader<'_>) -> Result<Self> {
         Ok(Self {
             version: reader.read_u16_be()?,
-            slab_id: SlabId(reader.read_u64_be()?),
+            slab_id: SlabRef::read(reader)?,
             stripe_index: reader.read_u32_be()?,
             logical_offset: reader.read_u32_be()?,
             payload_bytes: reader.read_u32_be()?,

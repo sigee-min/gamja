@@ -18,7 +18,7 @@ const MAX_CELL_RECORD_BYTES: usize = 512 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PayloadStorage {
     Inline(Vec<u8>),
-    Slab(ExtentPtr),
+    Slab(ExtentPtr, [u8; 32]),
 }
 
 /// Durable ownership classification for an inflight move reservation on a message record.

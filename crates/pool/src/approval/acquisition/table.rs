@@ -1,5 +1,5 @@
 //! Table publications can own several references to identical content.
-//! Each group has a random operation id and a monotonically increasing
+//! Each group has one issued operation id and a monotonically increasing
 //! ordinal, even across savepoint rollback. Only the final guarded batch
 //! can transfer its pins to the descriptors.
 use super::*;
@@ -8,21 +8,19 @@ use contracts::{
     storage::decode_tkv1_ops,
 };
 use parking_lot::{Mutex, RwLock};
-use std::{collections::BTreeMap, sync::Arc};
-
+use std::sync::Arc;
 #[derive(Default)]
 pub(in crate::approval) struct TableRecovery {
     clean: RwLock<Option<AuthorityTerm>>,
-    active: Mutex<BTreeMap<[u8; 32], AuthorityTerm>>,
+    pub(super) issuer: Mutex<issuance::Issuer>,
 }
 
 struct Group {
     runtime: Arc<Runtime>,
     term: AuthorityTerm,
-    operation: [u8; 32],
+    operation: Option<contracts::slab::acquisition::Operation>,
     next: u32,
     refs: Vec<(Acquisition, ExtentPtr)>,
-    unresolved: bool,
     retired: Vec<(Vec<u8>, Vec<u8>)>,
     submitted: bool,
 }
@@ -33,33 +31,20 @@ impl Runtime {
         term: AuthorityTerm,
     ) -> Result<Box<dyn TableAcquisitions>> {
         self.reconcile_table_acquisitions()?;
-        let mut nonce = [0; 28];
-        getrandom::fill(&mut nonce).map_err(Error::backend)?;
-        let operation = Acquisition::operation_id(self.shard_id(), nonce);
-        self.table_acquisitions
-            .active
-            .lock()
-            .insert(operation, term);
         Ok(Box::new(Group {
             runtime: self,
             term,
-            operation,
+            operation: None,
             next: 0,
             refs: Vec::new(),
-            unresolved: false,
             retired: Vec::new(),
             submitted: false,
         }))
     }
 
-    /// On first write after reopen or promotion, and after interrupted
-    /// staging, resolve orphaned groups. Cancellation uses the same receipt
-    /// CAS as publication, so a delayed approval cannot resurrect a loser.
-    pub(in crate::approval) fn reconcile_table_acquisitions(&self) -> Result<()> {
-        let Some(coord) = self.quorum().filter(|q| q.quorum_size() >= 2) else {
-            return Ok(());
-        };
-        let term = coord.term();
+    /// Release retries do not invalidate the current term’s issuance.
+    pub fn reconcile_table_acquisitions(&self) -> Result<()> {
+        let term = self.quorum().map_or(AuthorityTerm(0), |coord| coord.term());
         let recovery = &self.table_acquisitions;
         if *recovery.clean.read() == Some(term) {
             return Ok(());
@@ -69,45 +54,10 @@ impl Runtime {
             return Ok(());
         }
         self.read_fence()?;
-        let store = &self.pool().store;
-        let mut pages =
-            crate::PageCursorIter::from_fetcher(PREFIX, 128, |after: Option<&[u8]>, limit| {
-                store.scan_prefix(PREFIX, after, limit)
-            });
-        while let Some(page) = pages.next_page()? {
-            for (k, v) in &page.entries {
-                let Receipt(id, state) = Receipt::decode(k, v)?;
-                if !matches!(state, State::Prepared | State::Acquired(_))
-                    || id.owner != Acquisition::table_owner(&id.operation)
-                    || recovery.active.lock().get(&id.operation) == Some(&term)
-                {
-                    continue;
-                }
-                if let Err(err) = self.abandon_acquisition(term, id)
-                    && !matches!(
-                        self.acquisition_state(term, id)?,
-                        Some(State::Committed(..) | State::Abandoned(_))
-                    )
-                {
-                    return Err(err);
-                }
-            }
-        }
+        self.recover_window(term)?;
         self.recover_table_releases(term)?;
         *clean = Some(term);
         Ok(())
-    }
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        let recovery = &self.runtime.table_acquisitions;
-        recovery.active.lock().remove(&self.operation);
-        // Only invalidate the in-memory scan shortcut. No release, RPC or
-        // decision on Drop. A fresh runtime always starts with a cold cache.
-        if self.unresolved || !self.refs.is_empty() {
-            *recovery.clean.write() = None;
-        }
     }
 }
 
@@ -116,14 +66,18 @@ impl Group {
         if self.submitted {
             return Err(conflict());
         }
+        let operation = match &self.operation {
+            Some(id) => **id,
+            None => **self.operation.insert(self.runtime.issue(self.term.0)?),
+        };
         let ordinal = self.next;
         self.next = ordinal
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("table reference ordinal exhausted".into()))?;
         Ok(Acquisition {
-            operation: self.operation,
+            operation,
             ordinal,
-            owner: Acquisition::table_owner(&self.operation),
+            owner: Acquisition::table_owner(&operation),
             content,
         })
     }
@@ -133,7 +87,6 @@ impl Group {
         scope: u64,
         batch: TableBatch<'_>,
         deadline: Option<model::KvCommitDeadline>,
-        releases: &[ExtentPtr],
         imports: &[Box<dyn TableAcquisitions>],
     ) -> Result<Option<u64>> {
         let runtime = &self.runtime;
@@ -149,7 +102,7 @@ impl Group {
                 if !decision.publishing()
                     || decision.scope() != scope
                     || deadline.is_some()
-                    || decision.epoch().term != Some(self.term.0)
+                    || decision.epoch().term.unwrap_or(0) != self.term.0
                     || decision.epoch().shard != runtime.shard_id()
                 {
                     return Err(conflict());
@@ -167,6 +120,7 @@ impl Group {
         }
         let digest = ChunkId::from_bytes(encoded);
         let mut updates = Vec::new();
+        let mut window = None;
         for &(id, ptr) in self
             .refs
             .iter()
@@ -178,25 +132,34 @@ impl Group {
             {
                 return Err(conflict());
             }
+            runtime.check_stage(self.term, id, ptr, &mut window)?;
             updates.push((
                 key(id),
-                Receipt(id, State::Acquired(ptr)).encode()?,
+                ptr,
                 Receipt(id, State::Committed(ptr, digest)).encode()?,
             ));
         }
         let row_keys = retirement::row_intents(&ops, &updates, runtime)?;
-        for (k, old, new) in &updates {
-            ops.extend([Op::AssertEq(k, old), Op::Put(k, new)]);
+        if let Some(ref guard) = window {
+            ops.push(Op::AssertEq(FLOOR, guard));
         }
-        let mut intents = std::mem::take(&mut self.retired);
-        intents.extend(retirement::intent(&self.operation, releases)?);
+        for (k, _, new) in &updates {
+            ops.extend([Op::AssertAbsent(k), Op::Put(k, new)]);
+        }
+        let intents = std::mem::take(&mut self.retired);
         for (k, v) in &intents {
             ops.push(Op::Put(k, v));
         }
         let payload = encode_tkv1_ops(ops, encoded.len())?.into();
         let result = if let Some(deadline) = deadline {
-            let applied =
-                table_kv::commit_before(runtime, scope, payload, deadline, false, Some(self.term))?;
+            let applied = table_kv::commit_before(
+                runtime,
+                scope,
+                payload,
+                deadline,
+                self.term.0 == 0,
+                Some(self.term),
+            )?;
             if applied {
                 store.generation().map(Some)
             } else {
@@ -220,37 +183,14 @@ impl Group {
 impl TableAcquisitions for Group {
     fn put(&mut self, raw: &[u8]) -> Result<ExtentPtr> {
         let id = self.reserve(ContentId::from_bytes(raw))?;
-        let ptr = self
-            .runtime
-            .acquire_slab(self.term, id, raw)
-            .inspect_err(|_| self.unresolved = true)?;
+        let ptr = self.runtime.acquire(self.term.0, id, raw)?;
         self.refs.push((id, ptr));
         Ok(ptr)
     }
     fn pin(&mut self, ptr: ExtentPtr) -> Result<()> {
         ptr.validate()?;
         let id = self.reserve(ptr.content_id)?;
-        let runtime = &self.runtime;
-        let result = (|| {
-            if runtime.prepare_acquisition(self.term, id)? != State::Prepared {
-                return Err(conflict());
-            }
-            // Discover the remote stripe and validate its bytes before the
-            // approval projector installs the imported pointer in MetaWal.
-            runtime.fence_acquisition(self.term, id)?.get(&ptr)?;
-            if runtime.transition(
-                self.term,
-                id,
-                Some(State::Prepared),
-                State::Acquired(ptr),
-                &[],
-            )? != State::Acquired(ptr)
-            {
-                return Err(conflict());
-            }
-            Ok(())
-        })();
-        result.inspect_err(|_| self.unresolved = true)?;
+        self.runtime.pin(self.term.0, id, ptr)?;
         self.refs.push((id, ptr));
         Ok(())
     }
@@ -261,21 +201,39 @@ impl TableAcquisitions for Group {
         self.term
     }
     fn truncate(&mut self, keep: usize) {
-        self.unresolved |= keep < self.refs.len();
         self.refs.truncate(keep);
     }
     fn retire(&mut self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
         for (token, ptr) in items {
-            self.retired.push(retirement::existing(token, *ptr)?);
+            let ledger = [PREFIX, token].concat();
+            let held = self
+                .runtime
+                .pool()
+                .store
+                .snapshot()?
+                .get_with(&ledger, |v| Receipt::decode(&ledger, v))?;
+            match held {
+                Some(Receipt(id, State::Committed(p, _)))
+                    if p == *ptr && id.owner_shard() == self.runtime.shard_id() =>
+                {
+                    self.retired.push(retirement::existing(token, *ptr)?)
+                }
+                None if self
+                    .refs
+                    .iter()
+                    .any(|(id, p)| id.token() == *token && p == ptr) =>
+                {
+                    self.retired.push(retirement::existing(token, *ptr)?)
+                }
+                Some(Receipt(_, State::Retired(p, ..))) if p == *ptr => (),
+                _ => return Err(conflict()),
+            }
         }
         Ok(())
     }
-    fn retire_intent(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.retired.push(retirement::persisted(key, value)?);
-        Ok(())
-    }
-    fn mark_published(&mut self) {
+    fn finish(&mut self) {
         self.submitted = true;
+        self.operation.take();
         self.refs.clear();
     }
     fn publish(
@@ -283,23 +241,19 @@ impl TableAcquisitions for Group {
         scope: u64,
         batch: TableBatch<'_>,
         deadline: Option<model::KvCommitDeadline>,
-        releases: &[ExtentPtr],
         imports: &mut [Box<dyn TableAcquisitions>],
     ) -> Result<Option<u64>> {
         if std::mem::replace(&mut self.submitted, true) {
             return Err(conflict());
         }
-        let generation = self
-            .submit(scope, batch, deadline, releases, imports)
-            .inspect_err(|_| self.unresolved = true)?;
-        // A retained deadline may describe an earlier winning group.
-        // Its retry pins must still be settled by guarded cancellation.
-        if generation.is_some() && deadline.is_none() {
-            self.mark_published();
-            for group in imports {
-                group.mark_published();
-            }
+        let generation = self.submit(scope, batch, deadline, imports);
+        self.finish();
+        for group in imports {
+            group.finish();
         }
-        Ok(generation)
+        if generation.is_err() {
+            *self.runtime.table_acquisitions.clean.write() = None;
+        }
+        generation
     }
 }

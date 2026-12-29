@@ -11,8 +11,8 @@ mod types;
 
 pub use crate::{Snapshot, Transaction as NativeTransaction, budget::MemoryLease};
 pub use counter::{
-    check_guarded_u64_delta_preflight, clear_guarded_counter_failures,
-    inject_next_guarded_counter_failure, stage_guarded_u64_delta,
+    PublicationPolicy, Retained, check_guarded_u64_delta_preflight, clear_guarded_counter_failures,
+    inject_next_guarded_counter_failure,
 };
 pub use database::Database;
 pub use guard::AccessGuard;

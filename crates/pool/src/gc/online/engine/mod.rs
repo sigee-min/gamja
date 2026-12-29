@@ -91,8 +91,6 @@ impl OnlineGcEngine {
         &self.config
     }
 
-    /// Register an external [`ExtentRootVisitor`] (`Table`, `RDB`, `SQS`, etc.) so online GC
-    /// mark passes and reverse-scrubbing audits trace 100% of live `SlabPort` `ExtentPtr` roots.
     pub fn register_extent_visitor(&self, visitor: Arc<dyn ExtentRootVisitor>) {
         self.extent_visitors.register(visitor);
     }

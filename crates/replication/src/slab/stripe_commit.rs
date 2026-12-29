@@ -11,7 +11,7 @@ use super::{
     topology::PlacementPlan,
     writer::{StripeRecord, write_packed_stripes_batch},
 };
-use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId, SlabLoc};
+use contracts::slab::{Codec, ContentId, ExtentPtr, SlabLoc, SlabRef};
 use model::{Error, Result};
 use std::{
     collections::{HashMap, HashSet},
@@ -38,7 +38,6 @@ impl SlabFabric {
             &mut slab_pins,
         );
         drop(slab_pins);
-        self.reclaim_abandoned_slabs();
         res?;
         Ok(committed_ptrs.into_iter().map(|(ptr, _)| ptr).collect())
     }
@@ -81,7 +80,12 @@ impl SlabFabric {
                 debug_assert!(slab_pins.holds(slab_id), "stripe slab must be write-pinned");
                 let plan = self.ensure_plan_for_slab(slab_id)?;
                 // Pinned slabs cannot start draining, so this closed check cannot go stale.
+                let elsewhere = self.directory.locate_arc(slab_id).is_some_and(|held| {
+                    let held = held.shards.iter().map(|shard| shard.replica);
+                    !held.eq(plan.location.shards.iter().map(|shard| shard.replica))
+                });
                 if retired.contains(&slab_id)
+                    || elsewhere
                     || plan.profile != packed.header.profile
                     || self.cas.slab_is_closed(slab_id)
                 {
@@ -132,7 +136,7 @@ impl SlabFabric {
         resolved: &mut [Option<ExtentPtr>],
         committed_ptrs: &mut Vec<(ExtentPtr, u64)>,
     ) -> Result<()> {
-        let ready_slabs: Vec<(SlabId, Arc<SlabLoc>)> = {
+        let ready_slabs: Vec<(SlabRef, Arc<SlabLoc>)> = {
             let mut seen = HashSet::with_capacity(ready.len());
             ready
                 .iter()
@@ -140,6 +144,13 @@ impl SlabFabric {
                 .map(|(r, _, _)| (r.header.slab_id, Arc::clone(&r.location)))
                 .collect()
         };
+        let _published = self
+            .publication(ready.iter().map(|(record, _, _)| &*record.location))
+            .inspect_err(|_| {
+                for (slab_id, loc) in &ready_slabs {
+                    self.record_abandoned_slab(*slab_id, Arc::clone(loc));
+                }
+            })?;
         let mut acc = StripeCommitAcc {
             epoch,
             resolved,
@@ -172,6 +183,7 @@ impl SlabFabric {
                 }
                 return Err(err);
             }
+            drop(_published);
             self.checkpoint_wal_if_needed()?;
         } else {
             for (record, extents, meta) in ready {

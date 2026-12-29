@@ -33,10 +33,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             self.require_approval_healthy()?;
             return Err(Error::Invalid);
         }
-        let (tx, pending) = self.read_transaction_for_dataset()?;
-        let directory = self
-            .projected_node_ref_at(&tx, inode, pending.as_ref())?
-            .attrs;
+        let tx = self.read_transaction()?;
+        let directory = self.node_at(&tx, inode)?.attrs;
         if directory.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
@@ -69,10 +67,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             entries.pop();
         }
         for entry in &mut entries {
-            entry.attrs = Some(
-                self.projected_node_ref_at(&tx, entry.inode, pending.as_ref())?
-                    .attrs,
-            );
+            entry.attrs = Some(self.node_at(&tx, entry.inode)?.attrs);
         }
         Ok(NameDirPage {
             directory,
@@ -131,12 +126,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if limit == 0 || limit > 128 {
             return Err(Error::Invalid);
         }
-        let (tx, pending) = if include_attrs {
-            self.read_transaction_for_dataset()?
-        } else {
-            self.require_approval_healthy()?;
-            (self.database.begin_read().map_err(backend)?, None)
-        };
+        let tx = self.read_transaction()?;
         if self.node_at(&tx, inode)?.attrs.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
@@ -180,7 +170,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
         if include_attrs {
             for entry in &mut entries {
-                entry.attrs = match self.projected_node_ref_at(&tx, entry.inode, pending.as_ref()) {
+                entry.attrs = match self.node_at(&tx, entry.inode) {
                     Ok(node) => Some(node.attrs),
                     Err(Error::Stale | Error::NotFound) => None,
                     Err(err) => return Err(err),

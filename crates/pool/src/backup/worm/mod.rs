@@ -18,8 +18,7 @@ pub use roots::{
 use self::{
     codec::{
         append_manifest_and_pin_writes, build_and_validate_lock_record, decode_worm_lock,
-        decode_worm_object_entry, encode_worm_lock, encode_worm_objects, resolve_worm_lock_replay,
-        sort_and_validate_objects,
+        encode_worm_lock, encode_worm_objects, resolve_worm_lock_replay, sort_and_validate_objects,
     },
     roots::{
         encode_receipt, list_worm_locks_from_snapshot, worm_lock_key, worm_obj_prefix,
@@ -27,7 +26,6 @@ use self::{
     },
 };
 use super::RestoredObject;
-use crate::roots::RootReason;
 use contracts::{
     ObjectService,
     security_shield::{WormLockRecord, WormLockTarget},
@@ -36,11 +34,7 @@ use contracts::{
 };
 use model::{ChunkId, Error, ObjectInfo, ObjectReference, PreparedReceipt, Result, cdc::Sketch};
 use parking_lot::Mutex;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::Read,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, io::Read, sync::Arc};
 use volume::{KvGuard, KvOp, Snapshot, Store};
 
 /// Zero-copy object reference and metadata entry passed to [`SealWormSnapshotReq`].
@@ -171,6 +165,7 @@ pub struct WormLockStore {
     store: Arc<Store>,
     slab: Arc<dyn SlabPort>,
     durability: Arc<dyn KvDurabilityPort>,
+    runtime: Option<Arc<crate::approval::Runtime>>,
     /// Temporary pre-infection `Snapshot` handles captured before sealing and released on seal.
     pinned_snapshots: Mutex<BTreeMap<u64, Arc<Snapshot>>>,
 }
@@ -187,6 +182,7 @@ impl WormLockStore {
             store,
             slab,
             durability: Arc::new(NoopKvDurabilityPort),
+            runtime: None,
             pinned_snapshots: Mutex::new(BTreeMap::new()),
         }
     }
@@ -197,6 +193,12 @@ impl WormLockStore {
         self
     }
 
+    pub(crate) fn with_runtime(mut self, runtime: Arc<crate::approval::Runtime>) -> Self {
+        self.durability = runtime.clone();
+        self.runtime = Some(runtime);
+        self
+    }
+
     /// Clone the underlying `volume::Store` handle.
     pub fn store(&self) -> Arc<Store> {
         Arc::clone(&self.store)
@@ -204,6 +206,9 @@ impl WormLockStore {
 
     /// Open a read `Snapshot` of the underlying volume `Store`.
     pub fn snapshot(&self) -> Result<Snapshot> {
+        if let Some(runtime) = &self.runtime {
+            runtime.settle_all_pending_objects()?;
+        }
         self.store.snapshot()
     }
 
@@ -234,7 +239,7 @@ impl WormLockStore {
 
     /// Capture and pin a clean baseline `Snapshot` at its current generation in memory.
     pub fn capture_baseline_snapshot(&self) -> Result<u64> {
-        let snap = Arc::new(self.store.snapshot()?);
+        let snap = Arc::new(self.snapshot()?);
         let gen_num = snap.generation();
         self.pinned_snapshots.lock().insert(gen_num, snap);
         Ok(gen_num)
@@ -243,6 +248,9 @@ impl WormLockStore {
     /// Seal an immutable WORM snapshot lock over `req.base_generation` and optional payloads/receipts.
     pub fn seal_worm_snapshot(&self, req: &SealWormSnapshotReq) -> Result<WormLockRecord> {
         let record = build_and_validate_lock_record(req)?;
+        if let Some(runtime) = &self.runtime {
+            runtime.settle_all_pending_objects()?;
+        }
         // Order this seal wholly before or after every retention-gated deletion batch.
         let _retention = fence::retention_change();
         let _worm_guard = commit::lock_worm_id(&record.lock_id);
@@ -286,6 +294,19 @@ impl WormLockStore {
         }
 
         let sorted_objects = sort_and_validate_objects(&req.objects)?;
+        let mut retained = volume::kv::Retained::default();
+        if let Some(policy) = self.store.publication_policy() {
+            let mut totals = std::collections::BTreeMap::new();
+            for object in &sorted_objects {
+                let total = totals
+                    .entry(model::DatasetId(object.dataset_id))
+                    .or_insert(0_u64);
+                *total = total
+                    .checked_add(object.size)
+                    .ok_or_else(|| Error::corruption("snapshot size overflow"))?;
+            }
+            retained = policy.retain(self.store.id(), &totals.into_iter().collect::<Vec<_>>())?;
+        }
         let snap = self.store.snapshot()?;
         let initialize_index =
             snap.get_with(roots::READY, |_| Ok(()))?.is_none() && !roots::pending(&snap)?;
@@ -312,11 +333,23 @@ impl WormLockStore {
                 return Err(err);
             }
         };
-        drop(snap);
-
-        let mut seen_receipts = BTreeSet::new();
+        let mut proofs = Vec::new();
+        let mut seen_receipts = BTreeMap::new();
         for rcpt in &pinned_receipts {
-            if seen_receipts.insert((rcpt.dataset_id, rcpt.operation_id)) {
+            if let Some(previous) = seen_receipts.insert((rcpt.dataset_id, rcpt.operation_id), rcpt)
+            {
+                if previous != rcpt {
+                    self.release_staged_extents(&staged_extents);
+                    return Err(Error::conflict("inconsistent immutable receipt"));
+                }
+            } else {
+                match crate::blob::journal::RootProof::capture(&snap, rcpt) {
+                    Ok(proof) => proofs.push(proof),
+                    Err(error) => {
+                        self.release_staged_extents(&staged_extents);
+                        return Err(error);
+                    }
+                }
                 staging_writes.push((
                     worm_rcpt_key(&record.lock_id, rcpt),
                     encode_receipt(rcpt).to_vec(),
@@ -324,6 +357,7 @@ impl WormLockStore {
             }
         }
 
+        drop(snap);
         let mut seal_writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(3);
         if let Err(err) = append_manifest_and_pin_writes(
             &record,
@@ -343,6 +377,14 @@ impl WormLockStore {
             }
         };
         seal_writes.push((lock_key.clone(), encoded_lock));
+        if !retained.record.is_empty() {
+            let key = [
+                crate::quota_ilm::publication::SNAPSHOT_OWNER,
+                record.lock_id.as_bytes(),
+            ]
+            .concat();
+            seal_writes.push((key, std::mem::take(&mut retained.record)));
+        }
         if let Some(edge) = roots::branch_edge(&record) {
             seal_writes.push((edge, Vec::new()));
         }
@@ -362,14 +404,20 @@ impl WormLockStore {
         // the entire WORM snapshot and lock atomically with an `Absent(lock_key)` CAS guard.
         if commit::fits_single_batch(&self.store, &staging_writes, &seal_writes) {
             staging_writes.extend(seal_writes);
-            return match self.commit_worm_seal_atomically(&lock_key, &staging_writes) {
+            return match retained.decided(self.commit_worm_seal_atomically(
+                &lock_key,
+                &staging_writes,
+                &proofs,
+            )) {
                 Ok(true) => Ok(record),
                 Ok(false) => {
                     self.release_staged_extents(&staged_extents);
                     self.resolve_existing_worm_lock_cas(&lock_key, &record)
                 }
                 Err(err) => {
-                    if matches!(self.store.get(&lock_key), Ok(None)) {
+                    if !matches!(err, Error::OutcomeUnknown(_))
+                        && matches!(self.store.get(&lock_key), Ok(None))
+                    {
                         self.release_staged_extents(&staged_extents);
                     }
                     Err(err)
@@ -379,10 +427,12 @@ impl WormLockStore {
 
         if let Err(err) = commit::write_kv_batches(&self.store, &*self.durability, &staging_writes)
         {
-            self.cleanup_failed_seal(&lock_key, &record.lock_id, &staged_extents);
+            if !matches!(err, Error::OutcomeUnknown(_)) {
+                self.cleanup_failed_seal(&lock_key, &record.lock_id, &staged_extents);
+            }
             return Err(err);
         }
-        match self.commit_worm_seal_atomically(&lock_key, &seal_writes) {
+        match retained.decided(self.commit_worm_seal_atomically(&lock_key, &seal_writes, &proofs)) {
             Ok(true) => Ok(record),
             Ok(false) => {
                 // Another writer sealed `lock_id` first; never delete the winner's staged
@@ -391,7 +441,9 @@ impl WormLockStore {
                 self.resolve_existing_worm_lock_cas(&lock_key, &record)
             }
             Err(err) => {
-                self.cleanup_failed_seal(&lock_key, &record.lock_id, &staged_extents);
+                if !matches!(err, Error::OutcomeUnknown(_)) {
+                    self.cleanup_failed_seal(&lock_key, &record.lock_id, &staged_extents);
+                }
                 Err(err)
             }
         }
@@ -429,9 +481,7 @@ impl WormLockStore {
             && let Some(snap) = baseline
         {
             crate::roots::visit_live_receipts(&snap, &mut |root| {
-                if root.reason == RootReason::Live {
-                    receipts.push(root.receipt);
-                }
+                receipts.push(root.receipt);
                 Ok(())
             })?;
         }
@@ -442,17 +492,26 @@ impl WormLockStore {
         &self,
         lock_key: &[u8],
         seal_entries: &[(Vec<u8>, Vec<u8>)],
+        proofs: &[crate::blob::journal::RootProof],
     ) -> Result<bool> {
-        let ops: Vec<KvOp<'_>> = seal_entries
+        let mut ops: Vec<KvOp<'_>> = seal_entries
             .iter()
             .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
             .collect();
-        commit::commit_conditional_kv_ops_replicated(
-            &self.store,
-            &*self.durability,
-            &[KvGuard::Absent(lock_key)],
-            &ops,
-        )
+        let mut guards = vec![KvGuard::Absent(lock_key)];
+        for proof in proofs {
+            proof.stage(&mut guards, &mut ops);
+        }
+        if let Some(runtime) = &self.runtime {
+            runtime.publish_roots(&guards, &ops)
+        } else {
+            commit::commit_conditional_kv_ops_replicated(
+                &self.store,
+                &*self.durability,
+                &guards,
+                &ops,
+            )
+        }
     }
 
     /// Atomically replay or monotonically extend an existing WORM lock using `AssertEq` CAS.
@@ -533,7 +592,11 @@ impl WormLockStore {
                 return Err(Error::Unauthorized);
             }
 
-            let inline_extents_to_release = self.collect_inline_extents_for_lock(lock_id)?;
+            let mut inline_extents_to_release = Vec::new();
+            roots::visit_inline_extents(&self.store.snapshot()?, lock_id, &mut |ptr| {
+                inline_extents_to_release.push(ptr);
+                Ok(())
+            })?;
             let pin_key = worm_pin_key(record.target.base_generation, lock_id);
             let snap_key = worm_snap_key(lock_id);
             let edge = roots::branch_edge(&record);
@@ -545,13 +608,33 @@ impl WormLockStore {
             if let Some(key) = &edge {
                 ops.push(KvOp::Delete(key));
             }
-            let committed = commit::commit_conditional_kv_ops_replicated(
+            let owner_key = [
+                crate::quota_ilm::publication::SNAPSHOT_OWNER,
+                lock_id.as_bytes(),
+            ]
+            .concat();
+            let retained = self
+                .store
+                .publication_policy()
+                .map(|policy| {
+                    policy
+                        .release(&self.store, &owner_key)?
+                        .ok_or_else(|| Error::corruption("missing snapshot owner"))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let mut guards = vec![KvGuard::Equal(&lock_key, raw.as_slice())];
+            if !retained.record.is_empty() {
+                guards.push(KvGuard::Equal(&owner_key, &retained.record));
+                ops.push(KvOp::Delete(&owner_key));
+            }
+            let result = commit::commit_conditional_kv_ops_replicated(
                 &self.store,
                 &*self.durability,
-                &[KvGuard::Equal(&lock_key, raw.as_slice())],
+                &guards,
                 &ops,
-            )?;
-            if !committed {
+            );
+            if !retained.decided(result)? {
                 continue;
             }
 
@@ -575,22 +658,5 @@ impl WormLockStore {
         Err(Error::Conflict(
             format!("WORM lock '{lock_id}' concurrent delete retry budget exhausted").into(),
         ))
-    }
-
-    fn collect_inline_extents_for_lock(&self, lock_id: &str) -> Result<Vec<ExtentPtr>> {
-        let prefix = worm_obj_prefix(lock_id);
-        let snap = self.store.snapshot()?;
-        if !snap.may_contain_prefix(&prefix) {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        crate::scan_prefix_paged(&snap, &prefix).visit(|_, value| {
-            let entry = decode_worm_object_entry(value)?;
-            if entry.receipt.is_none() {
-                out.extend(entry.extents);
-            }
-            Ok(())
-        })?;
-        Ok(out)
     }
 }

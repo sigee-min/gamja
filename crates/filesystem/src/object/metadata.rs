@@ -23,8 +23,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let _inode = self.locks.inodes[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
-        let (tx, pending) = self.read_transaction_for_inode(inode)?;
-        let (node, _) = self.projected_node_at(&tx, inode, pending)?;
+        let tx = self.read_transaction()?;
+        let node = self.node_at(&tx, inode)?;
         node.check_version(generation, change)?;
         metadata_at(&tx, &node)
     }

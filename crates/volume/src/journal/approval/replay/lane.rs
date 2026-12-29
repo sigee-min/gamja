@@ -110,7 +110,11 @@ impl ApprovalJournal {
     }
 
     /// Durably append a leadership barrier in `term` onto lane 0 and return its order.
-    pub fn append_barrier(&self, term: u64) -> Result<u64> {
+    pub fn append_control(
+        &self,
+        term: u64,
+        config: Option<&contracts::replication::Configuration>,
+    ) -> Result<u64> {
         self.require_leadable()?;
         if term == 0 {
             return Err(Error::InvalidArgument(
@@ -137,7 +141,16 @@ impl ApprovalJournal {
             .sequence
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("shard sequence exhausted".into()))?;
-        let bound = Decision::barrier(lane.issuance, origin_sequence, term)?;
+        let bound = if let Some(config) = config {
+            if config.order != order {
+                return Err(Error::conflict("membership order changed"));
+            }
+            let mut descriptor = contracts::replication::Configuration::KEY.to_vec();
+            descriptor.extend(config.encode()?);
+            Decision::bind(&descriptor, &[], lane.issuance, origin_sequence, term, 0)?
+        } else {
+            Decision::barrier(lane.issuance, origin_sequence, term)?
+        };
         let barrier = ReplicatedRecord {
             order,
             epoch: 0,
@@ -287,12 +300,12 @@ impl Lane<'_> {
         part: u8,
     ) -> Result<u128> {
         let (issue, seq) = self.origin_identity()?;
-        Ok(super::derive_operation_id(
+        Ok(contracts::storage::LogicalDecisionId::new(
             issue,
             seq.checked_add(offset as u64)
                 .ok_or_else(|| Error::ResourceExhausted("shard sequence exhausted".into()))?,
-            part,
-        ))
+        )?
+        .operation(part))
     }
 
     pub(in crate::journal::approval) fn origin_identity(&self) -> Result<([u8; 16], u64)> {
@@ -436,7 +449,6 @@ impl Lane<'_> {
                             lane: self.index,
                             shard,
                             extent: record.extent(),
-                            sequence: record.sequence(),
                         },
                         record,
                     )

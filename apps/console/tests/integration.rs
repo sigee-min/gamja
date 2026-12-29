@@ -754,6 +754,7 @@ POST /console/api/user/objects/presign | 400 | {"bucket":"bucket-a","key":"hello
     let s_live =
         fx.a.get_j("/console/api/user/objects/summary?bucket=bucket-a")
             .await;
+    assert!(s_live["soft_bytes"].is_null() && s_live["hard_bytes"].is_null());
     assert!(s_live["storage_profile_id"] == "cold-rf1" && s_live["rf1_warning"].is_string());
     // Recreating bucket-a yields a new incarnation; stale binding "11:1" must not match.
     let c = fx.h.catalog.as_ref();

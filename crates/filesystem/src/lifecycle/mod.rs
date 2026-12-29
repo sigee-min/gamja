@@ -103,8 +103,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(())
     }
 
-    /// Post-crash recovery reaper for unlinked inodes (`nlink == 0`) left over after restart.
-    /// Live unlinked inodes are reclaimed synchronously on final `close_inode`.
+    /// Reclaim physically unreachable inodes after unlink, replacement or restart.
     pub fn reap_orphans(&self, after: Option<u64>, limit: usize) -> Result<Option<u64>> {
         if limit == 0 || limit > 128 {
             return Err(Error::Invalid);
@@ -239,37 +238,22 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(())
     }
 
-    /// Decrement open refcount for `inode`. When the final open handle closes on an unlinked
-    /// (`nlink == 0`) inode, synchronously reclaims its inode metadata, block index entries,
-    /// and referenced slab extents immediately.
+    /// Drop the last reader pin independently of physical reclamation.
     pub fn close_inode(&self, inode: u64) -> Result<()> {
-        let dropped_to_zero = {
-            let _inode = self.locks.inodes[inode as usize % 64]
-                .write()
-                .map_err(|_| Error::Resource)?;
-            let mut opened = self
-                .opened_shard(inode)
-                .lock()
-                .map_err(|_| Error::Resource)?;
-            let count = opened.get_mut(&inode).ok_or(Error::Stale)?;
-            *count -= 1;
-            if *count == 0 {
-                opened.remove(&inode);
-                self.locks.opened_count.fetch_sub(1, Ordering::Release);
-                true
-            } else {
-                false
-            }
-        };
-        if !dropped_to_zero {
-            return Ok(());
+        let _inode = self.locks.inodes[inode as usize % 64]
+            .write()
+            .map_err(|_| Error::Resource)?;
+        let mut opened = self
+            .opened_shard(inode)
+            .lock()
+            .map_err(|_| Error::Resource)?;
+        let count = opened.get_mut(&inode).ok_or(Error::Stale)?;
+        *count -= 1;
+        if *count == 0 {
+            opened.remove(&inode);
+            self.locks.opened_count.fetch_sub(1, Ordering::Release);
         }
-        self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
-            let _inode = self.locks.inodes[inode as usize % 64]
-                .write()
-                .map_err(|_| Error::Resource)?;
-            self.reclaim_unlinked(inode)
-        })
+        Ok(())
     }
 
     pub(crate) fn reclaim_unlinked(&self, inode: u64) -> Result<()> {

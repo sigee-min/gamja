@@ -88,7 +88,7 @@ pub(crate) async fn dispatch(
                 .await
                 .map_err(Error::backend)??
             {
-                BucketLifecycle::Active(bucket) => Ok(Some(bucket.bucket_instance())),
+                BucketLifecycle::Active(bucket) => Ok(Some(bucket.bucket_instance()?)),
                 BucketLifecycle::Absent { .. }
                     if matches!(action, s3::GET_BUCKET_LOCATION | s3::DELETE_BUCKET) =>
                 {

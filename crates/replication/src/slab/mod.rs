@@ -23,7 +23,9 @@ mod degrade;
 mod delta;
 mod dir;
 pub mod format;
+mod forward;
 mod healer_ops;
+mod member;
 pub mod packer;
 pub mod profile_write;
 pub mod reader;
@@ -51,6 +53,7 @@ pub use format::{
     SlabDescribePayload, SlabShardStripeFrame, SlabShardStripeLocation, StripeHeader,
 };
 pub use healer_ops::{ProbedStripe, ReconstructedStripe, ShardProbeState};
+pub use member::MemberProof;
 pub use packer::{PackedStripe, StagedChunk, StripePacker};
 pub use profile_write::{
     ProfileWriteReceipt, ProfileWriteScope, active_profile_write_scope, with_profile_write_scope,

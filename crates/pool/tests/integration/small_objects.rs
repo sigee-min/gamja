@@ -1,5 +1,5 @@
 use crate::support::{Unreadable, create_pool as create, read_object as read};
-use contracts::{DecisionOutbox, MetadataPort, ObjectService, puts::PutPreparation};
+use contracts::{MetadataPort, ObjectService, puts::PutPreparation};
 use model::*;
 use pool::Pool;
 use std::{io::Cursor, sync::Arc, time::Duration};
@@ -37,7 +37,6 @@ fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
                 .unwrap(),
             OperationDecision::Committed(_)
         ));
-        assert!(pool.metadata().scan_outbox(None, 128).unwrap().is_empty());
     }
     drop((service, pool));
     let reopened = Pool::open(&[path], volume::Limits::default()).unwrap();
@@ -195,6 +194,5 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
             }
             Err(error) => panic!("event {event}: {error}"),
         }
-        assert!(pool.metadata().scan_outbox(None, 128).unwrap().is_empty());
     }
 }

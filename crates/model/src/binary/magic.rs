@@ -128,8 +128,6 @@ define_magics! {
     ReplicationCatchupFrame => b"GJCL0001",
     /// Replication metadata sealed frame (`crates/replication/src/state/mod.rs`).
     ReplicationMeta => b"RPM1",
-    /// Replication pending shard-delete sealed frame (`crates/replication/src/state/mod.rs`).
-    ReplicationPendingDelete => b"RPD1",
     /// SlabFabric 64 MiB shard slab segment file header (`crates/replication/src/slab/format.rs`).
     SlabSegmentHeader => b"GJSLAB01",
     /// SlabFabric 64 KiB stripe header (`crates/replication/src/slab/format.rs`).
@@ -186,8 +184,6 @@ define_magics! {
     PoolBlockApproval => b"BLK1",
     /// Pool block Tier 1 approval sector reference header (`crates/pool/src/block/approval/record.rs`).
     PoolBlockApprovalRef => b"BAR1",
-    /// Pool files Tier 1 approval mutation tag (`crates/pool/src/owner/files_approval/range.rs`).
-    PoolFilesApproval => b"NFS2",
     /// Pool multi-shard Tier 1 approval routing envelope (`crates/contracts/src/replication/quorum.rs`).
     PoolShardRoute => b"GJS1",
     /// Pool native blob stage v2 shared-manifest record (`crates/pool/src/blob/format.rs`).

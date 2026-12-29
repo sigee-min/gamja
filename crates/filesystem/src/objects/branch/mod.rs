@@ -4,7 +4,7 @@ mod list;
 mod read;
 mod write;
 
-use ::model::{DatasetId, Error, ObjectCondition, ObjectMutation, PreparedReceipt, Result};
+use ::model::{DatasetId, Error, ObjectCondition, ObjectMutation, Result};
 use contracts::{
     ObjectService,
     branch::{AsOfPoint, BranchId, BranchSelector},
@@ -13,27 +13,25 @@ use contracts::{
 use std::sync::Arc;
 
 use super::branch_codec::dataset_obj_key;
-pub use super::branch_codec::{
-    SyncBlobPort, SyncNamespacePort, decode_branch_object_key, encode_branch_object_key,
-};
+pub use super::branch_codec::{decode_branch_object_key, encode_branch_object_key};
 
 /// Synchronous branch overlay operations backed by `pool::branch::BranchOverlayView`.
 pub trait ObjectBranchView: Send + Sync {
     fn branch_id(&self) -> &BranchId;
     fn as_of_generation(&self) -> u64;
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
-    fn put(&self, key: &[u8], value: &[u8]) -> Result<()>;
-    /// Commit a receipt-tracked live value. Invoke `classify` on the resolved pre-write record
-    /// (including parent/base records) inside the exclusive publication section, propagating any
-    /// error before writing. Return its object-level outcome only after the write commits.
-    fn put_receipt(
+    fn publish(
         &self,
         key: &[u8],
-        receipt: &PreparedReceipt,
-        app_meta: &[u8],
-        classify: &dyn Fn(Option<&[u8]>) -> Result<ObjectMutation>,
+        input: &mut dyn std::io::Read,
+        encode: &dyn Fn(&model::PreparedReceipt) -> model::Result<Vec<u8>>,
+        check: &dyn Fn(Option<&[u8]>) -> model::Result<model::ObjectMutation>,
+    ) -> model::Result<(contracts::PreparedBlob, model::ObjectMutation)>;
+    fn edit(
+        &self,
+        edits: &[(&[u8], &[u8])],
+        check: &dyn Fn(Option<&[u8]>) -> Result<ObjectMutation>,
     ) -> Result<ObjectMutation>;
-    fn delete(&self, key: &[u8]) -> Result<()>;
     fn scan_prefix(
         &self,
         prefix: &[u8],
@@ -58,22 +56,13 @@ pub trait ObjectBranchStore: Send + Sync {
 pub struct BranchedObjectService {
     pub(super) inner: Arc<dyn ObjectService>,
     pub(super) branch_store: Arc<dyn ObjectBranchStore>,
-    pub(super) blob: Arc<dyn SyncBlobPort>,
-    pub(super) namespace: Arc<dyn SyncNamespacePort>,
 }
 
 impl BranchedObjectService {
-    pub fn new(
-        inner: Arc<dyn ObjectService>,
-        branch_store: Arc<dyn ObjectBranchStore>,
-        blob: Arc<dyn SyncBlobPort>,
-        namespace: Arc<dyn SyncNamespacePort>,
-    ) -> Self {
+    pub fn new(inner: Arc<dyn ObjectService>, branch_store: Arc<dyn ObjectBranchStore>) -> Self {
         Self {
             inner,
             branch_store,
-            blob,
-            namespace,
         }
     }
 
@@ -95,16 +84,26 @@ impl BranchedObjectService {
             .open_view(&branch_id, Some(selector.as_of_point()))
     }
 
-    pub(super) fn check_condition(
+    fn classify(
         &self,
         dataset: DatasetId,
         key: &str,
         condition: ObjectCondition,
-        view: &dyn ObjectBranchView,
-        okey: &[u8],
-    ) -> Result<()> {
+        generation: u64,
+        raw: Option<&[u8]>,
+    ) -> Result<ObjectMutation> {
+        let current = match self.visible_object(dataset, key, generation, raw) {
+            Ok(info) => Some(info),
+            Err(Error::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+        let effect = if current.is_some() {
+            ObjectMutation::Replaced
+        } else {
+            ObjectMutation::Created
+        };
         let http_cond = match condition {
-            ObjectCondition::Any => return Ok(()),
+            ObjectCondition::Any => return Ok(effect),
             ObjectCondition::Missing => {
                 HttpPrecondition::from_etags(None, Some(ETagCondition::Any))
             }
@@ -113,16 +112,6 @@ impl BranchedObjectService {
                 None,
             ),
         };
-        let current = match self.visible_object(
-            dataset,
-            key,
-            view.as_of_generation(),
-            view.get(okey)?.as_deref(),
-        ) {
-            Ok(info) => Some(info),
-            Err(Error::NotFound) => None,
-            Err(err) => return Err(err),
-        };
         let current_etag = current.as_ref().map(|info| info.version.to_string());
         let current_pair = current
             .as_ref()
@@ -130,7 +119,7 @@ impl BranchedObjectService {
             .map(|(info, etag)| (info.version, etag));
         http_cond
             .resolve_write(current_pair)
-            .map(|_| ())
+            .map(|_| effect)
             .map_err(|err| match err {
                 PreconditionError::PreconditionFailed => {
                     Error::Conflict(if matches!(condition, ObjectCondition::Missing) {
@@ -170,15 +159,27 @@ impl BranchedObjectService {
             &info.application_metadata,
         )?;
         let view = self.open_branch_view(sel)?;
-        self.publish_receipt(
-            view.as_ref(),
-            dataset,
-            destination,
-            &dst_okey,
+        let value = contracts::branch_cow::encode_receipt_payload(
             &receipt,
             &meta_hdr,
+            volume::tree::MAX_VALUE_BYTES - 1,
         )?;
-        view.put(&src_okey, &super::branch_codec::encode_deleted_entry())
+        view.edit(
+            &[
+                (&src_okey, &super::branch_codec::encode_deleted_entry()),
+                (&dst_okey, &value),
+            ],
+            &|raw| {
+                self.classify(
+                    dataset,
+                    source,
+                    ObjectCondition::Version(info.version),
+                    view.as_of_generation(),
+                    raw,
+                )
+            },
+        )
+        .map(drop)
     }
 }
 

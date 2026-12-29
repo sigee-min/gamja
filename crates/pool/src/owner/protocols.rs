@@ -79,10 +79,6 @@ impl Pool {
         )?))
     }
 
-    pub fn projection_store(&self) -> crate::projection::ProjectionStore {
-        crate::projection::ProjectionStore::new(Arc::clone(&self.store), Arc::clone(&self.blob))
-    }
-
     pub fn worm_lock_store(&self) -> crate::backup::WormLockStore {
         crate::backup::WormLockStore::with_slab(
             Arc::clone(&self.store),
@@ -136,7 +132,10 @@ impl Pool {
                 if !exists && !create {
                     return Err(Error::NotFound);
                 }
-                let database = volume::kv::Database::raw(Arc::clone(&self.store), &namespace)?;
+                let mut database = volume::kv::Database::raw(Arc::clone(&self.store), &namespace)?;
+                let approval = approval_factory
+                    .as_deref()
+                    .map(|make| make(dataset, &mut database));
                 let filesystem = if exists {
                     Files::open_database(
                         database,
@@ -151,13 +150,15 @@ impl Pool {
                         Arc::clone(&self.metadata),
                         Arc::clone(&self.blob),
                         |tx| {
-                            tx.with_native(|raw| raw.put(&key, crate::filesystem::REGISTRATION))
-                                .map_err(filesystem::model::Error::from)
+                            tx.with_raw_kv(|raw| {
+                                raw.assert_absent(&key)?;
+                                raw.put(&key, crate::filesystem::REGISTRATION)
+                            })
+                            .map_err(filesystem::model::Error::from)
                         },
                     )
                 }?;
                 let filesystem = filesystem
-                    .with_dataset_byte_accounting(true)
                     .with_atomic_writer(Arc::new(crate::filesystem::Blocks(Arc::clone(
                         &self.blob,
                     ))))?
@@ -171,8 +172,8 @@ impl Pool {
                         },
                         NativeBlob::read_frames_at,
                     );
-                let filesystem = if let Some(factory) = approval_factory.as_deref() {
-                    filesystem.with_approval(factory(dataset))
+                let filesystem = if let Some(port) = approval {
+                    filesystem.with_approval(port)
                 } else {
                     filesystem
                 };
@@ -186,13 +187,5 @@ impl Pool {
     pub(crate) fn set_files_approval_factory(&self, factory: FilesApprovalFactory) -> Result<()> {
         self.files_approval.store(Some(Arc::new(factory)));
         Ok(())
-    }
-
-    /// A live checkpoint checks the move fence inside its admitted writer.
-    pub(crate) fn filesystem_for_checkpoint(&self, dataset: DatasetId) -> Result<Arc<Files>> {
-        match self.files.get_cached(dataset_shard(dataset), &dataset) {
-            Some(files) => Ok(files),
-            None => self.filesystem(dataset, false),
-        }
     }
 }

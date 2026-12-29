@@ -29,16 +29,16 @@ pub(crate) struct ResolvedDataset {
 }
 
 impl ResolvedDataset {
-    fn from_container(c: &Container) -> Self {
+    fn from_container(c: &Container) -> Result<Self> {
         let container = match c.kind {
-            ContainerKind::Bucket => ResolvedContainer::Bucket(c.bucket_instance()),
+            ContainerKind::Bucket => ResolvedContainer::Bucket(c.bucket_instance()?),
             ContainerKind::Share => ResolvedContainer::Share,
         };
-        Self {
+        Ok(Self {
             name: c.name.clone(),
             dataset_id: DatasetId(c.dataset),
             container,
-        }
+        })
     }
 }
 
@@ -56,19 +56,19 @@ pub(crate) fn resolve_target_datasets(
 ) -> Result<Vec<ResolvedDataset>> {
     let buckets = catalog.containers(ContainerKind::Bucket)?;
     let shares = catalog.containers(ContainerKind::Share)?;
-    Ok(resolve_from_containers(&buckets, &shares, selector))
+    resolve_from_containers(&buckets, &shares, selector)
 }
 
 pub(crate) fn resolve_from_containers(
     buckets: &[Container],
     shares: &[Container],
     selector: &str,
-) -> Vec<ResolvedDataset> {
+) -> Result<Vec<ResolvedDataset>> {
     let trimmed = selector.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let mut by_dataset: BTreeMap<u64, ResolvedDataset> = BTreeMap::new();
+    let mut by_dataset: BTreeMap<u64, Result<ResolvedDataset>> = BTreeMap::new();
 
     if trimmed == "*" {
         for c in buckets {
@@ -114,7 +114,7 @@ pub(crate) fn resolve_from_containers(
 }
 
 fn insert_matching_name(
-    out: &mut BTreeMap<u64, ResolvedDataset>,
+    out: &mut BTreeMap<u64, Result<ResolvedDataset>>,
     containers: &[Container],
     name: &str,
 ) {
@@ -130,7 +130,7 @@ fn insert_matching_name(
 }
 
 fn insert_matching_dataset(
-    out: &mut BTreeMap<u64, ResolvedDataset>,
+    out: &mut BTreeMap<u64, Result<ResolvedDataset>>,
     buckets: &[Container],
     shares: &[Container],
     dataset_id: u64,

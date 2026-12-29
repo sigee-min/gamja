@@ -70,7 +70,7 @@ pub(super) fn execute_direct_agent(pool: &AgentPool, op: AdminOpKind) -> Result<
         } => run_agent_op(
             pool,
             &target_node_id,
-            |c| c.promote_term(request),
+            |c| request.execute_on(c),
             |reply| {
                 format!(
                     "promoted leader={} term={} durable_order={}",

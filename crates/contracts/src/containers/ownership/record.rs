@@ -48,8 +48,6 @@ pub enum BucketOwnerState {
     Creating,
     /// Bound to a live catalog bucket instance (`bucket_id: Some(...)`).
     Active,
-    /// Bucket deletion in-flight for this specific `(bucket_id, generation)`.
-    Deleting,
 }
 
 /// Persistent S3 bucket ownership metadata (`authz-bucket-owner/v1/s3/<bucket>`).
@@ -64,6 +62,8 @@ pub struct BucketOwnerRecord {
     pub publication: Option<Barrier>,
     pub bucket: String,
     pub owner_namespace: String,
+    pub tenant_incarnation: u64,
+    pub claim: Option<crate::table::decision::DecisionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_id: Option<String>,
     /// Shared creation token persisted in both the catalog `Container` and this owner record so
@@ -89,13 +89,6 @@ impl BucketOwnerRecord {
         self.bound_instance(name)
     }
 
-    /// A stale catalog miss must never reclaim an owner whose parent
-    /// was published after that observation.
-    pub fn deleting_through(&self, name: &str, retired_through: u64) -> Result<bool> {
-        Ok(self.state == BucketOwnerState::Deleting
-            && self.bound_instance(name)?.revision <= retired_through)
-    }
-
     fn bound_instance(&self, name: &str) -> Result<BucketInstance> {
         let id = self.bucket_id.as_deref().ok_or(Error::Unauthorized)?;
         let (ds, rev) = id.split_once(':').ok_or(Error::Unauthorized)?;
@@ -107,11 +100,13 @@ impl BucketOwnerRecord {
         if self
             .creation_token
             .as_deref()
-            .and_then(|token| super::super::bucket_owner_generation(name, token))
+            .and_then(|token| super::super::bucket_attempt(name, token).ok())
+            .map(|a| a.0)
             != Some(self.generation)
             || self.bucket != name
             || instance.revision == 0
             || instance.id() != id
+            || self.tenant_incarnation == 0
             || self.generation == 0
         {
             return Err(Error::Unauthorized);

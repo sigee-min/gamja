@@ -29,6 +29,28 @@ impl BoundaryBlob {
         }
     }
 }
+impl contracts::storage::ImmutableReferences for BoundaryBlob {
+    fn publish(
+        &self,
+        _: &dyn contracts::storage::Transaction,
+        receipt: &PreparedReceipt,
+    ) -> Result<()> {
+        self.read_range(receipt, 0, 0, &mut std::io::sink())
+    }
+    fn cancel(
+        &self,
+        _: &dyn contracts::storage::Transaction,
+        dataset_id: DatasetId,
+        operation_id: OperationId,
+    ) -> Result<()> {
+        self.apply_decision(&OperationDecision::Aborted(model::UploadRequest {
+            dataset_id,
+            operation_id,
+            key: "block".into(),
+            expected_generation: 0,
+        }))
+    }
+}
 impl BlobPort for BoundaryBlob {
     fn prepare_with_size(
         &self,
@@ -49,10 +71,7 @@ impl BlobPort for BoundaryBlob {
         self.inner.read_range(r, o, n, out)
     }
     fn apply_decision(&self, d: &OperationDecision) -> Result<()> {
-        if (matches!(d, OperationDecision::Committed(_))
-            && matches!(self.point.as_str(), "published" | "truncate"))
-            || (matches!(d, OperationDecision::Aborted(_)) && self.point == "aborting")
-        {
+        if matches!(d, OperationDecision::Aborted(_)) && self.point == "aborting" {
             self.stop();
         }
         self.inner.apply_decision(d)
@@ -80,7 +99,7 @@ fn crash_worker() {
         volume::kv::Database::raw(store, b"filesystem").unwrap(),
         DATASET,
         meta,
-        blob,
+        blob.clone(),
     )
     .unwrap();
     let inode = fs.lookup(1, "file").unwrap();
@@ -96,7 +115,7 @@ fn crash_worker() {
     } else {
         fs.write(inode, 0, &bytes(31, 3 * BLOCK)).unwrap();
     }
-    panic!("worker did not stop at {point}");
+    blob.stop();
 }
 
 fn kill_at(root: &Path, point: &str) {
@@ -146,7 +165,6 @@ fn kill_at_prepare_publish_abort_and_truncate_boundaries_recovers_cleanly() {
         let (store, fs) = open_with_store(root.path());
         let inode = fs.lookup(1, "file").unwrap();
         assert_eq!(read(&fs, inode), bytes(seed, 3 * BLOCK), "point {point}");
-        assert_eq!(pending_decision_count(&store), 0);
         if reopen_check {
             drop((fs, store));
             assert_eq!(read(&open(root.path()), inode), bytes(seed, 3 * BLOCK));

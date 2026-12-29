@@ -94,7 +94,14 @@ impl Store {
         ops: &[KvOp<'_>],
         timeout: Duration,
     ) -> Result<Option<u64>> {
-        self.commit_kv_ops_checked_with_page_budget(guards, ops, timeout, KvPageBudget::Local, &[])
+        self.commit_kv_ops_checked_with_page_budget(
+            guards,
+            ops,
+            timeout,
+            KvPageBudget::Local,
+            &[],
+            None,
+        )
     }
 
     /// Apply already approved replicated KV mutations with optional guards. The caller
@@ -124,6 +131,7 @@ impl Store {
             timeout,
             KvPageBudget::Approved,
             &[],
+            None,
         )
     }
 
@@ -134,8 +142,9 @@ impl Store {
         guards: &[KvGuard<'_>],
         ops: &[KvOp<'_>],
         timeout: Duration,
+        expected: Option<bool>,
     ) -> Result<Option<u64>> {
-        self.approved_projection(guards, ops, timeout, None)
+        self.approved_projection(guards, ops, timeout, None, expected)
     }
 
     /// The same projection inside a copy-on-write generation; `apply` installs one edit.
@@ -145,8 +154,9 @@ impl Store {
         ops: &[KvOp<'_>],
         timeout: Duration,
         apply: CowEdit<'_>,
+        expected: bool,
     ) -> Result<Option<u64>> {
-        self.approved_projection(guards, ops, timeout, Some(apply))
+        self.approved_projection(guards, ops, timeout, Some(apply), Some(expected))
     }
 
     fn approved_projection(
@@ -155,6 +165,7 @@ impl Store {
         ops: &[KvOp<'_>],
         timeout: Duration,
         cow: Option<CowEdit<'_>>,
+        expected: Option<bool>,
     ) -> Result<Option<u64>> {
         let KvOp::Put(key, value) = ops
             .last()
@@ -176,10 +187,11 @@ impl Store {
                 timeout,
                 KvPageBudget::Approved,
                 fallback,
+                expected,
             ),
             Some(apply) => self
                 .approved_cow_transaction_wait_with_generation(timeout, |tx| {
-                    if !evaluate_guards_tx(tx, guards)? {
+                    if !verify_decision(evaluate_guards_tx(tx, guards)?, expected)? {
                         apply_kv_ops_to_transaction(tx, fallback)?;
                         return Ok(false);
                     }
@@ -201,6 +213,7 @@ impl Store {
         timeout: Duration,
         page_budget: KvPageBudget,
         on_mismatch: &[KvOp<'_>],
+        expected: Option<bool>,
     ) -> Result<Option<u64>> {
         self.check_kv_write_preflight(guards)?;
         // Group commit mixes writers: an approved batch commits alone.
@@ -225,7 +238,7 @@ impl Store {
         let Some(_wal_bytes) = wal_bytes else {
             return page_budget
                 .transaction(self, timeout, |tx| {
-                    if !evaluate_guards_tx(tx, guards)? {
+                    if !verify_decision(evaluate_guards_tx(tx, guards)?, expected)? {
                         apply_kv_ops_to_transaction(tx, on_mismatch)?;
                         return Ok(false);
                     }
@@ -240,7 +253,8 @@ impl Store {
         let batch = epoch(ops);
         let (mut state, room) = self.ensure_epoch_lease(state, &batch, added_bytes, deadline)?;
         let allowed = match self.snapshot() {
-            Ok(snap) => evaluate_guards_snapshot(&snap, guards),
+            Ok(snap) => evaluate_guards_snapshot(&snap, guards)
+                .and_then(|held| verify_decision(held, expected)),
             Err(err) => Err(err),
         };
         match allowed {
@@ -271,6 +285,13 @@ impl Store {
             }
         }
     }
+}
+
+fn verify_decision(held: bool, expected: Option<bool>) -> Result<bool> {
+    if expected.is_some_and(|decision| decision != held) {
+        return Err(Error::corruption("KV guards disagree with decision"));
+    }
+    Ok(held)
 }
 
 fn check_ordinary_keys(ops: &[KvOp<'_>]) -> Result<()> {

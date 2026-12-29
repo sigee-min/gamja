@@ -50,7 +50,7 @@ pub const CATALOG_PROTOCOL_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontain
 pub const SNAP_SCHED_STATE_PREFIX: &[u8] = b"\x82ops/snap_sched/";
 /// Replicated ILM cold marker: dataset/key -> object version and transition timestamp.
 pub const ILM_COLD_MARKER_PREFIX: &[u8] = b"\x82ops/ilm/cold/";
-/// Replicated quota ledger: dataset ID -> logical byte total.
+/// Logical byte contribution of a dataset at the persisted checkpoint.
 pub const QUOTA_DATASET_BYTES_PREFIX: &[u8] = b"\x82ops/quota/ds_bytes/";
 /// Reserved `volume::Store` keyspace prefix for replicated immutable WORM lock metadata.
 pub const WORM_KEY_PREFIX: &[u8] = b"\x82worm_";
@@ -63,14 +63,6 @@ pub const BLOCK_KEY_PREFIX: &[u8] = b"\x82pool/block/v1/";
 /// Exact byte length of a replicated block sector key (`PREFIX + shard(4) + volume(16) + sector(8)`).
 /// Restricting `TKV1` block writes to exact sector keys prevents forging 35-byte volume control/attachment state.
 pub const BLOCK_SECTOR_KEY_BYTES: usize = BLOCK_KEY_PREFIX.len() + 4 + 16 + 8;
-/// Reserved `volume::Store` keyspace prefix for replicated Tier 2 pending shard deletions.
-pub const PENDING_SHARD_DELETE_KEY_PREFIX: &[u8] = b"\x80repl/pending-shard-delete/v1/";
-/// Exact byte length of a replicated pending shard delete key (`PREFIX + slab_id(8) + shard_index(1) + replica(16)`).
-pub const PENDING_SHARD_DELETE_KEY_BYTES: usize =
-    PENDING_SHARD_DELETE_KEY_PREFIX.len() + 8 + 1 + 16;
-/// Reserved `volume::Store` key for the replicated durable count of pending Tier 2 shard deletions.
-pub const PENDING_SHARD_DELETE_COUNT_KEY: &[u8] = b"\x80repl/pending-shard-delete-count/v1";
-
 /// Returns `true` when `key` belongs to one of the authoritative pure-KV engine namespaces
 /// replicated through `TKV1` Tier-1 `ApprovalJournal` batches.
 pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
@@ -89,16 +81,12 @@ pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
         || key.starts_with(CATALOG_PROTOCOL_KV_PREFIX)
         || key.starts_with(SNAP_SCHED_STATE_PREFIX)
         || key.starts_with(ILM_COLD_MARKER_PREFIX)
-        || key.starts_with(QUOTA_DATASET_BYTES_PREFIX)
         || key.starts_with(WORM_KEY_PREFIX)
         || key.starts_with(S3_EVENT_KEY_PREFIX)
         || key.starts_with(S3_EVENT_CURSOR_PREFIX)
         || (key.starts_with(BLOCK_KEY_PREFIX) && key.len() == BLOCK_SECTOR_KEY_BYTES)
         || (key.starts_with(crate::slab::release_intent::RELEASE_INTENT_PREFIX)
             && key.len() == crate::slab::release_intent::RELEASE_INTENT_KEY_LEN)
-        || (key.starts_with(PENDING_SHARD_DELETE_KEY_PREFIX)
-            && key.len() == PENDING_SHARD_DELETE_KEY_BYTES)
-        || key == PENDING_SHARD_DELETE_COUNT_KEY
 }
 
 /// Outcome of committing a conditional `TKV1` batch through [`KvDurabilityPort`].
@@ -538,17 +526,165 @@ pub fn decode_shard_route(mutation: &[u8]) -> Option<(u32, &[u8])> {
     Some((shard_id, &mutation[SHARD_ROUTE_HEADER_BYTES..]))
 }
 
+/// Fixed encoded byte length of a per-dataset logical byte counter key.
+pub const QUOTA_DATASET_BYTES_KEY_LEN: usize = QUOTA_DATASET_BYTES_PREFIX.len() + 8;
+
+/// Encode the canonical durable per-dataset logical byte counter key.
+pub fn quota_dataset_bytes_key(dataset: model::DatasetId) -> [u8; QUOTA_DATASET_BYTES_KEY_LEN] {
+    let mut key = [0u8; QUOTA_DATASET_BYTES_KEY_LEN];
+    key[..QUOTA_DATASET_BYTES_PREFIX.len()].copy_from_slice(QUOTA_DATASET_BYTES_PREFIX);
+    key[QUOTA_DATASET_BYTES_PREFIX.len()..].copy_from_slice(&dataset.0.to_be_bytes());
+    key
+}
+
+/// Decode a durable per-dataset logical byte counter key back into its [`model::DatasetId`].
+pub fn decode_quota_dataset_bytes_key(key: &[u8]) -> Option<model::DatasetId> {
+    let tail = key.strip_prefix(QUOTA_DATASET_BYTES_PREFIX)?;
+    let bytes: [u8; 8] = tail.try_into().ok()?;
+    Some(model::DatasetId(u64::from_be_bytes(bytes)))
+}
+
+/// Logical change derived from the guarded preimage and the published record.
+/// Physical allocation, compression and replica counts never enter this value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsageChange(i64);
+
+impl UsageChange {
+    pub fn replacement(previous: u64, next: u64) -> Result<Self> {
+        i64::try_from(i128::from(next) - i128::from(previous))
+            .map(Self)
+            .map_err(|_| {
+                Error::ResourceExhausted("logical byte change exceeds transaction range".into())
+            })
+    }
+
+    pub fn delta(self) -> i64 {
+        self.0
+    }
+}
+
+/// A borrowed kernel write. Each read registers its exact preimage (including
+/// absence). Only the owning kernel may decide or abandon the enclosing batch.
+pub trait Transaction {
+    fn participant(&self) -> Result<[u8; 16]>;
+    fn read_guarded(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
+    fn replace_guarded(
+        &self,
+        key: &[u8],
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+    ) -> Result<()>;
+    fn replace_usage(&self, dataset: model::DatasetId, previous: u64, next: u64) -> Result<()>;
+}
+
+#[cfg(feature = "object")]
+pub trait ImmutableReferences {
+    /// Fence a rejected attempt even if its first block has not arrived yet.
+    fn cancel(
+        &self,
+        tx: &dyn Transaction,
+        dataset: model::DatasetId,
+        operation: model::OperationId,
+    ) -> Result<()>;
+    /// Transfer this attempt's prepared root inside the namespace transaction.
+    fn publish(&self, tx: &dyn Transaction, receipt: &model::PreparedReceipt) -> Result<()>;
+}
+
+/// Stable request index attached to the original operation receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestBinding {
+    pub id: model::ChunkId,
+    pub fingerprint: model::ChunkId,
+}
+
+/// A single guarded replacement of a live name or inode. The adapter supplies
+/// the preimage from its fenced read and the final length after all range edits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Replacement {
+    pub dataset: model::DatasetId,
+    pub version: u64,
+    pub previous: u64,
+    pub next: u64,
+    change: UsageChange,
+}
+
+impl Replacement {
+    pub fn new(dataset: model::DatasetId, version: u64, previous: u64, next: u64) -> Result<Self> {
+        Ok(Self {
+            dataset,
+            version,
+            previous,
+            next,
+            change: UsageChange::replacement(previous, next)?,
+        })
+    }
+
+    pub fn delta(self) -> i64 {
+        self.change.delta()
+    }
+
+    pub fn append(self, descriptor: &mut Vec<u8>) {
+        for field in [self.dataset.0, self.version, self.previous, self.next] {
+            descriptor.extend_from_slice(&field.to_be_bytes());
+        }
+    }
+
+    pub fn split(bytes: &[u8]) -> Result<(&[u8], Self)> {
+        let (record, image) = bytes
+            .split_last_chunk::<32>()
+            .ok_or_else(|| Error::corruption("missing replacement image"))?;
+        let mut input = BinaryReader::new(image, "replacement");
+        let image = Self::new(
+            model::DatasetId(input.read_u64_be()?),
+            input.read_u64_be()?,
+            input.read_u64_be()?,
+            input.read_u64_be()?,
+        )?;
+        Ok((record, image))
+    }
+}
+
+/// The original issuing lane and serial survive projection on a replacement replica.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
+pub struct LogicalDecisionId {
+    lane: [u8; 16],
+    serial: std::num::NonZeroU64,
+}
+
+impl LogicalDecisionId {
+    pub fn new(lane: [u8; 16], serial: u64) -> Result<Self> {
+        if lane == [0; 16] {
+            return Err(Error::corruption("missing decision lane"));
+        }
+        let serial = std::num::NonZeroU64::new(serial)
+            .ok_or_else(|| Error::corruption("missing decision serial"))?;
+        Ok(Self { lane, serial })
+    }
+
+    pub fn operation(self, ordinal: u8) -> u128 {
+        let hash = model::ChunkId::from_parts([
+            b"gamja/journal/operation/v1".as_slice(),
+            &self.lane,
+            &self.serial.get().to_be_bytes(),
+            if ordinal == 0 {
+                &[]
+            } else {
+                std::slice::from_ref(&ordinal)
+            },
+        ]);
+        let mut id = [0; 16];
+        id.copy_from_slice(&hash.0[..16]);
+        u128::from_be_bytes(id) >> 1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn replicated_ops_prefixes_include_only_exact_namespaces() {
-        for key in [
-            b"\x82ops/snap_sched/a".as_slice(),
-            b"\x82ops/ilm/cold/a",
-            b"\x82ops/quota/ds_bytes/\0\0\0\0\0\0\0\x01",
-        ] {
+        for key in [b"\x82ops/snap_sched/a".as_slice(), b"\x82ops/ilm/cold/a"] {
             assert!(is_authoritative_kv_key(key), "expected included: {key:?}");
         }
         for key in [
@@ -559,6 +695,7 @@ mod tests {
             b"\x82ops/unknown/a",
             b"\x82ops/snap_sched",
             b"\x82ops/ilm/cold",
+            b"\x82ops/quota/ds_bytes/\0\0\0\0\0\0\0\x01",
             b"\x82ops/quota/ds_bytes",
         ] {
             assert!(!is_authoritative_kv_key(key), "expected excluded: {key:?}");

@@ -122,6 +122,12 @@ impl ConsensusEngine {
 
 /// Mount `ConsensusEngine` directly onto `:7443`'s `/v1/repl/quorum/*` routes (`PeerRole::Controller` only).
 impl QuorumReplica for ConsensusEngine {
+    fn owner(&self, replica: ReplicaId) -> Option<&str> {
+        self.peers
+            .iter()
+            .find(|p| p.replica_id == replica)
+            .map(|p| p.node_id.as_str())
+    }
     fn replica_id(&self) -> ReplicaId {
         self.config.replica_id
     }
@@ -175,8 +181,15 @@ impl QuorumReplica for ConsensusEngine {
         })
     }
 
-    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
-        self.handle_vote(request)
+    fn ballot(
+        &self,
+        request: contracts::replication::Ballot,
+    ) -> Result<contracts::replication::BallotReply> {
+        let contracts::replication::Ballot::Controller(vote) = request else {
+            return Err(Error::conflict("expected a controller ballot"));
+        };
+        self.handle_vote(vote)
+            .map(contracts::replication::BallotReply::Vote)
     }
 
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {

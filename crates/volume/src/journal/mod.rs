@@ -332,20 +332,10 @@ impl Shard {
             .sequence
             .checked_add(delta)
             .ok_or_else(|| Error::ResourceExhausted("shard sequence exhausted".into()))?;
-        Ok(self.operation_id(sequence, part))
-    }
-
-    fn operation_id(&self, sequence: u64, part: u8) -> u128 {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"gamja/journal/operation/v1");
-        hash.update(&self.identity.incarnation);
-        hash.update(&sequence.to_be_bytes());
-        if part != 0 {
-            hash.update(&[part]);
-        }
-        let mut first16 = [0u8; 16];
-        first16.copy_from_slice(&hash.finalize().as_bytes()[..16]);
-        u128::from_be_bytes(first16) >> 1
+        Ok(
+            contracts::storage::LogicalDecisionId::new(self.identity.incarnation, sequence)?
+                .operation(part),
+        )
     }
 
     /// Stage only the durable checkpoint cursor update without charging transaction write budget

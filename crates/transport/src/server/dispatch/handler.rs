@@ -50,9 +50,11 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
     if let Err(error) = validate_rpc_envelope(&request, state) {
         return reject(request, error).await;
     }
+    let require_ready = || state.config.ready.as_ref().map_or(Ok(()), |ready| ready());
     if is_controller_json_path(request.path())
         && let Some(controller_api) = &state.services.control.controller_api
     {
+        or_reject!(request, require_ready());
         return dispatch_controller_json(request, state, controller_api.as_ref()).await;
     }
     if let Some(ct) = request.headers().get(hyper::header::CONTENT_TYPE)
@@ -77,6 +79,14 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
                 state.config.allow_console_admin,
             )
         );
+        if !matches!(
+            route.target,
+            DispatchTarget::Replication(
+                ReplicationRoute::Vote | ReplicationRoute::Replicate | ReplicationRoute::Fetch
+            )
+        ) {
+            or_reject!(request, require_ready());
+        }
         return dispatch_authorized_route(route.target, request, authorized, state).await;
     }
 
@@ -88,6 +98,7 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
         ) {
             return reject(request, error).await;
         }
+        or_reject!(request, require_ready());
         return dispatch_extension_route(extension_route, request, state).await;
     }
 
@@ -357,7 +368,10 @@ crate::cfg_items! {
             let rbac::AuthorizedScope::Files { dataset } = authorized else {
                 return reject(request, Error::Unauthorized).await;
             };
-            let (port, lease) = or_reject!(request, files_cfg.resolve(dataset));
+            let files_cfg = files_cfg.clone();
+            let resolved = tokio::task::spawn_blocking(move || files_cfg.resolve(dataset))
+                .await.map_err(Error::backend).and_then(|result| result);
+            let (port, lease) = or_reject!(request, resolved);
             match route {
                 FilesRoute::Call => files::call(request, port, lease, state).await,
                 FilesRoute::Read => files::read(request, port, lease, state).await,

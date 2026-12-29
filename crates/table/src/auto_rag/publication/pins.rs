@@ -157,8 +157,10 @@ impl TableEngine {
                             _ => return Err(Error::corruption("invalid publication pin")),
                         };
                         let token = local_token(table, operation, ordinal);
-                        if !published
-                            && let Some(ptr) = self.slab_port().fence_local_acquisition(&token)?
+                        if published {
+                            self.slab_port().hand_over_local(&token)?;
+                        } else if let Some(ptr) =
+                            self.slab_port().fence_local_acquisition(&token)?
                         {
                             if ptr.content_id != ContentId(*content) {
                                 return Err(Error::corruption(

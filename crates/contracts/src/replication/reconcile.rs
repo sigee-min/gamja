@@ -220,17 +220,6 @@ pub struct AutoSealStats {
     pub last_seal_unix_ms: u64,
 }
 
-/// Cumulative Tier 2 orphan shard GC and local reverse-scrub telemetry counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OrphanShardGcStats {
-    pub pending_deletes: u64,
-    pub deleted_remote_shards_total: u64,
-    pub deleted_local_orphans_total: u64,
-    pub reclaimed_shard_bytes_total: u64,
-    pub reverse_scrub_runs_total: u64,
-}
-
 /// Operational snapshot returned via `native control <socket> replication-status`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -251,6 +240,7 @@ pub struct ReplicationStatus {
     pub last_reconcile: Option<ReconcileReport>,
     #[serde(default)]
     pub auto_seal: AutoSealStats,
+    /// Fragments known to be garbage that no decision lets this member remove.
     #[serde(default)]
-    pub orphan_gc: OrphanShardGcStats,
+    pub left_behind_shards: u64,
 }

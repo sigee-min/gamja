@@ -53,11 +53,9 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
             Err(error) => return Err(error),
         };
         validate_committed(request, &receipt, &object)?;
-        let finalization = self.notify(&OperationDecision::Committed(object.clone()));
         Ok(UploadOutcome {
             object,
             mutation,
-            finalization,
             stored_bytes: prepared.stored_bytes,
         })
     }

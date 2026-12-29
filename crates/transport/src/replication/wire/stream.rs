@@ -73,6 +73,7 @@ fn read_fetch_log_reply_from_reader(reader: &mut dyn Read) -> Result<FetchLogRep
         batches.push(batch);
     }
     Ok(FetchLogReply {
+        source_store: model::binary::read_bytes(&header[29..])?,
         term,
         leader_commit,
         earliest_retained_order,

@@ -61,7 +61,7 @@ impl UserOpsService {
         let b_name = bucket.to_owned();
         let (spaces, live_instance) = tokio::task::spawn_blocking(move || {
             let live_instance = match buckets.catalog().bucket_lifecycle(&b_name)? {
-                contracts::containers::BucketLifecycle::Active(c) => c.bucket_instance(),
+                contracts::containers::BucketLifecycle::Active(c) => c.bucket_instance()?,
                 _ => return Err(Error::NotFound),
             };
             let (spaces, _) = buckets.collect_usage(Some(&[b_name]), 2048)?;
@@ -87,7 +87,6 @@ impl UserOpsService {
 
         let controller = self.controller.clone();
         let bucket_owned = bucket.to_owned();
-        let principal = auth.principal.clone();
         let (
             soft_bytes,
             hard_bytes,
@@ -100,10 +99,11 @@ impl UserOpsService {
                 .as_ref()
                 .and_then(|c| c.list_tenant_quotas().ok())
                 .unwrap_or_default();
+            let prefixed = format!("bucket:{bucket_owned}");
+            let dataset = format!("bucket:dataset-{}", live_instance.dataset.0);
             let matched_quota = quotas
                 .iter()
-                .find(|q| q.tenant_id == bucket_owned)
-                .or_else(|| quotas.iter().find(|q| q.tenant_id == principal));
+                .find(|q| q.tenant_id == prefixed || q.tenant_id == dataset);
             let profiles = controller
                 .as_ref()
                 .and_then(|c| c.list_storage_profiles().ok())
@@ -127,7 +127,6 @@ impl UserOpsService {
                 .and_then(|c| c.list_ilm_policies().ok())
                 .unwrap_or_default();
             let mut rules = Vec::new();
-            let prefixed = format!("bucket:{bucket_owned}");
             for p in policies {
                 if p.dataset == bucket_owned || p.dataset == prefixed || p.dataset == "*" {
                     for r in p.rules {

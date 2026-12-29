@@ -176,6 +176,7 @@ impl Store {
         let store = Self {
             _bg_owner: Some(bg_owner),
             inner: Arc::new(Inner {
+                admission_policy: Default::default(),
                 decision_clock,
                 journal: JournalBackings {
                     segments: std::array::from_fn(|_| OnceLock::new()),
@@ -242,6 +243,87 @@ impl Store {
         } else {
             Ok(None)
         }
+    }
+
+    /// Merge local bindings and new physical journal cuts into a single root publication.
+    pub(crate) fn install_replica_tree(
+        &self,
+        local: fn(&[u8]) -> bool,
+        mut cuts: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+        discard: impl Fn(&[u8]) -> bool,
+        fresh: bool,
+        mut incoming: impl FnMut() -> Result<Option<(Vec<u8>, Vec<u8>)>>,
+    ) -> Result<()> {
+        let _permit = self.admit_cow_writer()?;
+        self.flush_delta_overlay_under_writer(false)?;
+        let _working = reserve_working(&self.inner)?;
+        let mut existing = self.snapshot()?.export(None)?;
+        let mut row = existing.next_row()?;
+        let mut group = self.inner.lock_group()?;
+        let mut build = || -> Result<_> {
+            let mut builder = crate::tree::BulkBuilder::new();
+            let mut next = incoming()?;
+            while row.is_some() || next.is_some() || !cuts.is_empty() {
+                let remote = next.as_ref().map(|(k, _)| k.as_slice());
+                if remote.is_some_and(local) {
+                    return Err(Error::corruption("checkpoint contains local state"));
+                }
+                let old = row.as_ref().map(|r| r.key());
+                let key = remote.into_iter().chain(old).min();
+                if let Some(cut) = cuts.first_entry()
+                    && key.is_none_or(|key| cut.key().as_slice() <= key)
+                {
+                    let (k, v) = cut.remove_entry();
+                    builder.push(&mut *group, &k, &v)?;
+                    if old == Some(k.as_slice()) {
+                        row = existing.next_row()?;
+                    }
+                    continue;
+                }
+                if let Some(item) = &row
+                    && remote.is_none_or(|key| item.key() <= key)
+                {
+                    if local(item.key()) {
+                        if !discard(item.key()) {
+                            builder.push(&mut *group, item.key(), item.value())?;
+                        }
+                    } else if fresh
+                        && !matches!(&next,Some((k,v)) if item.key()==k.as_slice() && (item.value()==v || crate::kv::Database::empty_registry(k,item.value(),v)?))
+                    {
+                        return Err(Error::conflict("unexpected local data at bootstrap"));
+                    }
+                    row = existing.next_row()?;
+                    continue;
+                }
+                let (k, v) = next
+                    .take()
+                    .ok_or_else(|| Error::corruption("missing checkpoint row"))?;
+                builder.push(&mut *group, &k, &v)?;
+                next = incoming()?;
+            }
+            let tree = builder.finish(&mut *group)?;
+            let filter = crate::tree::filter::PrefixFilter::build_from_tree(
+                &*group,
+                &tree,
+                crate::tree::filter::max_filter_bytes_for_limits(self.limits()),
+            )?;
+            Ok((tree, filter))
+        };
+        let (tree, filter) = match build() {
+            Ok(t) => t,
+            Err(err) => {
+                if group.rollback_uncommitted().is_err() {
+                    self.inner.fenced.store(true, Ordering::Release);
+                    return Err(fenced());
+                }
+                return Err(err);
+            }
+        };
+        let result = group.commit(tree.root());
+        *self.inner.reads.filter_state.lock() = Arc::new(filter);
+        self.inner
+            .finish_online_commit(&group, result, None)
+            .map(drop)
     }
 
     fn verify_root_and_build_filter(&self, max_filter_bytes: usize) -> Result<()> {

@@ -3,15 +3,9 @@ use crate::{format::*, store::export_identity_in};
 use ::model::{DatasetId, Error, PreparedReceipt, Result};
 use contracts::files::FileKind;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReceiptReason {
-    Live,
-    DecisionReplay,
-}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiptRoot {
     pub receipt: PreparedReceipt,
-    pub reason: ReceiptReason,
 }
 fn decode_error(error: crate::model::Error) -> Error {
     match error {
@@ -22,7 +16,6 @@ fn decode_error(error: crate::model::Error) -> Error {
 fn emit_receipt(
     receipt: PreparedReceipt,
     dataset: DatasetId,
-    reason: ReceiptReason,
     emit: &mut dyn FnMut(ReceiptRoot) -> Result<()>,
 ) -> Result<()> {
     if receipt.dataset_id != dataset {
@@ -30,11 +23,11 @@ fn emit_receipt(
             "filesystem root receipt belongs to another dataset",
         ));
     }
-    emit(ReceiptRoot { receipt, reason })
+    emit(ReceiptRoot { receipt })
 }
 
 /// All persisted inode bases and dirty blocks remain roots, including private stages and unlinked
-/// open/grace-protected inodes. Outstanding finalization notifications are replay-only references.
+/// open/grace-protected inodes.
 pub fn visit_snapshot_receipts(
     tx: &volume::kv::ReadTransaction,
     dataset: DatasetId,
@@ -58,7 +51,7 @@ pub fn visit_snapshot_receipts(
             root = true;
         }
         if let Some(receipt) = node.base {
-            emit_receipt(receipt, dataset, ReceiptReason::Live, emit)?;
+            emit_receipt(receipt, dataset, emit)?;
         }
         count = count
             .checked_add(1)
@@ -92,7 +85,7 @@ pub fn visit_snapshot_receipts(
         if receipt.logical_bytes > BLOCK_BYTES as u64 {
             return Err(Error::corruption("oversized dirty block receipt"));
         }
-        emit_receipt(receipt, dataset, ReceiptReason::Live, emit)?;
+        emit_receipt(receipt, dataset, emit)?;
         count = count
             .checked_add(1)
             .ok_or_else(|| Error::corruption("block row count overflow"))?;
@@ -123,30 +116,6 @@ pub fn visit_snapshot_receipts(
     }
     if count != stages.len()? {
         return Err(Error::corruption("private stage row count mismatch"));
-    }
-    let decisions = tx.open_table(DECISIONS)?;
-    count = 0;
-    for row in decisions.iter()? {
-        let (key, value) = row?;
-        let key = key.value();
-        if key.len() != 24 {
-            return Err(Error::corruption("invalid decision replay key"));
-        }
-        let receipt = decode_receipt(value.value()).map_err(decode_error)?;
-        if key[..8] != receipt.dataset_id.0.to_be_bytes()
-            || key[8..] != receipt.operation_id.0.to_be_bytes()
-        {
-            return Err(Error::corruption(
-                "decision replay receipt identity mismatch",
-            ));
-        }
-        emit_receipt(receipt, dataset, ReceiptReason::DecisionReplay, emit)?;
-        count = count
-            .checked_add(1)
-            .ok_or_else(|| Error::corruption("decision row count overflow"))?;
-    }
-    if count != decisions.len()? {
-        return Err(Error::corruption("decision replay row count mismatch"));
     }
     Ok(())
 }

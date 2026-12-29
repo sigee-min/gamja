@@ -106,6 +106,7 @@ services:
       GAMJA_CERT_DNS: gamja-agent,gamja-agent-1
       GAMJA_CERT_IPS: ${GAMJA_AGENT_IP:-172.30.95.10}
       GAMJA_NFS_DATASET: ${GAMJA_NFS_DATASET:-1}
+      GAMJA_NFS_ROOT_TENANT: ${GAMJA_NFS_ROOT_TENANT:?set the existing NFS namespace}
       GAMJA_NFS_CREATE: "true"
       GAMJA_NFS_ROOT_UID: ${GAMJA_NFS_ROOT_UID:-1000}
       GAMJA_NFS_ROOT_GID: ${GAMJA_NFS_ROOT_GID:-1000}

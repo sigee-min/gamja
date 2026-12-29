@@ -92,6 +92,7 @@ struct Plan {
     record: ContainerRecord,
     epoch: u64,
     actions: Vec<Action>,
+    claim: Option<contracts::ownership::ContainerClaim>,
 }
 
 struct BucketServices {
@@ -240,7 +241,7 @@ impl<'a> Buckets<'a> {
             }),
         };
         let account = &intent.target.account;
-        let actions = match intent.mutation {
+        let mut actions = match intent.mutation {
             Mutation::Create => {
                 let (token, action) = ownership.activate(source, &c, account)?;
                 let mut r = request(&c.name);
@@ -275,6 +276,51 @@ impl<'a> Buckets<'a> {
         {
             return Err(Error::Unauthorized);
         }
+        let claim = if matches!(intent.mutation, Mutation::Create) {
+            let claims = contracts::ownership::Claims::open(
+                catalog.claim_tables.get().ok_or(Error::Unauthorized)?,
+            )?;
+            let mut req = request(&c.name);
+            req.creation_token = c.creation_token.clone();
+            let Some(Action::Put { item, .. }) = actions.first_mut() else {
+                return Err(Error::Unauthorized);
+            };
+            let Some(contracts::table::AttributeValue::B(raw)) = item.get("val") else {
+                return Err(Error::Unauthorized);
+            };
+            let mut owner: contracts::containers::ownership::BucketOwnerRecord =
+                serde_json::from_slice(raw).map_err(|_| Error::Unauthorized)?;
+            if owner.owner_namespace != *account
+                || owner.creation_token != c.creation_token
+                || owner.active_instance(&c.name)? != c.bucket_instance()?
+            {
+                return Err(Error::Unauthorized);
+            }
+            let (claim, writes) =
+                claims.plan(account, owner.tenant_incarnation, req, Some(catalog.home))?;
+            if owner.claim.is_some() || owner.generation != claim.generation.get() {
+                return Err(Error::Unauthorized);
+            }
+            owner.claim = Some(claim.decision);
+            contracts::containers::ownership::set_record_value(
+                item,
+                serde_json::to_vec(&owner).map_err(Error::backend)?,
+            );
+            actions.extend(writes);
+            Some(claim)
+        } else {
+            let claim = contracts::ownership::ClaimCatalog::verified_owner(catalog, &c)?;
+            if claim.tenant != *account {
+                return Err(Error::Unauthorized);
+            }
+            actions.extend(
+                contracts::ownership::Claims::open(
+                    catalog.claim_tables.get().ok_or(Error::Unauthorized)?,
+                )?
+                .plan_delete(&claim)?,
+            );
+            None
+        };
         let descriptor = Descriptor {
             intent: intent.clone(),
             region: scope.region.into(),
@@ -287,6 +333,7 @@ impl<'a> Buckets<'a> {
             return Err(Error::Unauthorized);
         }
         let record = ContainerRecord {
+            owner: claim.as_ref().map(|c| c.token()),
             container: c,
             phase: ContainerPhase::Reserved,
             uid: 0,
@@ -297,6 +344,7 @@ impl<'a> Buckets<'a> {
             catalog,
             services: None,
             plan: Some(Plan {
+                claim,
                 descriptor,
                 record,
                 epoch,
@@ -414,15 +462,18 @@ impl Buckets<'_> {
         let ds = DatasetId(c.dataset);
         let operation = reservation(&p.descriptor.intent)?;
         let creating = operation == Reservation::Create;
-        let mut changes = vec![
-            KvMutation {
-                key: pending_key(&c.name),
-                condition: KvCondition::Missing,
-                value: Some(encode(p)?),
-            },
-            put_kv(key.clone(), encode(&plan.record)?),
-        ];
+        let mut changes = vec![KvMutation {
+            key: pending_key(&c.name),
+            condition: KvCondition::Missing,
+            value: Some(encode(p)?),
+        }];
         let _closed = if creating {
+            let claim = plan.claim.as_ref().ok_or(Error::Unauthorized)?;
+            changes.push(Catalog::insert_owner(
+                claim,
+                contracts::ownership::OwnerState::Bound(c.dataset),
+            )?);
+            changes.push(put_kv(key.clone(), encode(&plan.record)?));
             cat.ensure_active_capacity_and_unique(&request(&c.name))?;
             cat.active.load().validate_insert(c)?;
             if cat.records.load(&key)?.is_some()
@@ -448,6 +499,9 @@ impl Buckets<'_> {
             if operation != Reservation::Policy {
                 cat.check_empty(c)?;
             }
+            let mut current = current;
+            current.phase = plan.record.phase;
+            changes.push(put_kv(key.clone(), encode(&current)?));
             changes.push(remove(format!("active/{key}")));
             Some(closed)
         };
@@ -511,6 +565,7 @@ impl Buckets<'_> {
         {
             return Err(changed());
         }
+        let claim = cat.bound_owner(record.owner.as_deref().ok_or(Error::Unauthorized)?, c)?;
         let mut changes = vec![remove(pending_key(name))];
         if worker.is_some() && outcome == Outcome::Commit {
             let key = binding_key(name);
@@ -534,12 +589,14 @@ impl Buckets<'_> {
         let ds = DatasetId(c.dataset);
         let activate = match publication {
             Publication::Discard => {
+                // The guarded claim writes aborted with the publication.
+                let token = record.owner.as_ref().ok_or(Error::Unauthorized)?;
+                changes.push(remove(super::directory::owner_key(token)));
                 changes.push(remove(key));
                 false
             }
             Publication::Retire => {
-                record.phase = ContainerPhase::Deleting;
-                changes.extend(Catalog::retirement_changes(&record, key)?);
+                changes.extend(cat.retirement_changes(&record, key)?);
                 false
             }
             Publication::Bind | Publication::Restore => {
@@ -558,7 +615,7 @@ impl Buckets<'_> {
         };
         let committed = cat.records.commit(|_| Ok(changes))?;
         if activate {
-            cat.update_active(|a| a.insert(record.container, None))?;
+            cat.update_active(|a| a.insert(record.container, claim, None))?;
         } else if let Ok(owner) = cat.owning_owner(ds) {
             owner.pool().evict_dataset_caches(ds);
         }

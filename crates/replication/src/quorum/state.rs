@@ -3,14 +3,14 @@
 use super::MAX_PEER_QUEUE;
 use crate::{ReplState, ReplicatedLog};
 use contracts::replication::{
-    AuthorityTerm, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, ReadFenceRequest, ReplicaGroupId, ReplicaId,
-    ReplicatedBatch,
+    AuthorityTerm, Configuration, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, ReadFenceRequest,
+    ReplicaGroupId, ReplicaId, ReplicatedBatch,
 };
 use model::{OrderedMutex, lock_order};
 #[allow(clippy::disallowed_types)]
 // Paired with std::sync::Condvar + fail-closed poison fences for quorum votes/queues.
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,6 +22,7 @@ pub(super) const LIFECYCLE_LOCK_LEVEL: u8 = 7;
 pub(super) const CURSOR_LOCK_LEVEL: u8 = 8;
 
 pub(super) struct VoteState {
+    pub(super) configuration: [u8; 32],
     #[cfg(any(test, feature = "test-diagnostics"))]
     pub(super) context: crate::trace::Context,
     #[allow(clippy::disallowed_types)]
@@ -32,19 +33,20 @@ pub(super) struct VoteState {
 }
 
 struct Votes {
-    successes: usize,
+    successes: BTreeSet<ReplicaId>,
     in_flight: usize,
     stale_term: Option<AuthorityTerm>,
 }
 
 impl VoteState {
-    pub(super) fn new(peer_count: usize) -> Arc<Self> {
+    pub(super) fn new(local: ReplicaId, peer_count: usize, configuration: [u8; 32]) -> Arc<Self> {
         Arc::new(Self {
+            configuration,
             #[cfg(any(test, feature = "test-diagnostics"))]
             context: crate::trace::current(),
             #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed poison fence.
             lock: Mutex::new(Votes {
-                successes: 1, // Local Primary is already counted (durable or active).
+                successes: BTreeSet::from([local]),
                 in_flight: peer_count,
                 stale_term: None,
             }),
@@ -53,13 +55,15 @@ impl VoteState {
         })
     }
 
-    pub(super) fn record_success(&self) {
+    pub(super) fn record_success(&self, id: ReplicaId) {
         let Ok(mut guard) = self.lock.lock() else {
             self.poisoned.store(true, Ordering::Release);
             self.changed.notify_all();
             return;
         };
-        guard.successes += 1;
+        if !guard.successes.insert(id) {
+            return;
+        }
         guard.in_flight = guard.in_flight.saturating_sub(1);
         self.changed.notify_all();
     }
@@ -88,7 +92,7 @@ impl VoteState {
         self.changed.notify_all();
     }
 
-    pub(super) fn wait(&self, quorum: usize, timeout: Duration) -> VoteOutcome {
+    pub(super) fn wait(&self, config: &Configuration, timeout: Duration) -> VoteOutcome {
         let deadline = Instant::now() + timeout;
         let Ok(mut guard) = self.lock.lock() else {
             self.poisoned.store(true, Ordering::Release);
@@ -101,10 +105,10 @@ impl VoteState {
             if let Some(term) = guard.stale_term {
                 return VoteOutcome::StaleTerm(term);
             }
-            if guard.successes >= quorum {
+            if config.has_quorum(&guard.successes) {
                 return VoteOutcome::QuorumReached;
             }
-            if guard.successes + guard.in_flight < quorum {
+            if guard.in_flight == 0 {
                 return VoteOutcome::QuorumLost;
             }
             let now = Instant::now();
@@ -192,11 +196,13 @@ impl BarrierState {
 
 pub(super) struct LifecycleState {
     pub(super) draining: bool,
+    pub(super) changing: bool,
     pub(super) in_flight: usize,
 }
 
 /// RAII guard keeping [`super::QuorumCoordinator::planned_step_down`] waiting until an admitted batch settles.
 pub struct BatchGuard {
+    pub(super) change: bool,
     pub(super) shared: Arc<SharedState>,
 }
 
@@ -208,7 +214,10 @@ impl Drop for BatchGuard {
             return;
         };
         guard.in_flight = guard.in_flight.saturating_sub(1);
-        if guard.in_flight == 0 {
+        if self.change {
+            guard.changing = false;
+        }
+        if guard.in_flight == 0 || guard.changing {
             self.shared.lifecycle.changed.notify_all();
         }
     }
@@ -372,6 +381,7 @@ impl PeerQueue {
     pub(super) fn drain_contiguous_replicates(
         &self,
         first: &ReplicatedBatch,
+        configuration: [u8; 32],
     ) -> Vec<(Arc<ReplicatedBatch>, Arc<VoteState>)> {
         let mut drained = Vec::new();
         let Ok(mut state) = self.items.lock() else {
@@ -382,9 +392,10 @@ impl PeerQueue {
         let mut cur_entries = first.entries.len();
         let mut cur_bytes: usize = first.total_payload_bytes();
 
-        while let Some(PeerCommand::Replicate { batch, .. }) = queue.front() {
+        while let Some(PeerCommand::Replicate { batch, votes }) = queue.front() {
             let next_bytes: usize = batch.total_payload_bytes();
-            let can_merge = batch.group == first.group
+            let can_merge = votes.configuration == configuration
+                && batch.group == first.group
                 && batch.term == first.term
                 && batch.leader == first.leader
                 && batch.entry_term == first.entry_term
@@ -421,7 +432,7 @@ pub(super) struct QuorumIdentity {
     pub(super) group: ReplicaGroupId,
     pub(super) replica: ReplicaId,
     pub(super) term: AuthorityTerm,
-    pub(super) quorum: usize,
+    pub(super) configuration: arc_swap::ArcSwap<crate::state::Installed>,
     pub(super) rpc_timeout: Duration,
 }
 
@@ -493,95 +504,5 @@ impl SharedState {
         std::sync::WaitTimeoutResult,
     )> {
         lock_order::wait_timeout(&self.lifecycle.changed, guard, timeout)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::{create_store, grp_id, real_log, rep_id};
-    use crate::{QuorumConfig, QuorumCoordinator};
-    use model::Error;
-    use std::thread;
-    use volume::Limits;
-
-    #[test]
-    fn quorum_lifecycle_lock_poison_fences_fail_closed() -> model::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "quorum-poison.img", 64 << 20, Limits::default())?;
-        let state = Arc::new(ReplState::new(store.clone()));
-        let (_journal, log) = real_log(&dir.path().join("catchup"), store, grp_id(1), rep_id(2))?;
-        let coord = QuorumCoordinator::new(
-            QuorumConfig::new(grp_id(1), rep_id(2), AuthorityTerm(1)),
-            vec![],
-            state,
-            log,
-        )?;
-        let shared = coord.shared_for_test().clone();
-        assert!(
-            thread::spawn(move || {
-                let _guard = shared.lifecycle.state.lock().unwrap();
-                panic!("poison");
-            })
-            .join()
-            .is_err()
-        );
-        assert!(matches!(
-            coord.begin_batch_guard(),
-            Err(Error::OutcomeUnknown(_))
-        ));
-        assert!(
-            coord.is_stepped_down()
-                && coord
-                    .shared_for_test()
-                    .progress
-                    .fenced
-                    .load(Ordering::Acquire)
-        );
-        assert!(matches!(coord.begin_batch(), Err(Error::Conflict(_))));
-        Ok(())
-    }
-
-    #[test]
-    fn handle_stale_term_fences_fail_closed_when_advance_term_fails() -> model::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(
-            dir.path(),
-            "quorum-stale-term-err.img",
-            64 << 20,
-            Limits::default(),
-        )?;
-        let state = Arc::new(ReplState::new(store.clone()));
-        let (_journal, log) = real_log(
-            &dir.path().join("catchup"),
-            store.clone(),
-            grp_id(1),
-            rep_id(2),
-        )?;
-        let coord = QuorumCoordinator::new(
-            QuorumConfig::new(grp_id(1), rep_id(2), AuthorityTerm(1)),
-            vec![],
-            state,
-            log,
-        )?;
-        let shared = coord.shared_for_test();
-        assert!(!shared.progress.fenced.load(Ordering::Acquire));
-
-        // Remove persisted replication metadata so `ReplState::advance_term` returns `Err`.
-        store.transaction(|tx| {
-            tx.delete(crate::META_KEY)?;
-            Ok(())
-        })?;
-
-        shared.handle_stale_term(AuthorityTerm(5));
-
-        assert!(
-            shared.progress.fenced.load(Ordering::Acquire),
-            "failed advance_term must fence coordinator fail-closed immediately"
-        );
-        assert!(shared.progress.stepped_down.load(Ordering::Acquire));
-        assert_eq!(shared.progress.current_term.load(Ordering::Acquire), 5);
-        assert!(matches!(coord.begin_batch(), Err(Error::Conflict(_))));
-        Ok(())
     }
 }

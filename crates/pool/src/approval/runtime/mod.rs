@@ -5,22 +5,21 @@ mod checkpoint;
 mod dispatch;
 mod handles;
 mod quorum;
+pub use quota::PublicationCut;
 mod quota;
 
 pub use block::{Block, BlockWrite};
-pub(crate) use dispatch::{EncodedDecision, PreparedPayload, PreparedWrite};
-pub use handles::{Completion, FileWrite, Put};
+pub(crate) use dispatch::{EncodedDecision, PreparedPayload, PreparedWrite, Reference};
+pub use handles::Completion;
 
 use super::Footprint;
-use crate::{
-    Files, Pool, SharedPool, block as pool_block, files_approval as files, object_approval as s3,
-};
+use crate::{Files, Pool, SharedPool, block as pool_block};
 use checkpoint::CheckpointSync;
 use contracts::{
     admission::Credit,
     block::{Access, Attachment, VolumeId},
-    files::FileAttributes,
     routing::{OwnerEpoch, ShardId},
+    slab::forward::{CLOSED_KEY, MoveLedger},
 };
 use model::{
     DatasetId, Error, OrderedMutex, OrderedRwLock, PutOutcome, Result,
@@ -51,13 +50,17 @@ use volume::{
 };
 
 const SLOTS: usize = 64;
-type FileCheck = Box<dyn Fn(&FileAttributes) -> filesystem::model::Result<()> + Send>;
-type EpochCheck = Box<dyn FnOnce() -> Result<u64> + Send>;
+type Prepare = dyn FnOnce(
+        &Pool,
+        &super::slot_window::ProjectionWindow,
+        &volume::journal::approval::BatchPublication<'_>,
+        usize,
+    ) -> Result<PreparedWrite>
+    + Send;
 
 pub enum Outcome {
     Complete,
     Object(Box<PutOutcome>),
-    FallbackCow,
 }
 
 pub(in crate::approval) enum Action {
@@ -69,10 +72,8 @@ pub(in crate::approval) enum Action {
         OwnerEpoch,
         Control,
     ),
-    Files(Arc<Files>, Box<files::StagedFileWrite>, FileCheck, bool),
+    Storage(Class, Box<Prepare>),
     FileCommit(Arc<Files>, u64, u64, u32),
-    Put(Box<s3::StagedPut>, EpochCheck),
-    Merge(Box<crate::approval::object_merge::Stage>),
     TableKvBatch(
         u64,
         crate::approval::table_kv::ValidatedTableKvBatch,
@@ -92,8 +93,9 @@ impl Action {
         match self {
             Self::Block(..) | Self::Flush(..) => Class::Block,
             Self::Control(..) => Class::Control,
-            Self::Files(..) | Self::FileCommit(..) => Class::Nfs,
-            Self::Merge(..) | Self::Put(..) | Self::TableKvBatch(..) => Class::S3,
+            Self::FileCommit(..) => Class::Nfs,
+            Self::Storage(class, _) => *class,
+            Self::TableKvBatch(_, batch, _) => batch.class,
         }
     }
 }
@@ -171,11 +173,11 @@ const CHECKPOINT_SIGNAL_LOCK_LEVEL: u8 = 6;
 
 /// The server supplies its bounded mutation workers and checkpoint worker.
 pub struct Runtime {
+    membership: std::sync::OnceLock<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     pub(crate) bound: SharedPool<Job, SLOTS>,
     pub(super) table_acquisitions: super::acquisition::TableRecovery,
     shard_id: AtomicU32,
     pub(crate) branch_writer: crate::microstore::BranchWriter,
-    pub(in crate::approval) recovered_acquisitions: parking_lot::Mutex<Option<u64>>,
     routed_apply_lock: parking_lot::Mutex<()>,
     checkpoint_signal: OrderedMutex<CHECKPOINT_SIGNAL_LOCK_LEVEL, bool>,
     #[cfg(feature = "test-raw-store")]
@@ -202,7 +204,9 @@ impl Runtime {
     }
 
     pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Arc<Self>> {
-        Self::from_shared_pool(Pool::open_shared(paths, limits)?)
+        let runtime = Self::from_shared_pool(Pool::open_shared(paths, limits)?)?;
+        runtime.set_shard_id(0);
+        Ok(runtime)
     }
 
     pub(crate) fn from_shared_pool(bound: SharedPool<Job, SLOTS>) -> Result<Arc<Self>> {
@@ -212,8 +216,8 @@ impl Runtime {
             table_acquisitions: Default::default(),
             shard_id: AtomicU32::new(0),
             branch_writer: Arc::default(),
-            recovered_acquisitions: parking_lot::Mutex::new(None),
             routed_apply_lock: parking_lot::Mutex::new(()),
+            membership: Default::default(),
             checkpoint_signal: OrderedMutex::new(has_recovered_pending),
             #[cfg(feature = "test-raw-store")]
             background_gate: Default::default(),
@@ -224,6 +228,13 @@ impl Runtime {
             quorum: OrderedRwLock::new(QuorumMode::Standalone),
             fenced: AtomicBool::new(false),
         });
+        // A node's lanes share one fabric, which opens knowing none of them.
+        if let Some(fabric) = runtime.pool().blob.fabric()
+            && let Some(held) = runtime.closed()?
+        {
+            fabric.project_moves(&[(CLOSED_KEY.to_vec(), Some(held))])?;
+        }
+        runtime.index_receipts(false)?;
         super::files::install_files_approval(&runtime)?;
         // A read-only journal cannot checkpoint; its pending merges wait for recovery.
         if runtime.journal_writable() {
@@ -237,12 +248,27 @@ impl Runtime {
         self.bound.shared.executor.writable()
     }
 
-    pub fn set_shard_id(&self, shard_id: u32) {
+    /// Name the lane, which also makes it one a move has to be led in.
+    pub fn set_shard_id(self: &Arc<Self>, shard_id: u32) {
         self.shard_id.store(shard_id, Ordering::Release);
+        if let Some(fabric) = self.pool().blob.fabric() {
+            let ledger: Arc<dyn MoveLedger> = self.clone();
+            fabric.install_ledger(shard_id, Arc::downgrade(&ledger));
+        }
     }
 
     pub fn shard_id(&self) -> u32 {
         self.shard_id.load(Ordering::Acquire)
+    }
+
+    pub fn on_membership(&self, hook: Arc<dyn Fn() -> Result<()> + Send + Sync>) -> Result<()> {
+        self.membership
+            .set(hook)
+            .map_err(|_| Error::conflict("membership observer already installed"))
+    }
+
+    pub(super) fn membership_changed(&self) -> Result<()> {
+        self.membership.get().map_or(Ok(()), |refresh| refresh())
     }
 
     pub fn set_shard_project_hook(&self, hook: ShardProjectHook) {
@@ -345,7 +371,7 @@ impl Runtime {
 
     /// Durably append an uncommitted leadership barrier created in `term`, returning its order.
     pub fn append_leadership_barrier(&self, term: u64) -> Result<u64> {
-        self.bound.shared.executor.append_barrier(term)
+        self.bound.shared.executor.append_control(term, None)
     }
 
     /// Highest replicated order projected into Block, Files, S3, manifest and table views.

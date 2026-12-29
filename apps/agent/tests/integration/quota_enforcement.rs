@@ -7,7 +7,7 @@
 use super::{base_cfg, sign_leaf, test_pki};
 use contracts::{
     ObjectPublication, ObjectService,
-    containers::{Create, Directory, Kind as ContainerKind},
+    containers::Directory,
     controller::ControlDomainRevisions,
     ops::{QuotaRule, TenantQuota},
 };
@@ -33,7 +33,7 @@ use transport::{
 };
 use volume::Limits;
 
-fn quota(tenant_id: &str, soft_bytes: u64, hard_bytes: u64) -> TenantQuota {
+pub(super) fn quota(tenant_id: &str, soft_bytes: u64, hard_bytes: u64) -> TenantQuota {
     TenantQuota {
         tenant_id: tenant_id.into(),
         limits: QuotaRule {
@@ -65,33 +65,59 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
 
     let mut cfg = base_cfg(&img, false);
     cfg.datasets.buckets_enabled = true;
-    let node = AgentNode::start(cfg)?;
-
-    // Install TenantQuota matching bucket name "analytics" (soft=500, hard=1000, warn_at=80% -> 400).
-    node.quota_runtime()
-        .sync_from_quotas(&[quota("analytics", 500, 1_000)])?;
+    cfg.datasets.shares_enabled = true;
+    let node = AgentNode::start(cfg.clone())?;
 
     let ds = DatasetId(
         test_pki()
-            .catalog(node.rpc_addr())?
-            .create(Create {
-                kind: ContainerKind::Bucket,
-                name: "analytics".into(),
-                read_only: false,
-                uid: None,
-                gid: None,
-                mode: None,
-                creation_token: None,
-            })?
+            .create(
+                node.rpc_addr(),
+                crate::outbox_fixture::create_bucket_req("analytics"),
+            )?
             .dataset,
     );
     let objs = test_pki().objects(node.rpc_addr(), 1, "user")?;
-    let scope = QuotaScope::tenant("analytics");
+    let scope = QuotaScope::bucket("analytics");
+    let tag = format!("dataset-{}", ds.0);
+    node.quota_runtime().sync_from_quotas(&[
+        quota("bucket:analytics", 500, 1_000),
+        quota("analytics", 0, 1_000),
+        quota(&tag, 0, 1_000),
+        quota(&format!("bucket:{tag}"), 0, 1_000),
+        quota("tenant:catalog-tenant", 0, 1_000),
+        quota("*", 0, 1_000),
+        quota("share:analytics", 0, 1_000),
+    ])?;
 
     // (a) Under-quota writes succeed (300 bytes via put_object_bytes, 300 bytes via streaming put_object).
     let a = vec![b'a'; 300];
     objs.put_object_bytes(ds, "k1", &a, ObjectCondition::Missing, b"")?;
-    assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 300);
+    let mut actual = Vec::new();
+    objs.get_range(&objs.head_object(ds, "k1")?, 0, a.len() as u64, &mut actual)?;
+    assert_eq!(actual, a);
+    for reload in [false, true] {
+        if reload {
+            node.quota_runtime().reload_durable_counters()?;
+        }
+        for key in [
+            &scope,
+            &QuotaScope::bucket(&tag),
+            &QuotaScope::tenant("catalog-tenant"),
+            &QuotaScope::tenant("*"),
+        ] {
+            assert_eq!(
+                node.quota_enforcer().usage(key)?.logical_bytes,
+                actual.len() as u64
+            );
+        }
+        for key in [
+            QuotaScope::tenant("analytics"),
+            QuotaScope::tenant(&tag),
+            QuotaScope::volume("analytics"),
+        ] {
+            assert_eq!(node.quota_enforcer().usage(&key)?.logical_bytes, 0);
+        }
+    }
     assert_eq!(node.quota_runtime().soft_warnings_total(), 0);
 
     // (e) Second 300-byte streaming write crosses soft_bytes (600 >= 400/500) -> succeeds + emits soft warning.
@@ -192,6 +218,55 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
     objs.put_object_bytes(ds, "k5", &a, ObjectCondition::Missing, b"")?;
     assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 1_000);
 
+    use contracts::files::{
+        FileKind, FilesNamespaceReadPort, FilesNamespaceWritePort, FilesReadIoPort,
+        FilesWriteIoPort,
+    };
+    let scope = QuotaScope::tenant("catalog-tenant");
+    let share = test_pki().create(
+        node.rpc_addr(),
+        contracts::containers::Create {
+            kind: contracts::containers::Kind::Share,
+            ..crate::outbox_fixture::create_bucket_req("reports")
+        },
+    )?;
+    let files = test_pki().files(node.rpc_addr(), Some(DatasetId(share.dataset)))?;
+    let ino = files.create(
+        files.export_info()?.root,
+        "report",
+        FileKind::File,
+        &Default::default(),
+        None,
+    )?;
+    node.quota_runtime()
+        .sync_from_quotas(&[quota("catalog-tenant", 0, 1_001)])?;
+    let write = || objs.put_object_bytes(ds, "last", b"x", ObjectCondition::Missing, b"");
+    let (file, object) = thread::scope(|s| {
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let other = start.clone();
+        let write = &write;
+        let object = s.spawn(move || {
+            other.wait();
+            write()
+        });
+        start.wait();
+        (files.write(ino, 0, b"x"), object.join().unwrap())
+    });
+    assert_ne!(file.is_ok(), object.is_ok());
+    let mut bytes = Vec::new();
+    for obj in objs.list_objects(ds, "", None, 100)?.objects {
+        objs.get_range(&obj, 0, obj.size, &mut bytes)?;
+    }
+    let mut read = [0; 1];
+    let count = files.read(ino, 0, &mut read)?;
+    assert_eq!(bytes.len() + count, 1_001);
+    assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 1_001);
+    objs.delete_object(ds, "k5", ObjectCondition::Any)?;
+    assert_eq!(files.write(ino, count as u64, &a)?, a.len());
+    assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 1_001);
+    node.shutdown()?;
+    let node = AgentNode::start(cfg)?;
+    assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 1_001);
     node.shutdown()
 }
 
@@ -216,7 +291,7 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
     let revision = Arc::new(AtomicU64::new(1));
     let outage = Arc::new(AtomicBool::new(false));
     let quotas: Arc<Mutex<Vec<TenantQuota>>> =
-        Arc::new(Mutex::new(vec![quota("tenant-bucket", 300, 500)]));
+        Arc::new(Mutex::new(vec![quota("bucket:tenant-bucket", 300, 500)]));
 
     let rev_h = revision.clone();
     let out_h = outage.clone();
@@ -294,32 +369,29 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
     ))
     .unwrap();
     cfg.network.metrics_bind = None;
+    let node = super::replicated_pair::before_enrollment(&mut cfg)?;
+    let cat = CatalogClient::with_tls(
+        ClientConfig::mtls(node.rpc_addr()),
+        &ca_pem,
+        &ctrl_cert,
+        &ctrl_key,
+    )?;
+    let ds = DatasetId(
+        cat.create(super::replicated_pair::reserved(
+            &contracts::table::PlatformTableClient::from_unified(node.table_router().unwrap()),
+            crate::outbox_fixture::create_bucket_req("tenant-bucket"),
+        )?)?
+        .dataset,
+    );
+    node.shutdown()?;
     let node = AgentNode::start(cfg)?;
 
-    let scope = QuotaScope::tenant("tenant-bucket");
+    let scope = QuotaScope::bucket("tenant-bucket");
     assert!(
         wait_until(5, || node.quota_enforcer().has_scope(&scope)),
         "initial quota rule must be synced from controller on startup"
     );
 
-    let cat = CatalogClient::with_tls(
-        ClientConfig::mtls(node.rpc_addr()),
-        &ca_pem,
-        &s3_cert,
-        &s3_key,
-    )?;
-    let ds = DatasetId(
-        cat.create(Create {
-            kind: ContainerKind::Bucket,
-            name: "tenant-bucket".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        })?
-        .dataset,
-    );
     let objs = ObjectClient::with_tls(
         ClientConfig::mtls(node.rpc_addr()),
         1,
@@ -347,7 +419,7 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
     ));
 
     // 3. Controller recovers with raised quota (hard_bytes=1200) -> sync retries automatically!
-    *quotas.lock() = vec![quota("tenant-bucket", 900, 1_200)];
+    *quotas.lock() = vec![quota("bucket:tenant-bucket", 900, 1_200)];
     outage.store(false, Ordering::Release);
     assert!(
         wait_until(5, || {

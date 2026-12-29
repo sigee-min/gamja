@@ -268,7 +268,16 @@ crate::cfg_items! {
             };
             let is_primary = match group_by_replica.get(&rec.replica_id) {
                 Some(g) => !g.sub_quorum_fail_closed && g.leader_replica == rec.replica_id,
-                None => !matches!(rec.role, ReplicaRole::Follower),
+                // A replica is primary by its group row. Its own claim to a group
+                // that has none is not confirmed.
+                None => match rec.role {
+                    ReplicaRole::Follower => false,
+                    ReplicaRole::Primary => rec
+                        .last_status
+                        .as_ref()
+                        .is_none_or(|status| status.group_id.is_none()),
+                    ReplicaRole::Standalone => true,
+                },
             };
             let ready = matches!(rec.node_state, NodeState::Active | NodeState::Cordoned);
             endpoints.push(AgentEndpoint {

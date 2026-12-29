@@ -336,12 +336,8 @@ impl AuthTable {
             ("sk", attr_s(sk)),
             ("key_bucket", attr_s("all")),
             ("full_key", attr_s(key)),
-            ("val", AttributeValue::B(bytes.to_vec())),
-            (
-                "rev",
-                AttributeValue::B(ChunkId::from_bytes(bytes).0.to_vec()),
-            ),
         ]);
+        contracts::containers::ownership::set_record_value(&mut item, bytes.to_vec());
         if let Some(ep) = epoch {
             item.insert("epoch_bucket".to_owned(), attr_s("all"));
             item.insert("epoch".to_owned(), attr_n(ep));

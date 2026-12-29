@@ -10,18 +10,16 @@ use contracts::{
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
     events::{CloudEvent, EventSeverity},
-    slab::SlabPort,
     table::{AttributeValue, KeyCondition, QueryReq, TableId, TableName, TablePort, TableSpec},
 };
 use gamja_agent::{
     runtime::microstore_routing::MicroStoreTableRouter,
-    table_runtime::{AgentAutoRagRpc, AutoRagObjectReader, TableRuntimeConfig},
+    table_runtime::{AgentAutoRagRpc, AutoRagObjectReader},
 };
 use model::{DatasetId, Error, Result};
 use parking_lot::RwLock;
-use placement::MediaClass;
-use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
-use std::{collections::HashMap, path::Path, sync::Arc};
+use pool::MicroStoreRouter;
+use std::{collections::HashMap, sync::Arc};
 use table::auto_rag::default_rag_table_schema;
 use transport::AutoRagRpcHandler;
 
@@ -68,45 +66,6 @@ impl AutoRagObjectReader for InMemoryObjectReader {
         }
         Ok(Some(data.clone()))
     }
-}
-
-fn open_k4_router(
-    root: &Path,
-) -> Result<(
-    Arc<MicroStoreRouter>,
-    Arc<MicroStoreTableRouter>,
-    Arc<AgentAutoRagRpc>,
-)> {
-    let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
-        root.join("slabs.img"),
-        volume::block_container::MIN_CONTAINER_CAPACITY,
-        None,
-    )?);
-    let slab: Arc<dyn SlabPort> = Arc::clone(&fabric) as Arc<dyn SlabPort>;
-    let disks: Vec<DiskSpec> = (0..4)
-        .map(|i| DiskSpec {
-            disk_id: format!("disk-{i}"),
-            control_path: root.join(format!("disk-{i}")),
-            devices: Vec::new(),
-            media_class: MediaClass::Nvme,
-            shards_override: Some(1),
-        })
-        .collect();
-    pool::microstore::create_missing_images(&Default::default(), &disks, 16 << 20)?;
-    let router = Arc::new(MicroStoreRouter::open_with_fabric(
-        MicroStoreConfig::default(),
-        disks,
-        Some(fabric),
-    )?);
-    assert_eq!(router.shards().len(), 4);
-    let table_router = Arc::new(MicroStoreTableRouter::new(
-        Arc::clone(&router),
-        TableRuntimeConfig::default(),
-        slab,
-        None,
-    ));
-    let rag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&table_router)));
-    Ok((router, table_router, rag_rpc))
 }
 
 /// Creates `spec` through the agent's table catalog (#889) until its assigned id hashes onto a
@@ -165,7 +124,9 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
     };
     use contracts::auto_rag::{self as ar, codec as ac, is_auto_index_table_conflict as tc};
     {
-        let (router, table_router, rag_rpc) = open_k4_router(dir.path())?;
+        let (_workers, router, table_router) =
+            gamja_agent::test_support::open_k4_tables(dir.path())?;
+        let rag_rpc = Arc::new(AgentAutoRagRpc::new(table_router.clone()));
         // Attach reader only to the primary authority engine (non-primary shards are not even spawned yet!).
         let auth_rt = table_router.metadata_authority_engine()?;
         let empty = auth_rt.telemetry_snapshot(Default::default());
@@ -621,7 +582,9 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
 
     // 6. Restart persistence across all K=4 shards: policy + chunks survive, new event indexes cleanly!
     {
-        let (_router, table_router, rag_rpc) = open_k4_router(dir.path())?;
+        let (_workers, _router, table_router) =
+            gamja_agent::test_support::open_k4_tables(dir.path())?;
+        let rag_rpc = Arc::new(AgentAutoRagRpc::new(table_router.clone()));
         table_router
             .metadata_authority_engine()?
             .auto_rag()
@@ -954,7 +917,7 @@ mod durability {
         delete.event_type = "io.gamja.storage.object.delete".into();
         let rows = |router: &MicroStoreTableRouter, id| indexed_rows(router, id, "harvest", key);
         if let Some(root) = std::env::var_os(CHILD) {
-            let pair = K4ReplicatedAgentPair::start_in(root.as_ref(), "rag-source", 87, 1, false)?;
+            let pair = K4ReplicatedAgentPair::start_in(root.as_ref(), "rag-source", 87, false)?;
             let router = pair.primary().table_router().unwrap();
             let spec = default_rag_table_schema(TableId(2000), &policy, "root", None, 0)?.into();
             let id =
@@ -995,7 +958,7 @@ mod durability {
             .env("TMPDIR", root.path())
             .status()?;
         assert_eq!(status.code(), Some(LOST_CONFIRMATION));
-        let mut pair = K4ReplicatedAgentPair::start_in(root.path(), "rag-source", 87, 2, true)?;
+        let mut pair = K4ReplicatedAgentPair::start_in(root.path(), "rag-source", 87, true)?;
         let table;
         {
             let router = pair.primary().table_router().unwrap();

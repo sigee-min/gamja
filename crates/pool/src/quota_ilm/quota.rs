@@ -36,30 +36,6 @@ impl QuotaScope {
     }
 }
 
-/// Capacity admission decision returned by [`QuotaEnforcer`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuotaDecision {
-    Allow,
-    WarnNearSoft,
-    RejectHardLimit,
-}
-
-/// Combined capacity + rate-limit admission outcome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QuotaAdmission {
-    pub capacity: QuotaDecision,
-    pub iops_limit: RateLimitDecision,
-    pub bandwidth_limit: RateLimitDecision,
-}
-
-impl QuotaAdmission {
-    pub const fn is_allowed(&self) -> bool {
-        !matches!(self.capacity, QuotaDecision::RejectHardLimit)
-            && matches!(self.iops_limit, RateLimitDecision::Allow)
-            && matches!(self.bandwidth_limit, RateLimitDecision::Allow)
-    }
-}
-
 /// Tracked logical and physical bytes for a [`QuotaScope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaUsage {
@@ -85,10 +61,6 @@ impl LedgerState {
             logical_bytes: self.logical_bytes,
             physical_bytes: self.physical_bytes,
         }
-    }
-
-    fn committed(&self) -> u64 {
-        self.logical_bytes.max(self.physical_bytes)
     }
 }
 
@@ -179,7 +151,7 @@ impl QuotaEnforcer {
     /// Atomically replace the active rule set with `rules`, preserving existing byte counters
     /// and unchanged rate-limit buckets for retained scopes. Fails closed without mutating
     /// existing rules if any incoming rule fails validation.
-    pub fn sync_rules(&self, rules: &[(QuotaScope, QuotaRule)], now_ms: u64) -> Result<()> {
+    pub(super) fn sync_rules(&self, rules: &[(QuotaScope, QuotaRule)], now_ms: u64) -> Result<()> {
         // Validate every input, including overwritten duplicates; the last valid rule for
         // each scope wins. This index borrows the input instead of cloning scope keys.
         let mut desired = BTreeMap::new();
@@ -208,12 +180,18 @@ impl QuotaEnforcer {
 
     /// Initialize or overwrite usage counters for an existing `scope`.
     /// Returns `false` if `scope` has no active rule.
-    pub fn set_usage(&self, scope: &QuotaScope, logical_bytes: u64, physical_bytes: u64) -> bool {
+    pub(super) fn set_usage(
+        &self,
+        scope: &QuotaScope,
+        logical_bytes: u64,
+        physical_bytes: u64,
+    ) -> bool {
         let map = self.scopes.read();
         let Some(entry) = map.get(scope) else {
             return false;
         };
         let mut state = entry.ledger.lock();
+        state.reserved_bytes = 0;
         state.logical_bytes = logical_bytes;
         state.physical_bytes = physical_bytes;
         true
@@ -226,269 +204,66 @@ impl QuotaEnforcer {
             .map_or(QuotaUsage::default(), |entry| entry.ledger.lock().usage()))
     }
 
-    /// Settle a published write on `scope`: apply its committed usage delta and release the
-    /// bytes `reservation` holds on that scope in one critical section, so the growth is never
-    /// uncounted nor double-counted in between. Returns the committed usage and its capacity
-    /// decision (committed usage only, so pending holds of other writes never raise a warning),
-    /// or `None` if `scope` was concurrently removed by a rule sync.
-    pub fn settle_usage_delta(
-        &self,
-        scope: &QuotaScope,
-        logical_delta: i64,
-        physical_delta: i64,
-        reservation: &mut QuotaReservation,
-    ) -> Option<(QuotaUsage, QuotaDecision)> {
+    /// The policy snapshot stays sealed against replacement for the lifetime
+    /// of the decision. Keep exactly the counters that authorized this image.
+    pub(super) fn reserve(&self, scopes: &[QuotaScope], delta: i64) -> Option<QuotaReservation> {
         let map = self.scopes.read();
-        let entry = map.get(scope)?;
-        let held = reservation.take_hold(&entry.ledger);
-        let mut state = entry.ledger.lock();
-        apply_delta(&mut state, logical_delta, physical_delta);
-        state.reserved_bytes = state.reserved_bytes.saturating_sub(held);
-        Some((
-            state.usage(),
-            evaluate_capacity_decision(&entry.rule, state.committed()),
-        ))
-    }
-
-    /// Compare against the actual ledger held by this reservation. A removed
-    /// and re-created rule has a new ledger, even when its scope is unchanged.
-    pub fn has_other_reservations(
-        &self,
-        scope: &QuotaScope,
-        reservation: &QuotaReservation,
-    ) -> bool {
-        self.scopes.read().get(scope).is_some_and(|entry| {
-            entry.ledger.lock().reserved_bytes > reservation.held_on(&entry.ledger)
-        })
-    }
-
-    /// Return the bytes currently held by outstanding [`QuotaReservation`]s against `scope`.
-    pub fn reserved_bytes(&self, scope: &QuotaScope) -> u64 {
-        self.scopes
-            .read()
-            .get(scope)
-            .map_or(0, |entry| entry.ledger.lock().reserved_bytes)
-    }
-
-    /// Evaluate capacity decision for a prospective write without mutating usage or rate buckets.
-    ///
-    /// Bytes held by outstanding [`QuotaReservation`]s count against the hard cap only: the soft
-    /// warning tracks committed usage, so a writer whose committed delta is recorded while its own
-    /// reservation is still held is never counted twice.
-    pub fn check_capacity(
-        &self,
-        scope: &QuotaScope,
-        add_logical_bytes: u64,
-        add_physical_bytes: u64,
-    ) -> Result<QuotaDecision> {
-        let map = self.scopes.read();
-        let Some(entry) = map.get(scope) else {
-            return Ok(QuotaDecision::Allow);
+        let mut pending = QuotaReservation {
+            holds: Vec::with_capacity(scopes.len()),
+            delta,
         };
-        let state = *entry.ledger.lock();
-        let projected = state
-            .logical_bytes
-            .saturating_add(add_logical_bytes)
-            .max(state.physical_bytes.saturating_add(add_physical_bytes));
-        let reserved = state.reserved_bytes;
-        if matches!(
-            evaluate_capacity_decision(&entry.rule, projected.saturating_add(reserved)),
-            QuotaDecision::RejectHardLimit
-        ) {
-            return Ok(QuotaDecision::RejectHardLimit);
-        }
-        Ok(evaluate_capacity_decision(&entry.rule, projected))
-    }
-
-    /// Atomically reserve `add_bytes` of pending growth against every installed scope in
-    /// `scopes`, all-or-nothing. Returns `None` (holding nothing) if any scope's committed usage
-    /// plus outstanding reservations plus `add_bytes` would exceed its hard cap.
-    ///
-    /// The returned [`QuotaReservation`] must outlive the write's publication: callers settle it
-    /// with [`Self::settle_usage_delta`], which commits the usage delta and releases the hold in
-    /// one step. Dropping it on any failure path releases the hold.
-    pub fn try_reserve(&self, scopes: &[QuotaScope], add_bytes: u64) -> Option<QuotaReservation> {
-        let mut reservation = QuotaReservation::default();
-        self.try_grow(&mut reservation, scopes, add_bytes)
-            .then_some(reservation)
-    }
-
-    /// Revalidate `reservation` against the rules currently installed for `scopes` and resize it
-    /// to hold exactly `target_bytes` on each of them, all-or-nothing.
-    ///
-    /// Every call re-checks each active scope's hard cap (committed usage plus every other
-    /// writer's holds plus `target_bytes`) even when the hold does not grow, so a lowered cap or a
-    /// removed and re-created scope (whose fresh counter the old hold never charged) is enforced
-    /// before publication. Holds on scopes that are no longer active are released. Returns
-    /// `false`, leaving the reservation and every counter unchanged, on a hard-cap breach.
-    pub fn try_grow(
-        &self,
-        reservation: &mut QuotaReservation,
-        scopes: &[QuotaScope],
-        target_bytes: u64,
-    ) -> bool {
-        let map = self.scopes.read();
-        let mut charged: Vec<(Arc<ScopeLedger>, u64)> = Vec::with_capacity(scopes.len());
         for scope in scopes {
-            let Some(entry) = map.get(scope) else {
-                continue;
-            };
-            if charged
-                .iter()
-                .any(|(ledger, _)| Arc::ptr_eq(ledger, &entry.ledger))
-            {
-                continue;
-            }
-            let prior = reservation.held_on(&entry.ledger);
-            if !reserve_growth(&entry.ledger, &entry.rule, prior, target_bytes) {
-                for (ledger, prior) in &charged {
-                    release_hold(ledger, target_bytes.saturating_sub(*prior));
+            let entry = map.get(scope)?;
+            let growth = delta.max(0) as u64;
+            if growth > 0 {
+                let mut state = entry.ledger.lock();
+                let reserved = state.reserved_bytes.checked_add(growth)?;
+                let total = state.logical_bytes.checked_add(reserved)?;
+                if entry.rule.hard_bytes.is_some_and(|cap| total > cap) {
+                    return None;
                 }
-                return false;
+                state.reserved_bytes = reserved;
             }
-            charged.push((Arc::clone(&entry.ledger), prior));
+            pending.holds.push((entry.ledger.clone(), entry.rule));
         }
-        // Publish reductions only after every scope has accepted the target.
-        for (ledger, prior) in &charged {
-            release_hold(ledger, prior.saturating_sub(target_bytes));
-        }
-        let stale = std::mem::replace(
-            &mut reservation.holds,
-            charged
-                .into_iter()
-                .map(|(ledger, _)| (ledger, target_bytes))
-                .collect(),
-        );
-        for (ledger, bytes) in stale {
-            if !reservation
-                .holds
-                .iter()
-                .any(|(held, _)| Arc::ptr_eq(held, &ledger))
-            {
-                release_hold(&ledger, bytes);
-            }
-        }
-        reservation.bytes = target_bytes;
-        true
-    }
-
-    /// Check both capacity quota and atomic token-bucket rate limits for a prospective write.
-    pub fn admit_write(
-        &self,
-        scope: &QuotaScope,
-        add_logical_bytes: u64,
-        add_physical_bytes: u64,
-        io_bytes: u64,
-        now_ms: u64,
-    ) -> Result<QuotaAdmission> {
-        let capacity = self.check_capacity(scope, add_logical_bytes, add_physical_bytes)?;
-        if matches!(capacity, QuotaDecision::RejectHardLimit) {
-            return Ok(QuotaAdmission {
-                capacity,
-                iops_limit: RateLimitDecision::Allow,
-                bandwidth_limit: RateLimitDecision::Allow,
-            });
-        }
-        let (iops_limit, bandwidth_limit) = self.check_rate_limit(scope, 1, io_bytes, now_ms)?;
-        Ok(QuotaAdmission {
-            capacity,
-            iops_limit,
-            bandwidth_limit,
-        })
+        Some(pending)
     }
 }
 
-/// Pending hard-quota growth admitted to one in-flight write across all of its matched scopes.
-///
-/// Held bytes count against each scope's hard cap until the reservation is settled or dropped.
-/// Reservations are process-local: a crash discards them together with the in-flight write, and
-/// restart re-seeds committed usage from the durable ledger, so no reservation can leak across
-/// restarts.
-#[derive(Default)]
-pub struct QuotaReservation {
-    holds: Vec<(Arc<ScopeLedger>, u64)>,
-    bytes: u64,
+pub(super) struct QuotaReservation {
+    holds: Vec<(Arc<ScopeLedger>, QuotaRule)>,
+    delta: i64,
 }
 
 impl QuotaReservation {
-    /// Pending bytes held against each matched scope.
-    pub const fn bytes(&self) -> u64 {
-        self.bytes
+    pub(super) fn commit(&mut self) -> Option<u64> {
+        let mut warnings = 0;
+        for (ledger, rule) in self.holds.drain(..) {
+            let mut state = ledger.lock();
+            state.logical_bytes = state.logical_bytes.checked_add_signed(self.delta)?;
+            state.reserved_bytes = state.reserved_bytes.checked_sub(self.delta.max(0) as u64)?;
+            if let Some(base) = rule.soft_bytes.or(rule.hard_bytes)
+                && u128::from(state.logical_bytes)
+                    >= u128::from(base) * u128::from(rule.warn_at_pct) / 100
+            {
+                warnings += 1;
+            }
+        }
+        Some(warnings)
     }
 
-    fn held_on(&self, ledger: &Arc<ScopeLedger>) -> u64 {
-        self.holds
-            .iter()
-            .find(|(held, _)| Arc::ptr_eq(held, ledger))
-            .map_or(0, |(_, bytes)| *bytes)
-    }
-
-    fn take_hold(&mut self, ledger: &Arc<ScopeLedger>) -> u64 {
-        self.holds
-            .iter()
-            .position(|(held, _)| Arc::ptr_eq(held, ledger))
-            .map_or(0, |idx| self.holds.swap_remove(idx).1)
+    /// Recovery reloads the authoritative counters before reopening admission.
+    pub(super) fn unresolved(&mut self) {
+        self.holds.clear();
     }
 }
 
 impl Drop for QuotaReservation {
     fn drop(&mut self) {
-        for (ledger, bytes) in self.holds.drain(..) {
-            release_hold(&ledger, bytes);
+        if self.delta > 0 {
+            for (ledger, _) in self.holds.drain(..) {
+                ledger.lock().reserved_bytes -= self.delta as u64;
+            }
         }
-    }
-}
-
-/// Validate the requested size and reserve any growth. Keep the old hold on shrink until
-/// every scope validates, so rollback can only release capacity.
-fn reserve_growth(ledger: &ScopeLedger, rule: &QuotaRule, prior: u64, target: u64) -> bool {
-    let mut state = ledger.lock();
-    let others = state.reserved_bytes.saturating_sub(prior);
-    let projected = state
-        .committed()
-        .saturating_add(others)
-        .saturating_add(target);
-    if matches!(
-        evaluate_capacity_decision(rule, projected),
-        QuotaDecision::RejectHardLimit
-    ) {
-        return false;
-    }
-    state.reserved_bytes = others.saturating_add(prior.max(target));
-    true
-}
-
-fn release_hold(ledger: &ScopeLedger, bytes: u64) {
-    if bytes != 0 {
-        let mut state = ledger.lock();
-        state.reserved_bytes = state.reserved_bytes.saturating_sub(bytes);
-    }
-}
-
-fn apply_delta(state: &mut LedgerState, logical_delta: i64, physical_delta: i64) {
-    state.logical_bytes = apply_signed(state.logical_bytes, logical_delta);
-    state.physical_bytes = apply_signed(state.physical_bytes, physical_delta);
-}
-
-fn evaluate_capacity_decision(rule: &QuotaRule, projected_bytes: u64) -> QuotaDecision {
-    if let Some(hard) = rule.hard_bytes
-        && projected_bytes > hard
-    {
-        return QuotaDecision::RejectHardLimit;
-    }
-    if let Some(warn_base) = rule.soft_bytes.or(rule.hard_bytes) {
-        let warn_threshold = (u128::from(warn_base) * u128::from(rule.warn_at_pct)) / 100;
-        if u128::from(projected_bytes) >= warn_threshold {
-            return QuotaDecision::WarnNearSoft;
-        }
-    }
-    QuotaDecision::Allow
-}
-
-const fn apply_signed(current: u64, delta: i64) -> u64 {
-    if delta >= 0 {
-        current.saturating_add(delta.unsigned_abs())
-    } else {
-        current.saturating_sub(delta.unsigned_abs())
     }
 }

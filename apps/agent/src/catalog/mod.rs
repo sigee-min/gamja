@@ -20,7 +20,7 @@ pub use branch_router::MicroStoreBranchRouter;
 pub use branch_rpc::AgentBranchRpc;
 pub use contracts::files::LOCAL_INODE_MAX;
 pub use kv_store::TableUploadActivity;
-pub use routing::{AdmittedObjects, UserObjectRouter};
+pub use routing::AdmittedObjects;
 pub use stack_branch::{StackBranchDeps, StackBranchService};
 
 use crate::{config::AgentConfig, runtime::microstore_routing::MicroStoreObjectRouter};
@@ -53,16 +53,12 @@ fn files_shard_index(dataset: u64) -> usize {
     ((mixed ^ (mixed >> 32)) as usize) & (FILES_SHARDS - 1)
 }
 
-fn load_or_init_control(
-    records: &CatalogKv,
-    config: &AgentConfig,
-    is_follower: bool,
-) -> Result<ControlRecord> {
-    let mut control: ControlRecord = if let Some(raw) = records.load(kv_store::CONTROL_KEY)? {
+fn load_or_init_control(records: &CatalogKv, is_follower: bool) -> Result<ControlRecord> {
+    let control: ControlRecord = if let Some(raw) = records.load(kv_store::CONTROL_KEY)? {
         decode(&raw)?
     } else {
         let initial = ControlRecord {
-            root_dataset: config.nfs_root.as_ref().map(|n| n.dataset),
+            root_dataset: None,
             next: 1 << 63,
             slot: 1,
             epoch: 0,
@@ -72,22 +68,6 @@ fn load_or_init_control(
         }
         initial
     };
-    if let Some(nfs) = &config.nfs_root {
-        if control.root_dataset.is_some_and(|id| id != nfs.dataset) {
-            return Err(Error::InvalidArgument(
-                "NFS root dataset cannot change after catalog initialization".into(),
-            ));
-        }
-        if control.root_dataset.is_none() {
-            control.root_dataset = Some(nfs.dataset);
-            if !is_follower {
-                control = records.commit(|c| {
-                    c.root_dataset = Some(nfs.dataset);
-                    Ok(Vec::new())
-                })?;
-            }
-        }
-    }
     Ok(control)
 }
 
@@ -105,6 +85,10 @@ fn load_active_index_primary(records: &CatalogKv, key: &str) -> Result<String> {
 
 /// Pool-owned container directory, share filesystem cache, and admission gate coordinator.
 pub struct Catalog {
+    home: [u8; 16],
+    root: Option<crate::config::NfsRootConfig>,
+    verified_root: std::sync::OnceLock<String>,
+    pub(crate) claim_tables: std::sync::OnceLock<contracts::table::PlatformTableClient>,
     pub(in crate::catalog) pool: Arc<pool::approval::Owner>,
     pub(in crate::catalog) microstore_router: Arc<pool::MicroStoreRouter>,
     pub(in crate::catalog) records: CatalogKv,
@@ -120,7 +104,6 @@ pub struct Catalog {
     /// `true` while `active` was last built in Follower mode (which skips `creating` records),
     /// so a promoted replica rebuilds once as Primary and resolves them (#893).
     pub(in crate::catalog) loaded_as_follower: AtomicBool,
-    pub(in crate::catalog) root_nfs_dataset: Option<u64>,
     pub(in crate::catalog) buckets_enabled: bool,
     pub(in crate::catalog) shares_enabled: bool,
 }
@@ -130,7 +113,7 @@ impl Catalog {
         pool: Arc<pool::approval::Owner>,
         microstore_router: Arc<pool::MicroStoreRouter>,
         config: &AgentConfig,
-        root_nfs_files: Option<Arc<pool::Files>>,
+        claim_tables: Option<contracts::table::PlatformTableClient>,
         uploads: Arc<dyn UploadActivity>,
     ) -> Result<Arc<Self>> {
         let records = CatalogKv::new(
@@ -138,10 +121,17 @@ impl Catalog {
             Arc::clone(pool.runtime()) as Arc<dyn contracts::storage::KvDurabilityPort>,
         );
         let is_follower = pool.runtime().is_follower();
-        let control = load_or_init_control(&records, config, is_follower)?;
+        let control = load_or_init_control(&records, is_follower)?;
         let objects: Arc<dyn ObjectService> =
             Arc::new(MicroStoreObjectRouter::new(Arc::clone(&microstore_router)));
         let this = Arc::new(Self {
+            home: config
+                .replication
+                .as_ref()
+                .map_or_else(|| pool.id(), |r| r.group_id.0),
+            claim_tables: Default::default(),
+            root: config.nfs_root.clone(),
+            verified_root: Default::default(),
             pool,
             microstore_router,
             records,
@@ -155,12 +145,14 @@ impl Catalog {
             gates: std::array::from_fn(|_| Gate::default()),
             epoch: AtomicU64::new(control.epoch),
             loaded_as_follower: AtomicBool::new(is_follower),
-            root_nfs_dataset: config.nfs_root.as_ref().map(|n| n.dataset),
             buckets_enabled: config.datasets.buckets_enabled,
             shares_enabled: config.datasets.shares_enabled,
         });
-        this.register_root_nfs_files(root_nfs_files)?;
-        this.seed_configured_containers(config)?;
+        if let Some(tables) = claim_tables {
+            this.claim_tables
+                .set(tables)
+                .map_err(|_| Error::conflict("duplicate claim tables"))?;
+        }
         this.reload_active_containers(is_follower)?;
         if !is_follower {
             this.resume_pending_branch_deletions_on_startup()?;
@@ -168,61 +160,171 @@ impl Catalog {
         Ok(this)
     }
 
-    fn resume_pending_branch_deletions_on_startup(&self) -> Result<()> {
-        let mut failed_shards = Vec::new();
-        for (idx, shard) in self.microstore_router.shards().iter().enumerate() {
-            if !shard.runtime().is_follower()
-                && shard.branch_store().resume_pending_deletions().is_err()
-            {
-                failed_shards.push(idx);
+    pub(crate) fn resume_primary(&self) -> Result<()> {
+        load_or_init_control(&self.records, false)?;
+        for cache in &self.files {
+            let files: Vec<_> = cache
+                .read()
+                .values()
+                .map(|entry| entry.files.clone())
+                .collect();
+            for filesystem in files {
+                filesystem.reconcile()?;
             }
         }
-        let mut first_err: Option<Error> = None;
-        for idx in failed_shards {
-            let shard = &self.microstore_router.shards()[idx];
-            if let Err(err) = shard.branch_store().resume_pending_deletions()
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        self.reload_active_containers(false)?;
+        self.resume_pending_branch_deletions_on_startup()
     }
 
-    fn register_root_nfs_files(&self, root_nfs_files: Option<Arc<pool::Files>>) -> Result<()> {
-        if let Some(f) = root_nfs_files {
-            f.set_inode_limit(LOCAL_INODE_MAX)?;
-            let dataset_id = f.dataset_id().0;
-            if self
-                .files_shard(dataset_id)
-                .write()
-                .insert(dataset_id, FileEntry::new(f)?)
-                .is_none()
-            {
-                self.files_count.fetch_add(1, Ordering::Relaxed);
-            }
+    fn resume_pending_branch_deletions_on_startup(&self) -> Result<()> {
+        for shard in self.microstore_router.shards().iter() {
+            shard.runtime().require_writable()?;
+            shard.branch_store().resume_pending_deletions()?;
         }
         Ok(())
     }
 
-    fn seed_configured_containers(&self, config: &AgentConfig) -> Result<()> {
-        if let Some(nfs) = &config.nfs_root {
-            let name = format!("dataset-{}", nfs.dataset);
-            self.seed(Container {
+    pub(crate) fn admit_root(&self, requested: DatasetId) -> Result<()> {
+        let Some(cfg) = self.root.as_ref().filter(|cfg| cfg.dataset == requested.0) else {
+            return Ok(());
+        };
+        if self
+            .active
+            .load()
+            .datasets
+            .get(&requested.0)
+            .and_then(|entry| entry.share.as_ref())
+            .is_some_and(|share| share.slot == 0 && self.verified_root.get().is_some())
+        {
+            return Ok(());
+        }
+        if self.is_follower() {
+            return Err(Error::Unauthorized);
+        }
+
+        use contracts::{
+            containers::Create,
+            ownership::{Claims, OwnerState},
+        };
+        let authority = Claims::open(self.claim_tables.get().ok_or(Error::Unauthorized)?)?;
+        let incarnation = authority.incarnation(&cfg.tenant)?;
+        let control: ControlRecord = decode(
+            &self
+                .records
+                .load(kv_store::CONTROL_KEY)?
+                .ok_or(Error::Unauthorized)?,
+        )?;
+        if control.root_dataset.is_some_and(|id| id != cfg.dataset) {
+            return Err(Error::Unauthorized);
+        }
+        let dataset = DatasetId(cfg.dataset);
+        let name = format!("dataset-{}", cfg.dataset);
+        let key = container_key(Kind::Share, &name);
+        let shard = self.microstore_router.shard_for_dataset_healthy(dataset)?;
+        let exists = shard.pool().contains_filesystem(dataset)?;
+        let existing = self.records.load(&key)?;
+        let claim = if let Some(raw) = &existing {
+            let record: ContainerRecord = decode(raw)?;
+            let c = &record.container;
+            if c.slot != 0
+                || c.dataset != cfg.dataset
+                || c.read_only != cfg.read_only
+                || c.kind != Kind::Share
+                || c.name != name
+            {
+                return Err(Error::Unauthorized);
+            }
+            let claim = self.bound_owner(record.owner.as_deref().ok_or(Error::Unauthorized)?, c)?;
+            if claim.root_dataset != Some(cfg.dataset)
+                || claim.tenant != cfg.tenant
+                || claim.incarnation != incarnation
+            {
+                return Err(Error::Unauthorized);
+            }
+            authority.verify_claim(&claim)?;
+            if record.phase == ContainerPhase::Active {
+                if !exists {
+                    return Err(Error::corruption("missing root filesystem"));
+                }
+                let files = self.filesystem_by_dataset(requested, false)?;
+                if cfg.root_mode.is_some() || cfg.root_uid.is_some() || cfg.root_gid.is_some() {
+                    files.setattr(
+                        files.root(),
+                        &contracts::files::FileSetAttributes {
+                            mode: cfg.root_mode,
+                            uid: cfg.root_uid,
+                            gid: cfg.root_gid,
+                            ..Default::default()
+                        },
+                    )?;
+                }
+            } else if record.phase != ContainerPhase::Creating || !cfg.create {
+                return Err(Error::Unauthorized);
+            }
+            claim
+        } else {
+            if !cfg.create || exists || self.is_follower() {
+                return Err(Error::Unauthorized);
+            }
+            let request = Create {
                 kind: Kind::Share,
                 name: name.clone(),
-                id: name,
-                dataset: nfs.dataset,
-                revision: 1,
-                slot: 0,
-                read_only: nfs.read_only,
+                read_only: cfg.read_only,
+                mode: cfg.root_mode,
+                uid: cfg.root_uid,
+                gid: cfg.root_gid,
                 creation_token: None,
+            };
+            let claim = authority.reserve_root(
+                &cfg.tenant,
+                incarnation,
+                request,
+                self.home,
+                cfg.dataset,
+            )?;
+            let record = ContainerRecord {
+                owner: Some(claim.token()),
+                container: Container {
+                    kind: Kind::Share,
+                    id: name.clone(),
+                    name,
+                    dataset: cfg.dataset,
+                    revision: 1,
+                    slot: 0,
+                    read_only: cfg.read_only,
+                    creation_token: None,
+                },
+                phase: ContainerPhase::Creating,
+                uid: cfg.root_uid.unwrap_or(0),
+                gid: cfg.root_gid.unwrap_or(0),
+                mode: cfg.root_mode.unwrap_or(0o755),
+            };
+            let _mutation = self.mutation.lock();
+            self.records.commit(|control| {
+                if control.root_dataset.is_some() {
+                    return Err(Error::conflict("root already bound"));
+                }
+                control.root_dataset = Some(cfg.dataset);
+                Ok(vec![
+                    Self::insert_owner(&claim, OwnerState::Bound(cfg.dataset))?,
+                    KvMutation {
+                        key: key.clone(),
+                        condition: KvCondition::Missing,
+                        value: Some(encode(&record)?),
+                    },
+                    kv_store::put_kv(format!("active/{key}"), key.into_bytes()),
+                ])
             })?;
+            claim
+        };
+        let _mutation = self.mutation.lock();
+        if self.verified_root.get_or_init(|| claim.token()) != &claim.token() {
+            return Err(Error::Unauthorized);
         }
-        Ok(())
+        self.reload_active_containers(self.is_follower())?;
+        self.cached_files(cfg.dataset)
+            .ok_or(Error::NotFound)
+            .map(drop)
     }
 
     pub(in crate::catalog) fn recover_container_entry(
@@ -250,9 +352,30 @@ impl Catalog {
         if record.phase.recovery_pass()? != pass {
             return Ok(());
         }
+        if record.container.kind == Kind::Share && record.container.slot == 0 {
+            let Some(token) = self.verified_root.get() else {
+                return Ok(());
+            };
+            if self.root_nfs_dataset() != Some(record.container.dataset)
+                || record.owner.as_ref() != Some(token)
+            {
+                return Err(Error::Unauthorized);
+            }
+        }
+        let claim = self.bound_owner(
+            record.owner.as_deref().ok_or(Error::Unauthorized)?,
+            &record.container,
+        )?;
         target.validate_insert(&record.container)?;
         if pass == RecoveryPass::Creating {
-            if is_follower {
+            if is_follower
+                || (record.container.kind == Kind::Share
+                    && record.container.slot != 0
+                    && self
+                        .root
+                        .as_ref()
+                        .is_some_and(|root| self.cached_files(root.dataset).is_none()))
+            {
                 return Ok(());
             }
             if let Err(error) = self
@@ -284,29 +407,7 @@ impl Catalog {
                 "active container limit exceeded".into(),
             ));
         }
-        target.insert(record.container, route)?;
-        Ok(())
-    }
-
-    fn seed(&self, c: Container) -> Result<()> {
-        let k = container_key(c.kind, &c.name);
-        if self.records.load(&k)?.is_none() {
-            let record = [
-                KvMutation {
-                    key: k.clone(),
-                    condition: KvCondition::Missing,
-                    value: Some(encode(&ContainerRecord {
-                        container: c,
-                        phase: ContainerPhase::Active,
-                        uid: 0,
-                        gid: 0,
-                        mode: 0o755,
-                    })?),
-                },
-                kv_store::put_kv(format!("active/{k}"), k.into_bytes()),
-            ];
-            self.records.commit(|_| Ok(record.into()))?;
-        }
+        target.insert(record.container, claim, route)?;
         Ok(())
     }
 
@@ -344,7 +445,7 @@ impl Catalog {
     pub(in crate::catalog) fn initialize(&self, r: &ContainerRecord) -> Result<()> {
         if r.container.kind == Kind::Share {
             if r.container.slot != 0
-                && let Some(dataset) = self.root_nfs_dataset
+                && let Some(dataset) = self.root_nfs_dataset()
             {
                 let root_files = self.cached_files(dataset).ok_or(Error::NotFound)?;
                 match root_files.lookup(root_files.root(), &r.container.name) {
@@ -393,18 +494,17 @@ impl Catalog {
             })
             .map_err(|_| Error::ResourceExhausted("active filesystem limit reached".into()))?;
         let opened = (|| -> Result<Arc<pool::Files>> {
-            let f = if self.root_nfs_dataset == Some(dataset.0) {
-                self.pool.filesystem(dataset, create)?
+            let shard = if create {
+                self.microstore_router.pin_dataset_healthy(dataset)?
             } else {
-                let shard = if create {
-                    self.microstore_router.pin_dataset_healthy(dataset)?
-                } else {
-                    self.microstore_router.shard_for_dataset_healthy(dataset)?
-                };
-                shard.filesystem(dataset, create)?
+                self.microstore_router.shard_for_dataset_healthy(dataset)?
             };
+            let f = shard.filesystem(dataset, create)?;
             f.set_inode_limit(LOCAL_INODE_MAX)?;
             f.suspend_reclamation();
+            if !shard.runtime().is_follower() {
+                f.reconcile()?;
+            }
             cache.insert(dataset.0, FileEntry::new(f.clone())?);
             Ok(f)
         })();
@@ -416,21 +516,17 @@ impl Catalog {
 
     /// Resolve a `DatasetId` into a `FilesPort` for `/v1/files*` RPCs.
     pub fn files_port(&self, dataset: DatasetId) -> Result<Arc<dyn FilesPort>> {
-        let active_share = self
-            .active
-            .load()
-            .datasets
-            .get(&dataset.0)
-            .is_some_and(|d| d.share.is_some());
-        if !active_share && self.root_nfs_dataset != Some(dataset.0) {
-            self.refresh_from_store_if_stale()?;
-            let refreshed_share = self
-                .active
+        self.admit_root(dataset)?;
+        let active_share = || {
+            self.active
                 .load()
                 .datasets
                 .get(&dataset.0)
-                .is_some_and(|d| d.share.is_some());
-            if !refreshed_share {
+                .is_some_and(|entry| entry.share.is_some())
+        };
+        if !active_share() {
+            self.refresh_from_store_if_stale()?;
+            if !active_share() {
                 return Err(Error::NotFound);
             }
         }
@@ -439,7 +535,7 @@ impl Catalog {
     }
 
     pub(super) fn cached_route(&self, c: &Container) -> Result<Option<Arc<dyn ObjectService>>> {
-        if c.kind != Kind::Share || c.slot == 0 {
+        if c.kind != Kind::Share {
             return Ok(None);
         }
         self.files_shard(c.dataset)
@@ -453,6 +549,7 @@ impl Catalog {
         &self,
         dataset: DatasetId,
     ) -> Result<(AdmissionLease, Option<Arc<dyn ObjectService>>)> {
+        self.admit_root(dataset)?;
         self.refresh_replica()?;
         let lease = self.gates[dataset.0 as usize % 64].enter()?;
         if let Some(entry) = self.active.load().datasets.get(&dataset.0) {
@@ -465,7 +562,7 @@ impl Catalog {
     }
 
     pub fn root_nfs_dataset(&self) -> Option<u64> {
-        self.root_nfs_dataset
+        self.root.as_ref().map(|root| root.dataset)
     }
 
     pub fn reserved(&self, name: &str) -> bool {
@@ -482,5 +579,62 @@ impl Catalog {
 
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+}
+
+impl pool::quota_ilm::Ownership for Catalog {
+    fn contribution_owner(
+        &self,
+        dataset: DatasetId,
+    ) -> Result<Arc<contracts::ownership::ContainerClaim>> {
+        self.refresh_from_store_if_stale()?;
+        if let Some(claim) = self
+            .active
+            .load()
+            .datasets
+            .get(&dataset.0)
+            .and_then(|entry| entry.claim.clone())
+        {
+            return Ok(claim);
+        }
+        // A restarted NFS root contributes even while it is closed to service.
+        // Recover only the immutable catalog binding. Opening requires fresh authorization.
+        let Some(raw) = self.records.load(&container_key(
+            Kind::Share,
+            &format!("dataset-{}", dataset.0),
+        ))?
+        else {
+            return Err(Error::Unauthorized);
+        };
+        let row: ContainerRecord = decode(&raw)?;
+        if row.container.slot != 0
+            || row.container.dataset != dataset.0
+            || row.phase != ContainerPhase::Active
+        {
+            return Err(Error::Unauthorized);
+        }
+        self.bound_owner(
+            row.owner.as_deref().ok_or(Error::Unauthorized)?,
+            &row.container,
+        )
+        .map(Arc::new)
+    }
+
+    fn acquire(&self, dataset: DatasetId) -> Result<pool::quota_ilm::Lifetime> {
+        let lease = self.gates[dataset.0 as usize % 64].enter()?;
+        let claim = self
+            .active
+            .load()
+            .datasets
+            .get(&dataset.0)
+            .and_then(|entry| entry.claim.clone())
+            .ok_or(Error::Unauthorized)?;
+        if claim.home != Some(self.home) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(pool::quota_ilm::Lifetime {
+            claim,
+            lease: Box::new(lease),
+        })
     }
 }

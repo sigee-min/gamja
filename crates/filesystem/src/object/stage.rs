@@ -278,26 +278,28 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             })
             .map_err(|_| Error::Resource)?;
         let _permit = Permit(&self.lifecycle.stages_active);
+        let prior = if matches!(condition, EntryCondition::Any) {
+            match self.lookup(parent, name) {
+                Ok(inode) => Some(inode),
+                Err(Error::NotFound) => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let staged = self.stage_stream_content(input)?;
         match self.publish_stage(
             &staged,
-            (parent, name),
+            (parent, name, prior),
             condition,
             metadata,
             (publication, properties),
         ) {
             Ok(outcome) => {
-                match &outcome {
-                    super::StageOutcome::Replay(_) => {
-                        if let Ok(_recovery) = self.locks.recovery.read() {
-                            self.cleanup_staged(&staged);
-                        }
-                    }
-                    super::StageOutcome::New(..) | super::StageOutcome::Published { .. } => {
-                        if let StagedContent::SingleIntent { receipt, .. } = &staged {
-                            let _ = self.finalize(receipt);
-                        }
-                    }
+                if matches!(outcome, super::StageOutcome::Replay(_))
+                    && let Ok(_recovery) = self.locks.recovery.read()
+                {
+                    self.cleanup_staged(&staged);
                 }
                 Ok(outcome)
             }
@@ -325,24 +327,16 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 
     fn stage_stream_content(&self, input: &mut dyn Read) -> Result<StagedContent> {
         let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
-        if let Some(writer) = &self.adapters.atomic_writer {
-            self.stage_via_atomic_writer(writer.as_ref(), input)
-        } else {
-            self.stage_via_blocks(input)
+        if self.adapters.atomic_writer.is_none() {
+            return self.stage_via_blocks(input);
         }
-    }
-
-    fn stage_via_atomic_writer(
-        &self,
-        writer: &dyn crate::AtomicBlockWriter,
-        input: &mut dyn Read,
-    ) -> Result<StagedContent> {
         let (operation, intent) = self.prepare_stage_intent()?;
-        let prepared = match writer.prepare_stream(self.dataset, operation, input) {
+        let prepared = match self.prepare_content(operation, input) {
+            Err(error @ ::model::Error::OutcomeUnknown(_)) => return Err(error.into()),
             Ok(receipt) => receipt,
             Err(error) => {
                 let _ = self.abort_intent(&intent);
-                return Err(error);
+                return Err(error.into());
             }
         };
         let receipt = prepared.receipt;
@@ -382,11 +376,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     fn stage_single_block(&self, bytes: &[u8]) -> Result<StagedContent> {
         let expected_hash = ChunkId::from_bytes(bytes);
         let (operation, intent) = self.prepare_stage_intent()?;
-        let prepared = match self.blob.prepare_with_size(
-            self.dataset,
-            operation,
-            &mut std::io::Cursor::new(bytes),
-        ) {
+        let prepared = match self.prepare_content(operation, &mut std::io::Cursor::new(bytes)) {
+            Err(error @ ::model::Error::OutcomeUnknown(_)) => return Err(error.into()),
             Ok(receipt) => receipt,
             Err(error) => {
                 let _ = self.abort_intent(&intent);

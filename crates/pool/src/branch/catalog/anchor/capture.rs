@@ -183,7 +183,8 @@ impl BranchStore {
             }
         }
 
-        let current_gen = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
+        let main_last_gen = read_main_last_write_gen_snap(&snap)?;
+        let current_gen = snap.generation().max(main_last_gen);
         let (base_generation, base_timestamp_ms) = match as_of {
             AsOfPoint::Latest => (current_gen, now_ms),
             AsOfPoint::Generation(g) => (
@@ -209,6 +210,10 @@ impl BranchStore {
             phase,
         };
         let mut ops = vec![OwnedKvOp::Put(anchor_key, anchor.encode().to_vec())];
+        if base_generation > main_last_gen {
+            let cut = base_generation.to_be_bytes().to_vec();
+            ops.push(OwnedKvOp::Put(keys::MAIN_LAST_GEN.to_vec(), cut));
+        }
         if phase == AnchorPhase::Sampling && existing.is_some() {
             ops.push(OwnedKvOp::Delete(super::frontier::proof_key(stack_id)));
         }

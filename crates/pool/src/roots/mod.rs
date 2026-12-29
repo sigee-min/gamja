@@ -47,7 +47,7 @@ pub(crate) fn visit_filesystem_catalogue(
     })
 }
 
-/// Stream all live and decision-replay filesystem receipts from `source`, sharing the
+/// Stream all live filesystem receipts from `source`, sharing the
 /// canonical catalogue validation authority across GC root tracing and extent auditing.
 pub fn visit_filesystem_live_receipts(
     source: &volume::Snapshot,
@@ -59,24 +59,14 @@ pub fn visit_filesystem_live_receipts(
         filesystem::roots::visit_snapshot_receipts(&transaction, dataset, &mut |root| {
             emit(RootReference {
                 receipt: root.receipt,
-                reason: match root.reason {
-                    filesystem::roots::ReceiptReason::Live => RootReason::Live,
-                    filesystem::roots::ReceiptReason::DecisionReplay => RootReason::DecisionReplay,
-                },
             })
         })
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RootReason {
-    Live,
-    DecisionReplay,
-}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootReference {
     pub receipt: PreparedReceipt,
-    pub reason: RootReason,
 }
 
 /// Stream only current namespace objects, all persisted inode bases/dirty blocks, and replay
@@ -102,16 +92,7 @@ pub fn visit_live_receipts(
     for namespace in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
         let transaction = volume::kv::Database::read_from_snapshot(source.try_clone()?, namespace)?;
         filesystem::metadata::visit_snapshot_receipts(&transaction, &mut |receipt| {
-            emit(RootReference {
-                receipt,
-                reason: RootReason::Live,
-            })
-        })?;
-        filesystem::metadata::visit_snapshot_outbox_receipts(&transaction, &mut |receipt| {
-            emit(RootReference {
-                receipt,
-                reason: RootReason::DecisionReplay,
-            })
+            emit(RootReference { receipt })
         })?;
     }
     visit_filesystem_live_receipts(source, emit)?;

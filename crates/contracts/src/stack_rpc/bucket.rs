@@ -37,9 +37,9 @@ enum Change {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Record {
-    pub(super) previous: Option<[u8; 32]>,
-    pub(super) value: Option<Vec<u8>>,
+pub(crate) struct Record {
+    pub(crate) previous: Option<[u8; 32]>,
+    pub(crate) value: Option<Vec<u8>>,
 }
 
 impl Record {
@@ -71,7 +71,7 @@ impl Record {
         self.previous.ok_or(Error::Unauthorized)
     }
 
-    pub(super) fn action(
+    pub(crate) fn action(
         &self,
         table_id: TableId,
         pk: &str,
@@ -102,9 +102,8 @@ impl Record {
             ("sk".into(), S(sk.into())),
             ("key_bucket".into(), S("all".into())),
             ("full_key".into(), S(key.into())),
-            ("rev".into(), B(ChunkId::from_bytes(value).0.to_vec())),
-            ("val".into(), B(value.clone())),
         ]);
+        crate::containers::ownership::set_record_value(&mut item, value.clone());
         if let Some(n) = index {
             item.insert("epoch_bucket".into(), S("all".into()));
             item.insert("epoch".into(), N(n.to_string()));
@@ -206,7 +205,7 @@ impl Projection {
     ) -> Result<Vec<Write>> {
         let name = &bucket.name;
         if self.instance != bucket.bucket_instance_id()
-            || crate::containers::bucket_owner_generation(name, &self.token).is_none()
+            || crate::containers::bucket_attempt(name, &self.token).is_err()
             || (!matches!(self.change, Change::Activate(_))
                 && bucket.creation_token.as_ref() != Some(&self.token))
         {
@@ -306,7 +305,7 @@ impl Projection {
         match &self.change {
             Change::Close(r) => Ok(PolicyPlan::Close(Box::new(PolicyClose::new(
                 &bucket.name,
-                bucket.bucket_instance(),
+                bucket.bucket_instance()?,
                 ChunkId(r.revision()?),
                 actions.pop().ok_or(Error::Unauthorized)?,
             )?))),

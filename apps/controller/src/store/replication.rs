@@ -327,6 +327,7 @@ impl ControllerStore {
         let max_bytes = (req.max_bytes as usize).min(MAX_FETCH_LOG_BYTES);
         let slice = guard.log.fetch(req.after_order, max_entries, max_bytes)?;
         Ok(FetchLogReply {
+            source_store: [0; 16],
             term: AuthorityTerm(guard.meta.current_term),
             leader_commit: guard.meta.committed_order,
             earliest_retained_order: slice.earliest_retained_order,

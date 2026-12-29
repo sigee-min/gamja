@@ -5,23 +5,20 @@ use crate::{
     authz::types::{BucketOwnerRecord, BucketOwnerState},
     cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate},
 };
-use contracts::{
-    authz::validate_namespace, containers::bucket_creation_token, validation::validate_bucket_name,
-};
+use contracts::{containers::bucket_creation_token, validation::validate_bucket_name};
 use model::{
     Error, Result,
     time::{now_ms, now_secs},
 };
 
-/// Default lease duration (ms) protecting an in-flight `Creating` or `Deleting` transition from
+/// Default lease duration (ms) protecting an in-flight creation from
 /// being superseded by a concurrent request.
 pub const DEFAULT_BUCKET_OWNER_LEASE_MS: u64 = 30_000;
 
 enum OwnerStep<Out> {
     Done(Out),
-    Put(BucketOwnerRecord, Out),
+    Put(Box<BucketOwnerRecord>, Out),
     Delete(Out),
-    DeleteAndRetire(BucketOwnerRecord, Out),
 }
 
 impl AuthzStore {
@@ -52,14 +49,6 @@ impl AuthzStore {
                     )],
                     output,
                 }),
-                OwnerStep::DeleteAndRetire(rec, output) => {
-                    let mut changes = vec![delete_rev(
-                        key.clone(),
-                        raw.as_deref().ok_or(Error::NotFound)?,
-                    )];
-                    self.retire_policy(&rec, &mut changes)?;
-                    Ok(CasStep::Apply { changes, output })
-                }
             }
         })
     }
@@ -90,12 +79,14 @@ impl AuthzStore {
         current_ms: u64,
         lease_ms: u64,
     ) -> Result<BucketOwnerRecord> {
-        validate_namespace(owner_namespace)?;
+        let claims = contracts::ownership::Claims::open(&self.tables)?;
+        let tenant_incarnation = claims.incarnation(owner_namespace)?;
+        let generation = claims.bucket_generation(bucket)?;
         self.mutate_bucket_owner(
             bucket,
             "authz bucket owner reserve CAS contention",
             |existing| {
-                let (generation, attempt_id, creation_token) = match existing {
+                let attempt_id = match existing {
                     Some(rec) => {
                         if let Some(live_id) = live_bucket_id
                             && rec.state == BucketOwnerState::Active
@@ -104,27 +95,29 @@ impl AuthzStore {
                             return Err(Error::Conflict("bucket already exists".into()));
                         }
                         if rec.state == BucketOwnerState::Creating
-                            && rec.lease_expires_at_ms.is_some_and(|exp| current_ms < exp)
+                            && (rec.claim.is_some()
+                                || rec.lease_expires_at_ms.is_some_and(|exp| current_ms < exp))
                         {
                             return Err(Error::Conflict(
                                 "bucket creation is already in progress".into(),
                             ));
                         }
-                        let next_attempt = rec.attempt_id.unwrap_or(0).saturating_add(1).max(1);
-                        if rec.state == BucketOwnerState::Creating
-                            && rec.owner_namespace == owner_namespace
-                            && let Some(existing_token) = rec.creation_token
-                        {
-                            (rec.generation, next_attempt, existing_token)
-                        } else {
-                            let next_gen = rec.generation.saturating_add(1).max(1);
-                            let token = bucket_creation_token(bucket, next_gen, next_attempt);
-                            (next_gen, next_attempt, token)
+                        if rec.state == BucketOwnerState::Active {
+                            return Err(Error::conflict("bucket already has a live owner"));
                         }
+                        rec.attempt_id
+                            .unwrap_or_default()
+                            .checked_add(1)
+                            .ok_or_else(|| Error::conflict("bucket attempt exhausted"))?
                     }
-                    None => (1, 1, bucket_creation_token(bucket, 1, 1)),
+                    None => 1,
                 };
+                let mut nonce = [0; 16];
+                getrandom::fill(&mut nonce).map_err(Error::backend)?;
+                let creation_token = bucket_creation_token(bucket, generation, attempt_id, nonce);
                 let record = BucketOwnerRecord {
+                    tenant_incarnation,
+                    claim: None,
                     publication: None,
                     bucket: bucket.to_owned(),
                     owner_namespace: owner_namespace.to_owned(),
@@ -136,7 +129,7 @@ impl AuthzStore {
                     lease_expires_at_ms: Some(current_ms.saturating_add(lease_ms)),
                     created_at: now_secs(),
                 };
-                Ok(OwnerStep::Put(record.clone(), record))
+                Ok(OwnerStep::Put(Box::new(record.clone()), record))
             },
         )
     }
@@ -181,7 +174,7 @@ impl AuthzStore {
                 rec.state = BucketOwnerState::Active;
                 rec.attempt_id = None;
                 rec.lease_expires_at_ms = None;
-                Ok(OwnerStep::Put(rec.clone(), rec))
+                Ok(OwnerStep::Put(Box::new(rec.clone()), rec))
             },
         )
     }
@@ -218,7 +211,7 @@ impl AuthzStore {
                 rec.state = BucketOwnerState::Active;
                 rec.attempt_id = None;
                 rec.lease_expires_at_ms = None;
-                Ok(OwnerStep::Put(rec.clone(), Some(rec)))
+                Ok(OwnerStep::Put(Box::new(rec.clone()), Some(rec)))
             },
         )
     }
@@ -241,13 +234,14 @@ impl AuthzStore {
                 };
                 if rec.generation != generation
                     || rec.state != BucketOwnerState::Creating
+                    || rec.claim.is_some()
                     || rec.attempt_id != Some(attempt_id)
                     || rec.creation_token.as_deref() != Some(creation_token)
                 {
                     return Ok(OwnerStep::Done(()));
                 }
                 rec.lease_expires_at_ms = Some(0);
-                Ok(OwnerStep::Put(rec, ()))
+                Ok(OwnerStep::Put(Box::new(rec), ()))
             },
         )
     }
@@ -270,129 +264,13 @@ impl AuthzStore {
                 };
                 if rec.generation != generation
                     || rec.state != BucketOwnerState::Creating
+                    || rec.claim.is_some()
                     || rec.attempt_id != Some(attempt_id)
                     || rec.creation_token.as_deref() != Some(creation_token)
                 {
                     return Ok(OwnerStep::Done(()));
                 }
                 Ok(OwnerStep::Delete(()))
-            },
-        )
-    }
-
-    /// Phase 1 of `DeleteBucket`: exclusively mark `bucket_id`'s ownership as `Deleting`.
-    pub fn mark_bucket_owner_deleting(
-        &self,
-        bucket: &str,
-        bucket_id: &str,
-        live_creation_token: Option<&str>,
-    ) -> Result<Option<(u64, u64)>> {
-        self.mark_bucket_owner_deleting_at(
-            bucket,
-            bucket_id,
-            live_creation_token,
-            now_ms(),
-            DEFAULT_BUCKET_OWNER_LEASE_MS,
-        )
-    }
-
-    /// Time-parameterized [`Self::mark_bucket_owner_deleting`] for deterministic concurrency tests.
-    pub fn mark_bucket_owner_deleting_at(
-        &self,
-        bucket: &str,
-        bucket_id: &str,
-        live_creation_token: Option<&str>,
-        current_ms: u64,
-        lease_ms: u64,
-    ) -> Result<Option<(u64, u64)>> {
-        self.mutate_bucket_owner(
-            bucket,
-            "authz bucket owner mark-deleting CAS contention",
-            |existing| {
-                let Some(mut rec) = existing else {
-                    return Ok(OwnerStep::Done(None));
-                };
-                let matches_instance = rec.bucket_id.as_deref() == Some(bucket_id)
-                    || (rec.state == BucketOwnerState::Creating
-                        && rec.bucket_id.is_none()
-                        && live_creation_token.is_some()
-                        && rec.creation_token.as_deref() == live_creation_token);
-                if !matches_instance {
-                    return Ok(OwnerStep::Done(None));
-                }
-                if rec.state == BucketOwnerState::Deleting
-                    && rec.lease_expires_at_ms.is_some_and(|exp| current_ms < exp)
-                {
-                    return Err(Error::Conflict(
-                        "bucket deletion is already in progress".into(),
-                    ));
-                }
-                let attempt_id = rec.attempt_id.unwrap_or(0).saturating_add(1).max(1);
-                rec.bucket_id = Some(bucket_id.to_owned());
-                rec.state = BucketOwnerState::Deleting;
-                rec.attempt_id = Some(attempt_id);
-                rec.lease_expires_at_ms = Some(current_ms.saturating_add(lease_ms));
-                let generation = rec.generation;
-                Ok(OwnerStep::Put(rec, Some((generation, attempt_id))))
-            },
-        )
-    }
-
-    /// Roll back `mark_bucket_owner_deleting` ONLY for the exact `(bucket_id, generation,
-    /// attempt_id)` that failed.
-    pub fn restore_bucket_owner_active(
-        &self,
-        bucket: &str,
-        bucket_id: &str,
-        generation: u64,
-        attempt_id: u64,
-    ) -> Result<()> {
-        self.mutate_bucket_owner(
-            bucket,
-            "authz bucket owner restore CAS contention",
-            |existing| {
-                let Some(mut rec) = existing else {
-                    return Ok(OwnerStep::Done(()));
-                };
-                if rec.state != BucketOwnerState::Deleting
-                    || rec.generation != generation
-                    || rec.attempt_id != Some(attempt_id)
-                    || rec.bucket_id.as_deref() != Some(bucket_id)
-                {
-                    return Ok(OwnerStep::Done(()));
-                }
-                rec.state = BucketOwnerState::Active;
-                rec.attempt_id = None;
-                rec.lease_expires_at_ms = None;
-                Ok(OwnerStep::Put(rec, ()))
-            },
-        )
-    }
-
-    /// Phase 3 of `DeleteBucket`: remove the `Deleting` ownership record ONLY if its
-    /// `(bucket_id, generation, attempt_id)` still matches.
-    pub fn finalize_delete_bucket_owner(
-        &self,
-        bucket: &str,
-        bucket_id: &str,
-        generation: u64,
-        attempt_id: u64,
-    ) -> Result<()> {
-        self.mutate_bucket_owner(
-            bucket,
-            "authz bucket owner finalize-delete CAS contention",
-            |existing| {
-                let Some(rec) = existing else {
-                    return Ok(OwnerStep::Done(()));
-                };
-                if rec.state != BucketOwnerState::Deleting
-                    || rec.generation != generation
-                    || rec.attempt_id != Some(attempt_id)
-                    || rec.bucket_id.as_deref() != Some(bucket_id)
-                {
-                    return Ok(OwnerStep::Done(()));
-                }
-                Ok(OwnerStep::DeleteAndRetire(rec, ()))
             },
         )
     }

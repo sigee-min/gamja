@@ -6,6 +6,7 @@
 //! legacy `auth/v1/rbac/policy` or `auth/v1/mapping/*` keys exist.
 
 mod bucket_owner;
+mod claims;
 mod entities;
 pub(crate) mod publication;
 mod resource;
@@ -302,7 +303,9 @@ impl AuthzStore {
 
     pub(super) fn bump_epoch_mutation(&self) -> Result<(u64, AuthRecordMutation)> {
         let (cur, raw) = load_u64_counter(&self.authz, AUTHZ_EPOCH_KEY)?;
-        let next = cur.saturating_add(1);
+        let next = cur
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("authz epoch exhausted".into()))?;
         Ok((
             next,
             AuthRecordMutation::put(
@@ -378,14 +381,11 @@ impl AuthzStore {
         };
 
         let nkey = ns_key(&namespace);
-        let ckey = ns_counts_key(&namespace);
         let now = now_secs();
-
-        self.commit_policy_cas_epoch("authz namespace CAS contention", || {
+        for _ in 0..DEFAULT_CAS_RETRIES {
             let existing = self.load_json_with_raw::<NamespaceRecord>(&self.authz, &nkey)?;
-            let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
-
-            if let Some((mut prev, prev_raw)) = existing {
+            let result = if let Some((mut stored, prev_raw)) = existing {
+                let prev = &mut stored;
                 if !actor.is_root_admin && prev.boundary_policy_json != boundary_policy_json {
                     return Err(Error::Unauthorized);
                 }
@@ -393,46 +393,38 @@ impl AuthzStore {
                 prev.description = description.clone();
                 prev.boundary_policy_json = boundary_policy_json.clone();
                 prev.updated_at = now;
-                return Ok(CasStep::Apply {
-                    changes: vec![
-                        put_json(nkey.clone(), Some(&prev_raw), &prev)?.with_epoch(next_epoch),
-                        epoch_mut,
-                    ],
-                    output: (prev, next_epoch),
-                });
-            }
-
-            let (ns_count, count_raw) = load_u64_counter(&self.authz, AUTHZ_NS_COUNT_KEY)?;
-            if contracts::authz::quota::reached(self.quotas.max_namespaces, ns_count) {
-                return Err(Error::ResourceExhausted(
-                    "authz namespace quota exceeded".into(),
-                ));
-            }
-            let next_count = ns_count
-                .checked_add(1)
-                .ok_or_else(|| Error::Corruption("namespace counter overflow".into()))?;
-            let record = NamespaceRecord {
-                namespace: namespace.clone(),
-                display_name: display_name.clone(),
-                description: description.clone(),
-                boundary_policy_json: boundary_policy_json.clone(),
-                created_at: now,
-                updated_at: now,
+                let (epoch, change) = self.bump_epoch_mutation()?;
+                self.authz
+                    .apply(&[
+                        put_json(&nkey, Some(&prev_raw), &stored)?.with_epoch(epoch),
+                        change,
+                    ])
+                    .map(|_| (stored, epoch))
+            } else {
+                let record = NamespaceRecord {
+                    namespace: namespace.clone(),
+                    display_name: display_name.clone(),
+                    description: description.clone(),
+                    boundary_policy_json: boundary_policy_json.clone(),
+                    created_at: now,
+                    updated_at: now,
+                };
+                contracts::ownership::Claims::open(&self.tables)?
+                    .create_namespace(&record, self.quotas.max_namespaces)
+                    .map(|epoch| (record, epoch))
             };
-            Ok(CasStep::Apply {
-                changes: vec![
-                    AuthRecordMutation::put(
-                        AUTHZ_NS_COUNT_KEY,
-                        condition_for(count_raw.as_ref()),
-                        next_count.to_be_bytes().to_vec(),
-                    ),
-                    put_json(nkey.clone(), None, &record)?.with_epoch(next_epoch),
-                    put_json(ckey.clone(), None, &NamespaceCounts::default())?,
-                    epoch_mut,
-                ],
-                output: (record, next_epoch),
-            })
-        })
+            match result {
+                Err(Error::Conflict(_)) => continue,
+                Ok((record, epoch)) => {
+                    self.local_epochs.observe_policy(epoch);
+                    return Ok((record, epoch));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "authz namespace CAS contention".into(),
+        ))
     }
 
     /// Root-only helper to set or clear a namespace boundary policy (`authz/v1/ns/<ns>`).
@@ -502,6 +494,7 @@ impl AuthzStore {
         let nkey = ns_key(ns);
         let ckey = ns_counts_key(ns);
 
+        let mut target = None;
         self.commit_policy_cas_epoch("authz namespace delete contention", || {
             let Some((_, ns_raw)) =
                 self.load_json_with_raw::<NamespaceRecord>(&self.authz, &nkey)?
@@ -511,6 +504,11 @@ impl AuthzStore {
             let (counts, counts_raw) = self
                 .load_json_with_raw::<NamespaceCounts>(&self.authz, &ckey)?
                 .ok_or_else(|| Error::Corruption("missing namespace counts".into()))?;
+            if *target.get_or_insert(counts.incarnation) != counts.incarnation
+                || counts.resources != 0
+            {
+                return Err(Error::conflict("namespace changed or still owns resources"));
+            }
             if counts.policies > 0 || counts.roles > 0 {
                 return Err(Error::Conflict(
                     "namespace still contains policies or roles".into(),

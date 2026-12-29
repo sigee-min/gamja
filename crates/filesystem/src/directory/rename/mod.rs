@@ -1,5 +1,6 @@
 use crate::{FileSystem, format::*, model::*};
 use contracts::files::{EntryCondition, FileKind};
+use contracts::storage::Transaction as _;
 use contracts::{BlobPort, NamespacePort};
 
 use super::common::*;
@@ -64,46 +65,28 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         name_key(spec.target_parent, spec.target)?;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _namespace = self.locks.lock_namespace_exclusive()?;
-            let retired_bytes = if spec.trees && self.adapters.track_dataset_bytes {
+            let retired_bytes = if spec.trees {
                 let view = self.database.begin_read().map_err(backend)?;
                 self.replacement_tree_bytes_at(&view, spec.target_parent, spec.target)?
             } else {
                 0
             };
-            let mut replaced = None;
-            let mut committed = false;
             for _ in 0..16 {
                 let tx = self.begin_write()?;
                 if epoch.is_some_and(|e| crate::trees::epoch_in(&tx).ok() != Some(e)) {
                     return Err(Error::Conflict);
                 }
-                let Some((rep_inode, freed_bytes)) = apply_rename_tx(&tx, &spec, retired_bytes)?
-                else {
+                let Some(freed_bytes) = apply_rename_tx(&tx, &spec, retired_bytes)? else {
                     return Ok(());
                 };
                 if freed_bytes > 0 {
-                    self.stage_dataset_bytes_delta(
-                        &tx,
-                        contracts::ops::signed_usage_delta(0, freed_bytes),
-                    )?;
+                    tx.replace_usage(self.dataset, freed_bytes, 0)?;
                 }
                 if tx.commit_checked().map_err(uncertain)? {
-                    replaced = rep_inode;
-                    committed = true;
-                    break;
+                    return Ok(());
                 }
             }
-            if !committed {
-                return Err(Error::Conflict);
-            }
-            drop(_namespace);
-            if let Some(other) = replaced {
-                let _inode = self.locks.inodes[other as usize % 64]
-                    .write()
-                    .map_err(|_| Error::Resource)?;
-                self.reclaim_unlinked(other)?;
-            }
-            Ok(())
+            Err(Error::Conflict)
         })
     }
 }
@@ -121,17 +104,17 @@ struct RenameSpec<'a> {
 enum ReplaceTargetOutcome {
     SameInode,
     NoTarget,
-    Replaced(u64, u64),
+    Replaced(u64),
 }
 
 /// Applies the rename mutation inside `tx`.
 /// Returns `Ok(None)` for no-op renames (same entry or same inode) that need no commit,
-/// or `Ok(Some((replaced_inode, freed_bytes)))` when `tx` must be committed.
+/// or `Ok(Some(freed_bytes))` when `tx` must be committed.
 fn apply_rename_tx(
     tx: &volume::kv::WriteTransaction<'_>,
     spec: &RenameSpec<'_>,
     retired_bytes: u64,
-) -> Result<Option<(Option<u64>, u64)>> {
+) -> Result<Option<u64>> {
     let mut from = directory(tx, spec.source_parent)?;
     let mut to = if spec.source_parent == spec.target_parent {
         from.clone()
@@ -153,14 +136,13 @@ fn apply_rename_tx(
     if node.attrs.kind == FileKind::Directory {
         ensure_not_descendant_dir(tx, spec.target_parent, inode)?;
     }
-    let (replaced, freed_bytes) =
-        match replace_existing_target(tx, spec, &node, &mut to, retired_bytes)? {
-            ReplaceTargetOutcome::SameInode => return Ok(None),
-            ReplaceTargetOutcome::NoTarget => (None, 0),
-            ReplaceTargetOutcome::Replaced(other, freed) => (Some(other), freed),
-        };
+    let freed_bytes = match replace_existing_target(tx, spec, &node, &mut to, retired_bytes)? {
+        ReplaceTargetOutcome::SameInode => return Ok(None),
+        ReplaceTargetOutcome::NoTarget => 0,
+        ReplaceTargetOutcome::Replaced(freed) => freed,
+    };
     move_entry_and_save_dirs(tx, spec, cookie, &mut node, &mut from, &mut to)?;
-    Ok(Some((replaced, freed_bytes)))
+    Ok(Some(freed_bytes))
 }
 
 fn ensure_not_descendant_dir(
@@ -254,7 +236,7 @@ fn replace_existing_target(
     };
     other_node.touch(false)?;
     save_node(tx, &other_node)?;
-    Ok(ReplaceTargetOutcome::Replaced(other, freed_bytes))
+    Ok(ReplaceTargetOutcome::Replaced(freed_bytes))
 }
 
 fn move_entry_and_save_dirs(

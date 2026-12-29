@@ -1,5 +1,6 @@
 use super::*;
 use contracts::files::FileKind;
+use contracts::storage::Transaction as _;
 pub(super) const MAX_BATCH_BLOCKS: usize = 4;
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -142,15 +143,14 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         hashes: &[model::ChunkId],
         plan: &dyn AtomicBlockPlan,
     ) -> Result<()> {
-        let transaction = self.begin_native_write()?;
+        let transaction = self.begin_write()?;
+        let mut node = super::super::mutation_node(&transaction, inode)?;
         self.install_atomic_blocks(
             &transaction,
             plan,
             offsets.iter().map(|offset| (inode, *offset)),
             hashes,
         )?;
-        // Reload in the authoritative writer: namespace operations need not hold this inode stripe.
-        let mut node = node_in(&transaction, inode)?;
         let old_size = node.attrs.size;
         node.attrs.size = node.attrs.size.max(end);
         for _ in offsets {
@@ -158,10 +158,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
         save_node(&transaction, &node)?;
         if node.attrs.size != old_size && crate::trees::visible_file_in(&transaction, &node)? {
-            self.stage_dataset_bytes_delta(
-                &transaction,
-                contracts::ops::signed_usage_delta(node.attrs.size, old_size),
-            )?;
+            transaction.replace_usage(self.dataset, old_size, node.attrs.size)?;
         }
         transaction.commit().map_err(uncertain)?;
         Ok(())

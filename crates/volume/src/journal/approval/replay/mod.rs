@@ -17,7 +17,6 @@ pub use log::{LogEntry, LogRead, LogReadCursor, LogReadLimit};
 use crate::journal::format::Identity;
 use crate::journal::{Extent, Record, Shard};
 use crate::{Error, Result};
-use merge::derive_operation_id;
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fences for checkpoint & replication gates.
 use std::sync::{
@@ -115,7 +114,6 @@ pub struct Payload<'a> {
     lane: usize,
     shard: &'a Shard,
     extent: Extent,
-    sequence: u64,
 }
 
 impl Payload<'_> {
@@ -133,18 +131,6 @@ impl Payload<'_> {
 
     pub fn checkpoint_reader(&self) -> LaneCheckpoint {
         LaneCheckpoint(self.shard.identity)
-    }
-
-    pub fn operation_id(&self, part: u8) -> u128 {
-        self.shard.operation_id(self.sequence, part)
-    }
-
-    /// Derive the operation ID from the issuing home position.
-    pub fn operation_id_for(&self, decision: &Decision<'_>, part: u8) -> u128 {
-        match decision.origin {
-            Some((incarnation, sequence)) => derive_operation_id(incarnation, sequence, part),
-            None => self.operation_id(part),
-        }
     }
 
     pub fn read(&self, output: &mut [u8]) -> Result<()> {
@@ -236,6 +222,13 @@ pub struct Decision<'a> {
 impl<'a> Decision<'a> {
     pub const HEADER_BYTES: usize = HEADER;
 
+    pub fn logical_id(&self) -> Result<contracts::storage::LogicalDecisionId> {
+        let (lane, serial) = self
+            .origin
+            .ok_or_else(|| Error::corruption("missing decision origin"))?;
+        contracts::storage::LogicalDecisionId::new(lane, serial)
+    }
+
     /// Whether this is a leadership barrier: a replicated entry a new leader appends in its own
     /// term so that quorum on it commits the earlier-term tail before it (Raft section 5.4.2).
     ///
@@ -243,6 +236,12 @@ impl<'a> Decision<'a> {
     /// replicated entry but never hands it to a projection, recovery, or checkpoint callback.
     pub fn is_barrier(&self) -> bool {
         self.descriptor().is_ok_and(|d| d == BARRIER)
+    }
+
+    pub fn configuration(&self) -> Result<Option<&'a [u8]>> {
+        Ok(self
+            .descriptor()?
+            .strip_prefix(contracts::replication::Configuration::KEY))
     }
 
     pub fn decode(record: &'a Record) -> Result<Self> {

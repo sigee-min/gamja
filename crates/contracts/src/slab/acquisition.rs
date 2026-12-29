@@ -36,6 +36,7 @@ impl Acquisition {
         let mut id = [0; 32];
         id[..4].copy_from_slice(&owner_shard.to_be_bytes());
         id[4..].copy_from_slice(&nonce);
+        id[4] = 0; // Disjoint from issued operations on stores without an issuer.
         id
     }
 
@@ -58,7 +59,7 @@ impl Acquisition {
     /// Content and owner are deliberately excluded so conflicting reuse
     /// collides with the original binding and fails the ledger check.
     pub fn token(&self) -> [u8; 32] {
-        ChunkId::from_bytes(
+        let mut token = ChunkId::from_bytes(
             &[
                 b"slab/acquisition/v1".as_slice(),
                 &self.operation,
@@ -66,16 +67,20 @@ impl Acquisition {
             ]
             .concat(),
         )
-        .0
+        .0;
+        if self.operation[4..8] == *b"ORD1" {
+            token[..8].copy_from_slice(&self.operation[..8]);
+            token[8..16].copy_from_slice(&self.operation[16..24]);
+        }
+        token
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AcquisitionState {
-    Prepared,
     Acquired(ExtentPtr),
     Committed(ExtentPtr, ChunkId),
-    Abandoned(Option<ExtentPtr>),
+    Abandoned(ExtentPtr),
     Retired(ExtentPtr, [u8; 32], ChunkId),
 }
 
@@ -94,24 +99,60 @@ pub struct AcquisitionRelease {
     pub item: [u8; 32],
 }
 
+impl AcquisitionRelease {
+    /// Keep the retirement nonce and bind it to the exact occurrence. A
+    /// retry can validate its item even after the sealed row is gone.
+    pub fn new(extent: AcquiredExtent, nonce: [u8; 16]) -> Self {
+        let mut item = [0; 32];
+        item[..16].copy_from_slice(&nonce);
+        let id = extent.id;
+        let digest = ChunkId::from_bytes(
+            &[
+                b"release/occurrence/".as_slice(),
+                &nonce,
+                &id.token(),
+                &id.owner.0,
+                &id.content.0,
+                &extent.ptr.slab_id.to_bytes(),
+                &extent.ptr.byte_offset.to_be_bytes(),
+                &extent.ptr.raw_len.to_be_bytes(),
+            ]
+            .concat(),
+        );
+        item[16..].copy_from_slice(&digest.0[..16]);
+        Self { extent, item }
+    }
+    pub fn valid(self) -> bool {
+        let mut nonce = [0; 16];
+        nonce.copy_from_slice(&self.item[..16]);
+        Self::new(self.extent, nonce) == self
+    }
+}
+
 /// Local settlement of a replicated release. Missing evidence is an error
 /// and must leave the durable obligation pending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinSettlement {
     Released,
     AlreadyReleased,
-    ProvenAbsent,
 }
+
+pub type Operation = std::sync::Arc<[u8; 32]>;
 
 /// Shard-local endpoint of the approved ledger. The epoch is captured before
 /// staging, and checked again at approval even if the shard changes roles.
 pub trait AcquisitionPort: Send + Sync {
     fn authority(&self) -> model::Result<(u32, u64)>;
+    /// The last handle dropping closes the operation to further staging.
+    fn issue(&self, epoch: u64) -> Result<Operation>;
+    fn resume(&self, epoch: u64, operation: [u8; 32]) -> Result<Option<Operation>>;
+    fn finish(&self, operation: [u8; 32]);
+    /// Bind an owner-indexed reservation to the same current admission row.
+    fn admission(&self, epoch: u64, operation: [u8; 32]) -> Result<std::sync::Arc<[u8]>>;
     fn acquire(&self, epoch: u64, id: Acquisition, raw: &[u8]) -> model::Result<ExtentPtr>;
     /// Reserve an independent occurrence of an existing extent. Only the
     /// approved acquisition may increment the local reference count.
     fn pin(&self, epoch: u64, id: Acquisition, source: ExtentPtr) -> model::Result<ExtentPtr>;
-    fn cancel(&self, epoch: u64, id: Acquisition) -> model::Result<()>;
     fn commit_references(
         &self,
         epoch: u64,
@@ -132,6 +173,7 @@ pub trait AcquisitionPort: Send + Sync {
     ) -> model::Result<()>;
 }
 
+pub const FLOOR: &[u8] = b"\x80repl/slab/issuance";
 pub const PREFIX: &[u8] = b"\x80repl/slab/acquisition/v1/";
 
 pub fn ledger_key(key: &[u8]) -> bool {
@@ -146,32 +188,15 @@ pub fn key(id: Acquisition) -> Vec<u8> {
 pub struct Receipt(pub Acquisition, pub State);
 
 impl Receipt {
-    /// Every logical put, including a retried manifest ordinal, stages through
-    /// this token. Only the guarded approval may select the winning pointer.
-    pub fn acquire(
-        &self,
-        slab: &dyn super::SlabPort,
-        raw: &[u8],
-        mut approve: impl FnMut(ExtentPtr) -> Result<ExtentPtr>,
-    ) -> Result<ExtentPtr> {
-        let Self(id, state) = *self;
-        if id.content != ContentId::from_bytes(raw) {
-            return Err(Error::Conflict("acquisition content changed".into()));
-        }
-        match state {
-            State::Prepared => slab.put_idempotent(id, raw, &mut |candidate| {
-                let winner = approve(candidate)?;
-                slab.apply_acquisition(id.token(), winner)?;
-                Ok(winner)
-            }),
-            State::Acquired(ptr) => {
-                slab.apply_acquisition(id.token(), ptr)?;
-                Ok(ptr)
+    /// The original binding, including the publication digest, survives retirement.
+    pub fn retire(&self, ptr: ExtentPtr) -> Result<Option<Self>> {
+        let item = row::release(self.0, ptr).item;
+        match self.1 {
+            State::Committed(p, digest) if p == ptr => {
+                Ok(Some(Self(self.0, State::Retired(ptr, item, digest))))
             }
-            State::Committed(ptr, _) => Ok(ptr),
-            State::Abandoned(_) | State::Retired(..) => {
-                Err(Error::Conflict("closed slab acquisition".into()))
-            }
+            State::Retired(p, done, _) if p == ptr && done == item => Ok(None),
+            _ => Err(Error::corruption("release disagrees with acquisition")),
         }
     }
 
@@ -182,33 +207,27 @@ impl Receipt {
         w.write_bytes(&self.0.owner.0);
         w.write_bytes(&self.0.content.0);
         let ptr = match self.1 {
-            State::Prepared => {
-                w.write_u8(0);
-                None
-            }
             State::Acquired(ptr) => {
                 w.write_u8(1);
-                Some(ptr)
+                ptr
             }
             State::Committed(ptr, digest) => {
                 w.write_u8(2);
                 w.write_bytes(&digest.0);
-                Some(ptr)
+                ptr
             }
             State::Retired(ptr, item, digest) => {
                 w.write_u8(5);
                 w.write_bytes(&item);
                 w.write_bytes(&digest.0);
-                Some(ptr)
+                ptr
             }
             State::Abandoned(ptr) => {
-                w.write_u8(if ptr.is_some() { 3 } else { 4 });
+                w.write_u8(3);
                 ptr
             }
         };
-        if let Some(ptr) = ptr {
-            ptr.encode_into(w.as_mut_vec())?;
-        }
+        ptr.encode_into(w.as_mut_vec())?;
         Ok(seal_blake3_frame(&key(self.0), w.as_bytes()))
     }
 
@@ -229,14 +248,12 @@ impl Receipt {
             Ok(ptr)
         };
         let state = match r.read_u8()? {
-            0 => State::Prepared,
             1 => State::Acquired(read_ptr(&mut r)?),
             2 => {
                 let digest = ChunkId(r.read_bytes()?);
                 State::Committed(read_ptr(&mut r)?, digest)
             }
-            3 => State::Abandoned(Some(read_ptr(&mut r)?)),
-            4 => State::Abandoned(None),
+            3 => State::Abandoned(read_ptr(&mut r)?),
             5 => {
                 let item = r.read_bytes()?;
                 let digest = ChunkId(r.read_bytes()?);
@@ -258,8 +275,8 @@ pub enum TableBatch<'a> {
     Manifest(&'a super::publication::Decision<'a>),
 }
 
-/// A shard-owned group of table references. Prepared and acquired receipts
-/// outlive this handle. Dropping it never decides the publication outcome.
+/// A shard-owned group of table references. Staged pins become live receipts
+/// only in the decision that publishes the owner.
 #[cfg(feature = "control")]
 pub trait TableAcquisitions: Send + Sync {
     fn put(&mut self, raw: &[u8]) -> model::Result<ExtentPtr>;
@@ -268,9 +285,6 @@ pub trait TableAcquisitions: Send + Sync {
     fn truncate(&mut self, keep: usize);
     /// Preserve individual tokens from durable migration records.
     fn retire(&mut self, items: &[([u8; 32], ExtentPtr)]) -> model::Result<()>;
-    /// Hand off a canonical release intent intact, preserving its batch token,
-    /// operation identity and ordinals in a single approval edit.
-    fn retire_intent(&mut self, key: &[u8], value: &[u8]) -> model::Result<()>;
     /// Commit all groups (including preflight split pins) with one owner batch.
     /// None means a failed predicate, Some carries the projection generation.
     fn publish(
@@ -278,9 +292,8 @@ pub trait TableAcquisitions: Send + Sync {
         scope: u64,
         batch: TableBatch<'_>,
         deadline: Option<model::KvCommitDeadline>,
-        releases: &[ExtentPtr],
         imports: &mut [Box<dyn TableAcquisitions>],
     ) -> model::Result<Option<u64>>;
     fn term(&self) -> crate::replication::AuthorityTerm;
-    fn mark_published(&mut self);
+    fn finish(&mut self);
 }

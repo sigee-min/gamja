@@ -10,8 +10,7 @@ use contracts::{
 };
 use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
 use replication::{
-    DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
-    ReplicaApplier,
+    DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplicaApplier,
 };
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -31,7 +30,6 @@ fn put(state: &State, item: Item) {
 
 struct Node {
     router: Arc<MicroStoreRouter>,
-    state: Arc<ReplState>,
     applier: Arc<ReplicaApplier>,
 }
 
@@ -71,27 +69,22 @@ impl Node {
             GROUP,
             ReplicaId([n; 16]),
             primary.owner.runtime().clone(),
-            state.clone(),
-            archive,
-        )?);
-        Ok(Self {
-            router,
             state,
-            applier,
-        })
+            archive,
+            [ReplicaId([1; 16]), ReplicaId([2; 16])],
+            [(ReplicaId([n; 16]), primary.block_container().store_id())].into(),
+        )?);
+        Ok(Self { router, applier })
     }
     fn attach_quorum(&self, follower: &Self) -> model::Result<Arc<QuorumCoordinator>> {
-        let coord = QuorumCoordinator::new(
-            QuorumConfig::new(GROUP, ReplicaId([1; 16]), AuthorityTerm(1)),
+        let coord = self.applier.campaign(
+            QuorumConfig::new(GROUP, ReplicaId([1; 16])),
             vec![QuorumPeer {
                 replica: ReplicaId([2; 16]),
                 node: "secondary".into(),
                 client: follower.applier.clone(),
             }],
-            self.state.clone(),
-            self.applier.replicated_log().clone(),
         )?;
-        self.applier.attach_coordinator(&coord);
         self.router.attach_quorum_all(&coord)?;
         follower.router.set_all_follower_mode();
         Ok(coord)
@@ -126,10 +119,16 @@ fn current_lookup_survives_four_shard_restart_and_promotion() -> model::Result<(
         order
     };
     let promoted = Node::open(dir.path(), 2)?;
-    assert_eq!(
-        promoted.applier.promote_to_term(AuthorityTerm(2), order)?,
-        order
-    );
+    let peer = Node::open(dir.path(), 1)?;
+    assert_eq!(promoted.applier.last_log().order, order);
+    let _coord = promoted.applier.campaign(
+        QuorumConfig::new(GROUP, ReplicaId([2; 16])),
+        vec![QuorumPeer {
+            replica: ReplicaId([1; 16]),
+            node: "peer".into(),
+            client: peer.applier.clone(),
+        }],
+    )?;
     let tables = Arc::new(crate::console::tests::CountingTables::default());
     let mut restarted = test_state();
     restarted.tables = storage::RegistryTables::ensure(tables.client()).unwrap();

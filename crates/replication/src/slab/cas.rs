@@ -2,8 +2,8 @@
 //! with 16-shard slab usage tracking, `O(1)` atomic accounting, and `O(K_slab)` retirement.
 #![forbid(unsafe_code)]
 
-use crate::slab::cas_pins::BasePinTable;
-use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId};
+use crate::slab::{cas_pins::BasePinTable, forward::Forwards};
+use contracts::slab::{Codec, ContentId, ExtentPtr, SlabRef};
 use model::{CachePadded, Error, Result};
 use parking_lot::{Mutex, RwLock};
 use std::{
@@ -78,8 +78,8 @@ pub(super) fn entry_shard(content_id: ContentId) -> usize {
 }
 
 #[inline]
-pub(super) fn slab_shard(slab_id: SlabId) -> usize {
-    (slab_id.0 as usize) & SLAB_SHARD_MASK
+pub(super) fn slab_shard(slab_id: SlabRef) -> usize {
+    (slab_id.slot.0 as usize) & SLAB_SHARD_MASK
 }
 
 /// Thread-safe, 64-shard epoch-pinned pre-compression `BLAKE3-256` CAS deduplication index.
@@ -93,11 +93,15 @@ pub struct CasIndex {
     total_stored_bytes: CachePadded<AtomicU64>,
     pub(super) live_stored_bytes: CachePadded<AtomicU64>,
     pub(super) entries: [CachePadded<RwLock<HashMap<ContentId, CasEntry>>>; CAS_SHARDS],
-    pub(super) slabs: [CachePadded<RwLock<HashMap<SlabId, SlabUsage>>>; SLAB_SHARDS],
+    pub(super) slabs: [CachePadded<RwLock<HashMap<SlabRef, SlabUsage>>>; SLAB_SHARDS],
     pub(super) acquisitions: Mutex<HashMap<[u8; 32], ExtentPtr>>,
+    pub(super) unreceipted: Mutex<std::collections::BTreeSet<[u8; 32]>>,
+    pub(super) terminal: Mutex<std::collections::BTreeSet<[u8; 32]>>,
     pub(super) settlements: Mutex<HashMap<[u8; 32], [u8; 32]>>,
     pub(super) release_tokens: Mutex<HashSet<[u8; 32]>>,
     pub(super) base_pins: BasePinTable,
+    /// Where moved chunks lie, fed by the ledger's move rows.
+    pub(super) forwards: RwLock<Forwards>,
 }
 
 impl Default for CasIndex {
@@ -116,9 +120,12 @@ impl CasIndex {
             entries: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
             slabs: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
             acquisitions: Mutex::default(),
+            unreceipted: Mutex::default(),
+            terminal: Mutex::default(),
             settlements: Mutex::default(),
             release_tokens: Mutex::new(HashSet::new()),
             base_pins: BasePinTable::new(),
+            forwards: RwLock::default(),
         }
     }
 
@@ -187,6 +194,13 @@ impl CasIndex {
         Some(entry.ptr)
     }
 
+    /// Where the entry points, whatever its state: a move also carries the
+    /// entries its own drain holds.
+    pub(super) fn entry_ptr(&self, content_id: ContentId) -> Option<ExtentPtr> {
+        let shard = self.entries[entry_shard(content_id)].read();
+        shard.get(&content_id).map(|entry| entry.ptr)
+    }
+
     /// Check whether `content_id` is currently a `Live` non-delta base in an open slab.
     pub(super) fn is_live_base(&self, content_id: ContentId) -> bool {
         let shard = self.entries[entry_shard(content_id)].read();
@@ -204,7 +218,7 @@ impl CasIndex {
     }
 
     /// Record total stored bytes added to `slab_id` when a stripe flushes.
-    pub fn register_slab_bytes(&self, slab_id: SlabId, stored_bytes: u64) {
+    pub fn register_slab_bytes(&self, slab_id: SlabRef, stored_bytes: u64) {
         if slab_id.is_zero() {
             return;
         }
@@ -256,7 +270,8 @@ impl CasIndex {
         batch_seen: &mut HashMap<ContentId, ExtentPtr>,
     ) -> Result<ExtentPtr> {
         self.validate_insert_preconditions(ptr, Some(batch_seen))?;
-        if let Some(existing_ptr) = self.lookup_live_ptr(ptr.content_id) {
+        let existing = self.lookup_live_ptr(ptr.content_id);
+        if let Some(existing_ptr) = existing.or_else(|| self.moving_ptr(ptr.content_id)) {
             return Ok(existing_ptr);
         }
         if let Some(&staged_ptr) = batch_seen.get(&ptr.content_id) {
@@ -291,13 +306,14 @@ impl CasIndex {
         // If another writer raced and already committed a Live entry for the same ContentId,
         // deduplicate to the existing Live entry if it is still healthy.
         if let Some(existing) = shard.get_mut(&ptr.content_id)
-            && existing.state == CasState::Live
+            && matches!(existing.state, CasState::Live | CasState::Draining)
         {
             let existing_ptr = existing.ptr;
             let slabs = self.slabs[slab_shard(existing_ptr.slab_id)].read();
-            if !slabs
-                .get(&existing_ptr.slab_id)
-                .is_some_and(SlabUsage::is_closed)
+            if existing.state == CasState::Draining
+                || !slabs
+                    .get(&existing_ptr.slab_id)
+                    .is_some_and(SlabUsage::is_closed)
             {
                 existing.refcount = existing.refcount.saturating_add(refs);
                 if let Some(usage) = slabs.get(&existing_ptr.slab_id) {
@@ -343,14 +359,13 @@ impl CasIndex {
         Ok(ptr)
     }
 
-    /// Release one logical reference to `ptr`, matching by `ContentId` so post-compaction
-    /// manifests holding stale `SlabId` pointers still reclaim the relocated live extent (`SF-31`).
+    /// Follow move rows, then release only the named allocation and byte offset.
     pub fn release(&self, ptr: &ExtentPtr) -> Result<()> {
         self.release_batch(std::slice::from_ref(ptr))
     }
 
     /// Return `true` when `slab_id` is isolated under a bound `StorageProfile`.
-    pub fn is_profile_slab(&self, slab_id: SlabId) -> bool {
+    pub fn is_profile_slab(&self, slab_id: SlabRef) -> bool {
         !slab_id.is_zero()
             && self.slabs[slab_shard(slab_id)]
                 .read()
@@ -359,7 +374,7 @@ impl CasIndex {
     }
 
     /// Mark `slab_id` as isolated under a bound `StorageProfile`.
-    pub fn mark_slab_profile_bound(&self, slab_id: SlabId) {
+    pub fn mark_slab_profile_bound(&self, slab_id: SlabRef) {
         if slab_id.is_zero() {
             return;
         }
@@ -375,7 +390,7 @@ impl CasIndex {
         ptr.validate()?;
         if ptr.slab_id.is_zero() {
             return Err(Error::InvalidArgument(
-                "profile-bound extent requires non-zero SlabId".into(),
+                "profile-bound extent requires non-zero SlabRef".into(),
             ));
         }
         if ptr.delta_base.is_some() {
@@ -493,30 +508,32 @@ impl CasIndex {
         for ptr in ptrs {
             ptr.validate()?;
         }
-        let mut queue: VecDeque<(ContentId, Option<u32>)> = VecDeque::with_capacity(ptrs.len());
+        let forwards = self.forwards.read();
+        let mut queue = VecDeque::with_capacity(ptrs.len());
         for ptr in ptrs {
             if ptr.codec != Codec::Zero && ptr.raw_len != 0 && ptr.content_id != ContentId::ZERO {
-                if self.release_profile_extent(ptr) {
+                let ptr = forwards.resolve(*ptr);
+                if self.release_profile_extent(&ptr) {
                     continue;
                 }
-                queue.push_back((ptr.content_id, Some(ptr.raw_len)));
+                queue.push_back(ptr);
             }
         }
         if queue.is_empty() {
             return Ok(());
         }
 
-        let mut slab_deltas: HashMap<SlabId, SlabReleaseDelta> = HashMap::new();
-        while let Some((cid, expected_raw_len)) = queue.pop_front() {
-            if expected_raw_len == Some(0) || cid == ContentId::ZERO {
-                continue;
-            }
+        let mut slab_deltas: HashMap<SlabRef, SlabReleaseDelta> = HashMap::new();
+        while let Some(ptr) = queue.pop_front() {
+            let cid = ptr.content_id;
             let (live_ptr, became_zero) = {
                 let mut shard = self.entries[entry_shard(cid)].write();
                 let Some(entry) = shard.get_mut(&cid) else {
                     continue;
                 };
-                if !expected_raw_len.is_none_or(|len| entry.ptr.raw_len == len) {
+                if (entry.ptr.slab_id, entry.ptr.byte_offset, entry.ptr.raw_len)
+                    != (ptr.slab_id, ptr.byte_offset, ptr.raw_len)
+                {
                     continue;
                 }
                 let live_ptr = entry.ptr;
@@ -528,7 +545,7 @@ impl CasIndex {
                 let became_zero = prev <= 1;
                 if became_zero {
                     if let Some(base) = live_ptr.delta_base {
-                        queue.push_back((base.content_id, Some(base.raw_len)));
+                        queue.push_back(forwards.resolve(base.into_ptr()));
                     }
                     shard.remove(&cid);
                 }
@@ -570,7 +587,7 @@ impl CasIndex {
 
     /// Transition `slab_id` and all CAS entries pointing into it from `Live` to `Draining`,
     /// advancing the global CAS epoch so concurrent dedup probes NEVER reuse a draining slab.
-    pub fn begin_drain_slab(&self, slab_id: SlabId) -> Vec<(ContentId, ExtentPtr, u64)> {
+    pub fn begin_drain_slab(&self, slab_id: SlabRef) -> Vec<(ContentId, ExtentPtr, u64)> {
         let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         let slab_extents: Vec<(ContentId, ExtentPtr)> =
             self.base_pins.wait_slab_unpinned_and(slab_id, || {
@@ -604,15 +621,52 @@ impl CasIndex {
         to_relocate
     }
 
+    /// Reopen a slab whose move did not happen: its entries take hits again.
+    pub(super) fn abort_drain_slab(&self, slab_id: SlabRef) {
+        let held: Vec<ContentId> = {
+            let slabs = self.slabs[slab_shard(slab_id)].read();
+            let Some(usage) = slabs.get(&slab_id) else {
+                return;
+            };
+            usage.draining.store(false, Ordering::Release);
+            usage.extents.keys().copied().collect()
+        };
+        // An entry lock is never taken under a slab lock: inserts nest the other way.
+        for cid in held {
+            let mut shard = self.entries[entry_shard(cid)].write();
+            if let Some(entry) = shard.get_mut(&cid)
+                && entry.ptr.slab_id == slab_id
+                && entry.state == CasState::Draining
+            {
+                entry.state = CasState::Live;
+            }
+        }
+    }
+
+    /// Where a chunk being moved lies now. A second copy must not take its
+    /// entry over: the move would then miss every pointer to the first.
+    pub(super) fn moving_ptr(&self, content_id: ContentId) -> Option<ExtentPtr> {
+        let shard = self.entries[entry_shard(content_id)].read();
+        let entry = shard.get(&content_id)?;
+        (entry.state == CasState::Draining).then_some(entry.ptr)
+    }
+
     /// Update CAS mapping during compaction relocation without losing existing refcounts.
     pub fn commit_relocated(&self, old_ptr: &ExtentPtr, new_ptr: ExtentPtr) -> Result<()> {
         new_ptr.validate()?;
         let epoch = self.epoch.load(Ordering::Acquire);
         let old_rc = {
             let mut shard = self.entries[entry_shard(old_ptr.content_id)].write();
-            let rc = shard
+            // A released entry must not come back at the new address.
+            let Some(rc) = shard
                 .get(&old_ptr.content_id)
-                .map_or(1, |e| e.refcount.max(1));
+                .filter(|e| {
+                    (e.ptr.slab_id, e.ptr.byte_offset) == (old_ptr.slab_id, old_ptr.byte_offset)
+                })
+                .map(|e| e.refcount.max(1))
+            else {
+                return Ok(());
+            };
             if new_ptr.codec == Codec::Zero {
                 shard.remove(&old_ptr.content_id);
             } else {
@@ -657,9 +711,9 @@ impl CasIndex {
     /// Mark a drained slab retired in `O(K_slab)` and remove its `SlabUsage` from `slabs`.
     ///
     /// Callers must first close `slab_id` through the shared slab write-pin gate
-    /// ([`Self::begin_drain_slab`] for compaction, `try_close_unpinned_slab` for GC/healer
+    /// ([`Self::begin_drain_slab`] for compaction, [`Self::claim_retirement`] for a decided
     /// retirement) or run during `MetaWal` replay before any writer exists.
-    pub fn mark_slab_retired(&self, slab_id: SlabId) {
+    pub fn mark_slab_retired(&self, slab_id: SlabRef) {
         debug_assert!(
             !self.base_pins.slab_pinned(slab_id),
             "retired slab {slab_id:?} under an in-flight write pin"
@@ -700,7 +754,7 @@ impl CasIndex {
     /// Identify closed slabs whose live-byte ratio is `< 50%` (excluding `active_slab`),
     /// ordered by ascending live bytes so 100%-dead slabs free physical slots before
     /// partially-live slabs allocate relocation targets.
-    pub fn eligible_compaction_slabs(&self, active_slab: Option<SlabId>) -> (usize, Vec<SlabId>) {
+    pub fn eligible_compaction_slabs(&self, active_slab: Option<SlabRef>) -> (usize, Vec<SlabRef>) {
         let mut scanned = 0usize;
         let mut eligible = Vec::new();
         for shard in &self.slabs {
@@ -729,7 +783,7 @@ impl CasIndex {
     }
 
     /// Return current `(total_stored_bytes, live_stored_bytes)` for `slab_id`.
-    pub fn slab_usage(&self, slab_id: SlabId) -> Option<(u64, u64)> {
+    pub fn slab_usage(&self, slab_id: SlabRef) -> Option<(u64, u64)> {
         self.slabs[slab_shard(slab_id)]
             .read()
             .get(&slab_id)
@@ -742,7 +796,7 @@ impl CasIndex {
     }
 
     /// Return current tracked `live_extents` count for `slab_id`.
-    pub fn slab_live_extents(&self, slab_id: SlabId) -> Option<u64> {
+    pub fn slab_live_extents(&self, slab_id: SlabRef) -> Option<u64> {
         self.slabs[slab_shard(slab_id)]
             .read()
             .get(&slab_id)
@@ -750,7 +804,7 @@ impl CasIndex {
     }
 
     /// Return current [`CasState`] and `epoch` for `content_id` (primarily for diagnostics/tests).
-    pub fn inspect_entry(&self, content_id: ContentId) -> Option<(CasState, u64, SlabId)> {
+    pub fn inspect_entry(&self, content_id: ContentId) -> Option<(CasState, u64, SlabRef)> {
         self.entries[entry_shard(content_id)]
             .read()
             .get(&content_id)

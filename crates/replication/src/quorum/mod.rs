@@ -17,7 +17,9 @@ pub trait Timer {
 
 #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
 pub trait Network: Timer + std::fmt::Debug + Send + Sync {
-    fn send(&self, peer: ReplicaId, deliver: Arc<dyn Fn(bool) + Send + Sync>);
+    fn elected(&self, config: &QuorumConfig, log: &crate::ReplicatedLog);
+    fn committed(&self, batch: &contracts::replication::ReplicatedBatch);
+    fn send(&self, source: ReplicaId, peer: ReplicaId, deliver: Arc<dyn Fn(bool) + Send + Sync>);
 }
 
 pub use coordinator::QuorumCoordinator;
@@ -38,19 +40,22 @@ const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct QuorumConfig {
     pub group: ReplicaGroupId,
     pub replica: ReplicaId,
-    pub term: AuthorityTerm,
+    pub(crate) term: AuthorityTerm,
     pub rpc_timeout: Duration,
+    /// A named promotion: the preview passes a leader that is still heard.
+    pub transfer: bool,
     #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
     pub network: Option<Arc<dyn Network>>,
 }
 
 impl QuorumConfig {
-    pub fn new(group: ReplicaGroupId, replica: ReplicaId, term: AuthorityTerm) -> Self {
+    pub fn new(group: ReplicaGroupId, replica: ReplicaId) -> Self {
         Self {
             group,
             replica,
-            term,
+            term: AuthorityTerm::ZERO,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            transfer: false,
             #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
             network: None,
         }
@@ -59,7 +64,6 @@ impl QuorumConfig {
     pub fn validate(&self) -> Result<()> {
         self.group.validate()?;
         self.replica.validate()?;
-        self.term.validate()?;
         if self.rpc_timeout.is_zero() {
             return Err(Error::InvalidArgument(
                 "quorum rpc_timeout must be greater than zero".into(),
@@ -69,16 +73,15 @@ impl QuorumConfig {
     }
 
     /// Canonical Tier 1 membership contract shared by election and [`QuorumCoordinator`]: the
-    /// config is valid, the group (local replica plus `peers`) fits `MAX_REPLICAS_PER_GROUP`, and
+    /// config is valid, there is room for a single additional replacement endpoint, and
     /// every peer is a distinct, valid, non-local replica whose client speaks for that replica.
     ///
-    /// Each peer entry counts as an independent quorum member, so this must pass before any peer
-    /// reply is counted toward a quorum.
+    /// Only a member identified in the ordered configuration can count toward a quorum.
     pub fn validate_membership(&self, peers: &[QuorumPeer]) -> Result<()> {
         self.validate()?;
-        if 1 + peers.len() > MAX_REPLICAS_PER_GROUP {
+        if peers.len() > MAX_REPLICAS_PER_GROUP {
             return Err(Error::InvalidArgument(
-                "Tier 1 quorum group exceeds MAX_REPLICAS_PER_GROUP".into(),
+                "too many endpoints for a voter set and its replacement".into(),
             ));
         }
         let mut seen = BTreeSet::new();

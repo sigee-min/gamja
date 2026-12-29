@@ -998,14 +998,18 @@ async fn catalog_fixture() {
         None
     );
     drop(pg);
-    PlatformTableClient::from_unified(stack.agent.table_router().unwrap())
-        .ensure_tables(&[
+    let tables = PlatformTableClient::from_unified(stack.agent.table_router().unwrap());
+    tokio::task::spawn_blocking(move || {
+        tables.ensure_tables(&[
             auth_policies_spec(),
             auth_resource_policies_spec(),
             auth_sessions_spec(),
             shield_quarantine_spec(),
         ])
-        .unwrap();
+    })
+    .await
+    .unwrap()
+    .unwrap();
     let (cert, key) = stack.wrong_role_client_pems();
     let pool = AgentPool::direct(
         AgentEndpoint::direct(stack.agent.rpc_addr()),

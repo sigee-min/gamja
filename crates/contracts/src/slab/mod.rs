@@ -12,13 +12,16 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, io::Write};
 
 pub mod acquisition;
+pub mod forward;
 pub mod guard;
+mod identity;
 mod port;
 pub mod publication;
 pub mod release_intent;
 pub mod roots;
 
 pub use guard::{ScopedSlabWrite, StagedExtents};
+pub use identity::*;
 pub use port::*;
 pub use roots::{
     ExtentRootDomain, ExtentRootRegistry, ExtentRootSink, ExtentRootVisitor, TracedExtentRoot,
@@ -30,11 +33,11 @@ pub const MAX_CHUNK_BYTES: u32 = 1024 * 1024;
 /// Maximum logical size of one `64 MiB` slab segment (`u32` offset space).
 pub const SLAB_BYTES: u32 = 64 * 1024 * 1024;
 
-/// Encoded byte length of a non-delta inline [`ExtentPtr`] (`<= 64` bytes).
-pub const PTR_INLINE_BYTES: usize = 61;
+/// Encoded byte length of a non-delta inline [`ExtentPtr`].
+pub const PTR_INLINE_BYTES: usize = 85;
 
 /// Encoded byte length of a `Depth-1` delta [`ExtentPtr`].
-pub const PTR_DELTA_BYTES: usize = 114;
+pub const PTR_DELTA_BYTES: usize = 162;
 
 /// Monotonic slab segment identifier (`0` reserved for `ZERO_EXTENT`).
 #[derive(
@@ -48,7 +51,7 @@ pub struct SlabId(pub u64);
 #[derive(Clone, Copy, Debug)]
 pub struct SlabAppendItem<'a> {
     pub replica: crate::replication::ReplicaId,
-    pub slab_id: SlabId,
+    pub slab_id: SlabRef,
     pub shard_index: u8,
     pub segment_header: &'a [u8],
     pub stripe_header: &'a [u8],
@@ -63,7 +66,7 @@ pub trait SlabShardIo: Send + Sync {
     fn append_stripe(
         &self,
         replica: crate::replication::ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         segment_header: &[u8],
         stripe_header: &[u8],
@@ -90,7 +93,7 @@ pub trait SlabShardIo: Send + Sync {
     fn read_range(
         &self,
         replica: crate::replication::ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         len: usize,
@@ -100,18 +103,10 @@ pub trait SlabShardIo: Send + Sync {
     fn repair_range(
         &self,
         replica: crate::replication::ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         data: &[u8],
-    ) -> Result<()>;
-
-    /// Delete a retired slab shard segment (idempotent).
-    fn delete_shard(
-        &self,
-        replica: crate::replication::ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
     ) -> Result<()>;
 }
 
@@ -270,7 +265,7 @@ impl BaseCodec {
 #[serde(deny_unknown_fields)]
 pub struct BasePtr {
     pub content_id: ContentId,
-    pub slab_id: SlabId,
+    pub slab_id: SlabRef,
     pub byte_offset: u32,
     pub stored_len: u32,
     pub raw_len: u32,
@@ -303,7 +298,7 @@ impl BasePtr {
 }
 
 fn validate_stored_extent(
-    slab_id: SlabId,
+    slab_id: SlabRef,
     byte_offset: u32,
     stored_len: u32,
     raw_len: u32,
@@ -327,14 +322,14 @@ fn validate_stored_extent(
 fn write_extent_fields(
     out: &mut Vec<u8>,
     codec: u8,
-    slab_id: SlabId,
+    slab_id: SlabRef,
     byte_offset: u32,
     stored_len: u32,
     raw_len: u32,
     content_id: ContentId,
 ) {
     out.push(codec);
-    out.extend_from_slice(&slab_id.0.to_be_bytes());
+    out.extend_from_slice(&slab_id.to_bytes());
     out.extend_from_slice(&byte_offset.to_be_bytes());
     out.extend_from_slice(&stored_len.to_be_bytes());
     out.extend_from_slice(&raw_len.to_be_bytes());
@@ -343,10 +338,10 @@ fn write_extent_fields(
 
 fn read_extent_fields(
     reader: &mut BinaryReader<'_>,
-) -> Result<(u8, SlabId, u32, u32, u32, ContentId)> {
+) -> Result<(u8, SlabRef, u32, u32, u32, ContentId)> {
     Ok((
         reader.read_u8()?,
-        SlabId(reader.read_u64_be()?),
+        SlabRef::from_bytes(reader.read_bytes()?)?,
         reader.read_u32_be()?,
         reader.read_u32_be()?,
         reader.read_u32_be()?,
@@ -356,12 +351,12 @@ fn read_extent_fields(
 
 /// Compact content-addressed descriptor stored in metadata B+Trees instead of bulk bytes.
 ///
-/// Non-delta extents (`Zero`, `Raw`, `Zstd`) encode into 61 bytes (`<= 64` bytes).
+/// Non-delta extents (`Zero`, `Raw`, `Zstd`) encode into 85 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtentPtr {
     pub content_id: ContentId,
-    pub slab_id: SlabId,
+    pub slab_id: SlabRef,
     pub byte_offset: u32,
     pub stored_len: u32,
     pub raw_len: u32,
@@ -373,7 +368,7 @@ impl ExtentPtr {
     /// Canonical zero-byte sentinel for empty/all-zero ranges (`0` stored bytes).
     pub const ZERO_EXTENT: Self = Self {
         content_id: ContentId::ZERO,
-        slab_id: SlabId::ZERO,
+        slab_id: SlabRef::ZERO,
         byte_offset: 0,
         stored_len: 0,
         raw_len: 0,
@@ -388,7 +383,7 @@ impl ExtentPtr {
         }
         Self {
             content_id: ContentId::of_zeros(raw_len),
-            slab_id: SlabId::ZERO,
+            slab_id: SlabRef::ZERO,
             byte_offset: 0,
             stored_len: 0,
             raw_len,

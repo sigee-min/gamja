@@ -51,7 +51,7 @@ With `--vector-bench`, `gamja-bench` seeds deterministic corpora (`--seed` contr
 
 ## Interpreting Results
 
-- **Durability barriers**: Write latency includes Blob durable prepare, Metadata immediate commit, and attempted Blob notification. A durable commit whose notification fails is counted separately as `committed_deferred`. Native writes execute full COW root/witness flush barriers (`GAMJA_TEST_FAST_SYNC` is rejected in release builds).
+- **Durability barriers** include body preparation and the storage decision that publishes metadata and its immutable references. Native writes execute full COW root/witness flush barriers (`GAMJA_TEST_FAST_SYNC` is rejected in release builds).
 - **Quantiles**: `p50`/`p95`/`p99`/`p99.9` use exact nearest rank `ceil(p*n)` across **all attempted operations**, including failures. Samples are capped at two ops per iteration (at most 1.6 MB of `u64` capacity).
 - **Throughput and caches**: API IOPS count successful API calls, not physical NVMe IOPS. OS/device caches are not evicted between open and reopen phases.
 - **Memory**: Linux reads `/proc/self/status` `VmRSS` and `VmHWM` (`kB * 1024`); macOS samples `ps -o rss= -p PID` (`KiB * 1024`, omitting compressed pages) and reports OS peak as `null`. Store `requested-memory` counters are separate from process RSS.

@@ -3,11 +3,11 @@
 
 use super::format::SlabDescribePayload;
 use contracts::{
-    replication::ReplicaId,
-    slab::{SlabId, SlabShardIo},
+    replication::{Disks, ReplicaId},
+    slab::{SlabRef, SlabShardIo},
 };
 use model::Result;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 pub use contracts::slab::SlabAppendItem as ShardAppendItem;
 
@@ -15,7 +15,7 @@ pub use contracts::slab::SlabAppendItem as ShardAppendItem;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalSlabShard {
     pub replica: ReplicaId,
-    pub slab_id: SlabId,
+    pub slab_id: SlabRef,
     pub shard_index: u8,
     pub path: PathBuf,
     pub size_bytes: u64,
@@ -26,12 +26,28 @@ pub struct LocalSlabShard {
 /// Implemented locally by [`super::BlockTransport`] over Region 4 `BlockSlabRegion`s and
 /// adaptable to `transport::DirectPeerPool` in cluster agents.
 pub trait ShardTransport: SlabShardIo {
+    /// Bind local writes to the same projected allocation state as retirement.
+    fn bind_allocations(&self, _cas: std::sync::Arc<super::CasIndex>) {}
+
+    /// Drop a fragment on a disk of this node. No message asks another node to.
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<()>;
+
+    /// The members' disks as the ordered membership lists them: a disk of a
+    /// member is reached at that member's address.
+    fn name_disks(&self, _disks: &BTreeMap<ReplicaId, Disks>) {}
+
+    /// Whether `replica` names a disk of this node.
+    fn is_local_disk(&self, replica: ReplicaId) -> bool {
+        let _ = replica;
+        false
+    }
+
     /// Reconstruct `SlabLoc` + committed stripe offsets directly from shard segments
     /// held by `replica` for cold `StripeDir` failover recovery (`SF-27`).
     fn describe_slab(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
     ) -> Result<Option<SlabDescribePayload>> {
         let _ = (replica, slab_id);
         Ok(None)

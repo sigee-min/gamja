@@ -126,12 +126,16 @@ impl TableEngine {
             }
         }
         wtx.bind_manifest_pins()?;
+        wtx.retire_descriptors()?;
         let retire = ctx.kind != WriteOpKind::DeleteTable
             && wtx.staged_table_ops().any(|(key, put)| {
                 put && contracts::slab::release_intent::manifest_release_suffix(key).is_some()
             });
         if !wtx.pending_slab_releases.is_empty() || wtx.manifest.is_some() {
             wtx.staged_extents.open()?;
+        }
+        if !wtx.pending_slab_releases.is_empty() && wtx.has_replicated_acquisitions() {
+            return Err(Error::conflict("release requires an acquisition token"));
         }
         let barrier = self.publication_barrier();
         let exclusive = matches!(
@@ -191,11 +195,7 @@ impl TableEngine {
                 }
                 if write.has_references() {
                     return write
-                        .publish(
-                            &encoded,
-                            &mut wtx.staged_extents.groups,
-                            &mut wtx.pending_slab_releases,
-                        )
+                        .publish(&encoded, &mut wtx.staged_extents.groups)
                         .map(|_| ());
                 }
                 write.abandon()?;
@@ -206,13 +206,9 @@ impl TableEngine {
                     table_id.0,
                     contracts::slab::acquisition::TableBatch::Owner(&encoded),
                     deadline,
-                    &wtx.pending_slab_releases,
                     imports,
                 )? {
-                    Some(_) => {
-                        wtx.pending_slab_releases.clear();
-                        Ok(())
-                    }
+                    Some(_) => Ok(()),
                     None if deadline.is_some() => Err(contracts::table::TableConflict::Condition(
                         contracts::table::ConditionCheck::TxConditionCheck,
                     )

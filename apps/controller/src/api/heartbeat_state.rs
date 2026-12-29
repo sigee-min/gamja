@@ -1,12 +1,11 @@
-use crate::store::{PrimaryClaimOutcome, ReplicaTermPolicy};
+use crate::store::ReplicaTermPolicy;
 use contracts::{
     agent::{AgentStatus, MaintenanceKind, NodeState},
     controller::{
         AgentRecord, DiskInventoryRecord, HeartbeatItem, NodeDescriptor, ReplicaGroupRecord,
     },
     replication::{
-        AuthorityTerm, AutoSealStats, OrphanShardGcStats, ReplicaGroupId, ReplicaId, ReplicaRole,
-        ReplicationStatus,
+        AuthorityTerm, AutoSealStats, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus,
     },
 };
 
@@ -31,7 +30,7 @@ pub(super) fn build_agent_status(
         stripe_manifests: 0,
         last_reconcile: item.reconcile_report.clone(),
         auto_seal: AutoSealStats::default(),
-        orphan_gc: OrphanShardGcStats::default(),
+        left_behind_shards: 0,
     });
     let (mut disk, mut memory, mut activity) =
         existing_status.map_or_else(Default::default, |s| (s.disk, s.memory, s.activity));
@@ -87,17 +86,10 @@ pub(super) fn resolve_effective_state(
     desired_state: Option<NodeState>,
     status: &AgentStatus,
     existing_group: Option<&ReplicaGroupRecord>,
-    leader_is_follower: bool,
 ) -> NodeState {
-    if let Some(grp) = existing_group
-        && ReplicaTermPolicy::evaluate_primary_claim(
-            grp,
-            status.replica_id,
-            status.role,
-            status.last_term,
-            leader_is_follower,
-        ) == PrimaryClaimOutcome::FenceStaleOrRoguePrimary
-    {
+    if existing_group.is_some_and(|g| {
+        ReplicaTermPolicy::superseded(g, status.replica_id, status.role, status.last_term)
+    }) {
         return NodeState::Fenced;
     }
     match (desired_state, status.node_state) {
@@ -118,27 +110,6 @@ pub(super) fn resolve_effective_state(
         (Some(NodeState::Degraded), NodeState::Active) => NodeState::Active,
         (Some(prev), _) => prev,
         (None, reported) => reported,
-    }
-}
-
-pub(super) fn group_requires_upsert(
-    existing_group: Option<&ReplicaGroupRecord>,
-    status: &AgentStatus,
-    leader_is_follower: bool,
-) -> bool {
-    match (status.group_id, existing_group) {
-        (Some(_), None) => status.role == ReplicaRole::Primary,
-        (Some(_), Some(grp)) if status.role != ReplicaRole::Standalone => {
-            !grp.members.contains(&status.replica_id)
-                || ReplicaTermPolicy::evaluate_primary_claim(
-                    grp,
-                    status.replica_id,
-                    status.role,
-                    status.last_term,
-                    leader_is_follower,
-                ) == PrimaryClaimOutcome::PromoteEqualTermHandoff
-        }
-        _ => false,
     }
 }
 

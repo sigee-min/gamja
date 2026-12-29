@@ -110,7 +110,9 @@ impl Reader {
         };
         if opts.bypass_cache {
             self.cache.record_bypass();
-        } else if let Some(cached) = self.cache.get(ptr.content_id) {
+        } else if self.cas.entry_ptr(ptr.content_id) == Some(self.cas.forwards.read().resolve(*ptr))
+            && let Some(cached) = self.cache.get(ptr.content_id)
+        {
             if cached.len() == ptr.raw_len as usize {
                 return Ok(cached);
             }
@@ -122,35 +124,32 @@ impl Reader {
     }
 
     fn get_uncached(&self, ptr: &ExtentPtr, opts: ReadOpts) -> Result<Bytes> {
-        let mut active_ptr = *ptr;
-        let record = match self
-            .directory
-            .lookup_stripe(active_ptr.slab_id, active_ptr.byte_offset)
-        {
+        let place = self.cas.forwards.read().resolve(*ptr);
+        self.read_at(&place, opts).or_else(|err| {
+            // A move decided during this read leaves the old place empty.
+            let moved = self.cas.forwards.read().resolve(*ptr);
+            if moved == place {
+                return Err(err);
+            }
+            self.read_at(&moved, opts)
+        })
+    }
+
+    fn read_at(&self, active_ptr: &ExtentPtr, opts: ReadOpts) -> Result<Bytes> {
+        let mut pins = self.cas.slab_write_pins();
+        pins.pin(active_ptr.slab_id)?;
+        if let Some(base) = active_ptr.delta_base {
+            pins.pin(base.slab_id)?;
+        }
+        let lookup = || {
+            self.directory
+                .lookup_stripe(active_ptr.slab_id, active_ptr.byte_offset)
+        };
+        let mut record = match lookup() {
             Ok(rec) => rec,
-            Err(Error::NotFound) => {
-                // Profile-bound slabs are isolated from shared ContentId dedup and must NEVER
-                // silently reroute to another slab/profile holding the same plaintext hash.
-                if self.cas.is_profile_slab(active_ptr.slab_id) {
-                    return Err(Error::NotFound);
-                }
-                if let Some(relocated) = self.cas.lookup_live_ptr(active_ptr.content_id) {
-                    active_ptr = relocated;
-                    if let Ok(rec) = self
-                        .directory
-                        .lookup_stripe(active_ptr.slab_id, active_ptr.byte_offset)
-                    {
-                        rec
-                    } else {
-                        self.discover_slab_directory(active_ptr.slab_id)?;
-                        self.directory
-                            .lookup_stripe(active_ptr.slab_id, active_ptr.byte_offset)?
-                    }
-                } else {
-                    self.discover_slab_directory(active_ptr.slab_id)?;
-                    self.directory
-                        .lookup_stripe(active_ptr.slab_id, active_ptr.byte_offset)?
-                }
+            Err(Error::NotFound) if !self.cas.is_profile_slab(active_ptr.slab_id) => {
+                self.discover_slab_directory(active_ptr.slab_id)?;
+                lookup()?
             }
             Err(err) => return Err(err),
         };
@@ -159,7 +158,11 @@ impl Reader {
         let raw_base;
         let delta_dict = match active_ptr.delta_base {
             Some(base) => {
-                if let Some(entry) = self.delta_index.get_base(base.content_id) {
+                if let Some(entry) = self
+                    .delta_index
+                    .get_base(base.content_id)
+                    .filter(|entry| entry.ptr == base)
+                {
                     cached_base = Some(entry);
                     cached_base
                         .as_ref()
@@ -173,12 +176,26 @@ impl Reader {
         };
 
         let mut failed_systematic = Vec::new();
-        let out = match self.try_direct_systematic(
-            &active_ptr,
+        let mut direct = self.try_direct_systematic(
+            active_ptr,
             &record,
             delta_dict.as_ref(),
             &mut failed_systematic,
-        ) {
+        );
+        // The named disk may be gone: ask who holds the slab now.
+        if direct.is_err() && self.rename_holders(active_ptr.slab_id) {
+            record = self
+                .directory
+                .lookup_stripe(active_ptr.slab_id, active_ptr.byte_offset)?;
+            failed_systematic.clear();
+            direct = self.try_direct_systematic(
+                active_ptr,
+                &record,
+                delta_dict.as_ref(),
+                &mut failed_systematic,
+            );
+        }
+        let out = match direct {
             Ok(bytes) => {
                 self.stats.direct_1hop_reads.fetch_add(1, Ordering::Relaxed);
                 bytes
@@ -189,7 +206,7 @@ impl Reader {
                 }
                 let recovered = self
                     .reconstruct_and_decode(
-                        &active_ptr,
+                        active_ptr,
                         &record,
                         delta_dict.as_ref(),
                         &failed_systematic,
@@ -201,7 +218,7 @@ impl Reader {
         };
 
         if !opts.bypass_cache {
-            self.cache.insert(ptr.content_id, out.clone());
+            self.cache.insert(active_ptr.content_id, out.clone());
         }
         Ok(out)
     }
@@ -227,7 +244,10 @@ impl Reader {
             let eff_bypass = opts.bypass_cache || self.cas.is_profile_slab(ptr.slab_id);
             if eff_bypass {
                 self.cache.record_bypass();
-            } else if let Some(cached) = self.cache.get(ptr.content_id) {
+            } else if self.cas.entry_ptr(ptr.content_id)
+                == Some(self.cas.forwards.read().resolve(*ptr))
+                && let Some(cached) = self.cache.get(ptr.content_id)
+            {
                 if cached.len() == ptr.raw_len as usize {
                     out[idx] = Some(cached);
                     continue;

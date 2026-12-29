@@ -25,8 +25,11 @@ pub use shared_approval::SharedPool;
 
 pub type Files = filesystem::FileSystem<MetadataStore, NativeBlob>;
 pub type Objects = crate::storage::Storage<Arc<MetadataStore>, Arc<NativeBlob>>;
-pub(crate) type FilesApprovalFactory =
-    Arc<dyn Fn(DatasetId) -> Arc<dyn filesystem::FilesApproval> + Send + Sync>;
+pub(crate) type FilesApprovalFactory = Arc<
+    dyn Fn(DatasetId, &mut volume::kv::Database) -> Arc<dyn filesystem::FilesApproval>
+        + Send
+        + Sync,
+>;
 
 pub(crate) fn checkpoint_batch_limit(store: &Store) -> usize {
     16usize
@@ -187,7 +190,6 @@ pub struct Pool {
     pub(super) protocol_service: Arc<dyn contracts::ObjectService>,
     pub(super) files: ShardedWeakRegistry<DatasetId, Files>,
     pub(super) files_approval: CachePadded<ArcSwapOption<FilesApprovalFactory>>,
-    pub(super) publication_retry: crate::storage::PublicationRetry,
 }
 
 impl Pool {

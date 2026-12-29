@@ -11,7 +11,6 @@ use backend::Backend;
 use bench::memory;
 use metrics::{Row, Series};
 use model::{DatasetId, OperationId, UploadRequest};
-use pool::Finalization;
 use serde::Serialize;
 use std::{
     fs::{self, OpenOptions},
@@ -196,7 +195,6 @@ fn run(args: &settings::Args) -> Result<Report> {
     let mut whole = Series::new(args.settings.iterations.div_ceil(2));
     let mut ranges = Series::new(args.settings.iterations / 2);
     let mut errors = 0;
-    let mut deferred = 0;
     let mut attempted_iterations = 0;
     let mut completed_iterations = 0;
     let mut last_success = None;
@@ -217,14 +215,7 @@ fn run(args: &settings::Args) -> Result<Report> {
         let result = storage.upload(&request, &mut input);
         let duration = nanos(start);
         match result {
-            Ok(outcome) => {
-                let (status, warning) = match outcome.finalization {
-                    Finalization::Applied => ("ok", None),
-                    Finalization::Deferred(error) => {
-                        deferred += 1;
-                        ("committed_deferred", Some(error.to_string()))
-                    }
-                };
+            Ok(_) => {
                 put.push(duration, args.settings.object_bytes, true);
                 raw_row(
                     &mut raw,
@@ -234,8 +225,8 @@ fn run(args: &settings::Args) -> Result<Report> {
                         key: &key,
                         duration_ns: duration,
                         bytes: args.settings.object_bytes,
-                        status,
-                        error: warning,
+                        status: "ok",
+                        error: None,
                     },
                 )?;
                 last_success = Some((iteration, group));
@@ -384,7 +375,7 @@ fn run(args: &settings::Args) -> Result<Report> {
         architecture: std::env::consts::ARCH,
         started_unix_seconds,
         settings: args.settings.clone(),
-        sync_semantics: "Blob durable prepare + Metadata Immediate commit + Blob notification attempt; deferred notifications reported separately",
+        sync_semantics: "Durable body preparation and atomic metadata publication",
         load_model: "single-worker closed-loop; no arrival-rate model or warmup; growing namespace",
         latency_population: "all attempted operations, including failures; reopen verification is a separate phase",
         quantile_method: "exact nearest rank ceil(p*n); nanoseconds; empty populations are null",
@@ -400,7 +391,7 @@ fn run(args: &settings::Args) -> Result<Report> {
         attempted_operations,
         completed_operations,
         errors,
-        deferred_finalizations: deferred,
+        deferred_finalizations: 0,
         completed_api_ops_per_second: if seconds > 0.0 {
             completed_operations as f64 / seconds
         } else {

@@ -362,6 +362,15 @@ impl Harness {
         seed_cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("GwS3-Test-Admin-1234!".into()));
         let seed_auth = auth::Authority::new(platform, seed_cfg).await?;
+        seed_auth.authz_store().upsert_namespace(
+            &auth::authz::ActorAuthority::root(),
+            auth::authz::UpsertNamespaceInput {
+                namespace: "root".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
         seed(&seed_auth)?;
         let (ak, sk) = create_test_sa(
             &seed_auth,

@@ -38,7 +38,7 @@ mod scale;
 fn ac1_table_branch_merge_updates_every_gsi_emits_100_cdc_inserts_and_vector_query_finds_merged_embeddings()
 -> Result<()> {
     let tid = TableId(501);
-    let (_dir, _owner, rt, schema) = fixtures::open_gsi_table("ac1.img", tid.0, "docs_ac1")?;
+    let (_dir, _workers, rt, schema) = fixtures::open_gsi_table("ac1.img", tid.0, "docs_ac1")?;
 
     let br_id = BranchId::parse("feat/insert-100")?;
     create_table_branch(&rt, &br_id, "docs_ac1", None)?;
@@ -107,7 +107,7 @@ fn ac1_table_branch_merge_updates_every_gsi_emits_100_cdc_inserts_and_vector_que
 #[test]
 fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<()> {
     let tid = TableId(503);
-    let (_dir, _owner, rt, _schema) = fixtures::open_gsi_table("ac3.img", tid.0, "orders_ac3")?;
+    let (_dir, _workers, rt, _schema) = fixtures::open_gsi_table("ac3.img", tid.0, "orders_ac3")?;
     let bs = rt.branch_store();
     let tag = |pk| observations::get_row_tag(&rt, tid, pk);
 
@@ -185,21 +185,19 @@ fn table_merge_restart_after_mid_page_and_last_effect_keeps_exact_cdc_and_source
 #[test]
 fn table_merge_checkpoint_and_cdc_and_bucket_receipts_survive_primary_loss_and_follower_restart()
 -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (primary, follower, mut f_cfg) = recovery::start_replicated_pair(&dir)?;
-    let (dataset, expected, previous) = recovery::replicate_bucket_prefix(&primary)?;
+    let mut pair = crate::replicated_pair::K4ReplicatedAgentPair::start("merge", 27)?;
+    let (primary, follower) = (pair.primary(), pair.follower());
+    let (dataset, expected, previous) = recovery::replicate_bucket_prefix(primary)?;
     recovery::verify_bucket_prefix(&follower.microstore_router(), dataset, &expected, &previous)?;
-    let (tid, id, req, shard_id) = recovery::stage_replicated_table_merge(&primary)?;
+    let (tid, id, req, shard_id) = recovery::stage_replicated_table_merge(primary)?;
     recovery::assert_replicated_merge_pending(
         &follower.microstore_router(),
         shard_id,
         &id,
         "replicated-merge-id",
     )?;
-    primary.shutdown()?;
-    follower.shutdown()?;
-    f_cfg.network.rpc_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let restarted = AgentNode::start(f_cfg)?;
+    pair.failover_restart_follower()?;
+    let restarted = pair.follower();
     let stores = restarted.microstore_router();
     recovery::verify_bucket_prefix(&stores, dataset, &expected, &previous)?;
     recovery::assert_replicated_merge_pending(&stores, shard_id, &id, "replicated-merge-id")?;
@@ -213,7 +211,7 @@ fn table_merge_checkpoint_and_cdc_and_bucket_receipts_survive_primary_loss_and_f
         "follower may not execute a pending merge"
     );
     drop((rt, tables, stores));
-    restarted.shutdown()
+    pair.shutdown()
 }
 
 #[test]

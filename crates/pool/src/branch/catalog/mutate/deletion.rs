@@ -170,7 +170,24 @@ impl BranchStore {
             guards.push(KvGuard::Equal(&stamp_key, &before));
             ops.push(KvOp::Put(&stamp_key, &after));
         }
-        self.commit_catalog_changes(&[], &guards, &ops)
+        let owner_key = [
+            crate::quota_ilm::publication::BRANCH_OWNER,
+            branch_ref.branch_id.as_bytes(),
+        ]
+        .concat();
+        let retained = self
+            .store
+            .publication_policy()
+            .map(|policy| policy.release(&self.store, &owner_key))
+            .transpose()?
+            .flatten()
+            .unwrap_or_default();
+        if !retained.record.is_empty() {
+            guards.push(KvGuard::Equal(&owner_key, &retained.record));
+            ops.push(KvOp::Delete(&owner_key));
+        }
+        let result = self.commit_catalog_changes(&[], &guards, &ops);
+        retained.decided(result.map(|()| true)).map(drop)
     }
 
     /// Resume and finalize any branch deletions that were durably fenced (`BranchStatus::Deleted`)

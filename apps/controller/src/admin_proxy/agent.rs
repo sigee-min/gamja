@@ -3,12 +3,12 @@
 use super::AdminOpMeta;
 use crate::{
     consensus::{ConsensusEngine, ProposeError},
-    store::{AgentRoleUpdate, ApplyOutcome, ControllerCommand},
+    store::{ApplyOutcome, ControllerCommand},
 };
 use contracts::{
     agent::{AgentAdmin, NodeState, PromotePeer, PromoteTermRequest},
     controller::{AdminOpKind, AdminOpReply, AuditEntry, ReplicaGroupRecord},
-    replication::{ReplicaId, ReplicaRole},
+    replication::ReplicaId,
 };
 use model::{Error, Result};
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
@@ -141,6 +141,15 @@ pub(super) fn handle_promote_term(
 ) -> std::result::Result<AdminOpReply, ProposeError> {
     let (target_replica, rpc_addr) = resolve_agent(consensus, target_node_id)?;
     let existing_group = consensus.store().find_replica_group(request.group)?;
+    if let Some(group) = &existing_group
+        && (!group.members.contains(&target_replica)
+            || request
+                .peers
+                .iter()
+                .any(|p| !group.members.contains(&p.replica)))
+    {
+        return Err(Error::conflict("promotion cannot change membership").into());
+    }
     populate_promote_peers(
         consensus,
         target_replica,
@@ -149,80 +158,38 @@ pub(super) fn handle_promote_term(
     )?;
 
     let client = build_agent_client(consensus, rpc_addr)?;
-    let (ok, outcome_label, detail, payload_json, group_update, agent_updates) =
-        match client.promote_term(request.clone()) {
-            Ok(reply) => {
-                let mut members = existing_group
-                    .as_ref()
-                    .map(|g| g.members.clone())
-                    .unwrap_or_default();
-                if !members.contains(&reply.leader) {
-                    members.push(reply.leader);
-                }
-                for peer in &request.peers {
-                    if !members.contains(&peer.replica) {
-                        members.push(peer.replica);
-                    }
-                }
-                members.sort();
-                let group = ReplicaGroupRecord {
-                    group_id: request.group,
-                    leader_replica: reply.leader,
-                    term: reply.term,
-                    members: members.clone(),
-                    erasure: existing_group.as_ref().and_then(|g| g.erasure),
-                    last_promotion_ms: meta.now_ms,
-                    sub_quorum_fail_closed: false,
-                };
-                let mut updates = Vec::with_capacity(members.len());
-                updates.push(AgentRoleUpdate {
-                    replica_id: reply.leader,
-                    role: ReplicaRole::Primary,
-                    node_state: Some(NodeState::Active),
-                    term: Some(reply.term),
-                    durable_order: Some(reply.durable_order),
-                    heartbeat_ms: Some(meta.now_ms),
-                });
-                for member_id in members {
-                    if member_id != reply.leader {
-                        updates.push(AgentRoleUpdate {
-                            replica_id: member_id,
-                            role: ReplicaRole::Follower,
-                            node_state: None,
-                            term: None,
-                            durable_order: None,
-                            heartbeat_ms: None,
-                        });
-                    }
-                }
-                (
-                    true,
-                    "ok".to_owned(),
-                    format!(
-                        "promoted leader={} term={} durable_order={}",
-                        reply.leader, reply.term, reply.durable_order
-                    ),
-                    serde_json::to_string(&reply).ok(),
-                    Some(group),
-                    updates,
+    let (ok, outcome_label, detail, payload_json) = match client.promote_term(request.clone()) {
+        Ok(reply) => {
+            if reply.leader != target_replica
+                || reply.durable_order < request.min_required_order
+                || existing_group.as_ref().is_some_and(|g| {
+                    reply.term < g.term
+                        || (reply.term == g.term && reply.leader != g.leader_replica)
+                })
+            {
+                return Err(Error::outcome_unknown(
+                    "promotion reply differs from confirmed target",
                 )
+                .into());
             }
-            Err(err) => (
-                false,
-                "failed".to_owned(),
-                err.to_string(),
-                None,
-                None,
-                Vec::new(),
-            ),
-        };
+            (
+                true,
+                "ok".to_owned(),
+                format!(
+                    "promoted leader={} term={} durable_order={}",
+                    reply.leader, reply.term, reply.durable_order
+                ),
+                serde_json::to_string(&reply).ok(),
+            )
+        }
+        Err(err) => (false, "failed".to_owned(), err.to_string(), None),
+    };
     let audit = meta.audit(outcome_label.clone(), detail.clone());
     let entry = record_after_effect(
         consensus,
-        ControllerCommand::CommitFailoverUpdate {
-            group_update: group_update.map(Box::new),
-            agent_updates,
-            audit: Some(Box::new(audit)),
+        ControllerCommand::AdminAuditAndState {
+            audit: Box::new(audit),
+            agent_state_update: None,
         },
         "PromoteTerm",
     )?;
@@ -242,7 +209,7 @@ fn populate_promote_peers(
     existing_group: Option<&ReplicaGroupRecord>,
     request: &mut PromoteTermRequest,
 ) -> Result<()> {
-    if request.force_subquorum || !request.peers.is_empty() {
+    if !request.peers.is_empty() {
         return Ok(());
     }
     let Some(grp) = existing_group else {
@@ -281,7 +248,6 @@ fn dispatch_agent_admin_rpc(
         ControllerCommand::AdminAuditAndState {
             audit: Box::new(audit),
             agent_state_update: outcome.agent_state_update,
-            group_update: None,
         },
         "AdminAuditAndState",
     )?;

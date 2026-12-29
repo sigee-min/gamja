@@ -58,14 +58,6 @@ fn decode_u64_counter(bytes: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(raw))
 }
 
-fn apply_delta(current: u64, delta: i64) -> u64 {
-    if delta >= 0 {
-        current.saturating_add(delta as u64)
-    } else {
-        current.saturating_sub(delta.unsigned_abs())
-    }
-}
-
 /// Validate an existing counter and consume injected faults before journal publication.
 pub fn check_guarded_u64_delta_preflight(
     store: &crate::Store,
@@ -82,8 +74,106 @@ pub fn check_guarded_u64_delta_preflight(
     Ok(())
 }
 
+/// The same admission applies before journal append and direct conditional KV commit.
+pub trait PublicationPolicy: Send + Sync {
+    fn retain(&self, store: [u8; 16], datasets: &[(model::DatasetId, u64)]) -> Result<Retained>;
+    fn release(&self, store: &crate::Store, key: &[u8]) -> Result<Option<Retained>>;
+    fn enroll(
+        &self,
+        store: [u8; 16],
+        image: contracts::storage::Replacement,
+    ) -> Result<Option<Box<dyn crate::CommitGuard>>>;
+}
+
+#[derive(Default)]
+pub struct Retained {
+    pub record: Vec<u8>,
+    pub holds: Vec<Box<dyn crate::CommitGuard>>,
+}
+impl Retained {
+    pub fn decided(self, result: Result<bool>) -> Result<bool> {
+        for mut hold in self.holds {
+            match result {
+                Ok(true) => hold.disarm(),
+                Err(Error::OutcomeUnknown(_)) => hold.indeterminate(),
+                _ => (),
+            }
+        }
+        result
+    }
+}
+
+impl crate::Store {
+    pub fn publication_policy(&self) -> Option<&dyn PublicationPolicy> {
+        self.inner.admission_policy.get().map(AsRef::as_ref)
+    }
+
+    pub fn attach_publication_policy(
+        &self,
+        policy: std::sync::Arc<dyn PublicationPolicy>,
+    ) -> Result<()> {
+        self.inner
+            .admission_policy
+            .set(policy)
+            .map_err(|_| Error::conflict("storage policy already installed"))
+    }
+
+    pub fn enroll_replacement(
+        &self,
+        image: contracts::storage::Replacement,
+    ) -> Result<Option<Box<dyn crate::CommitGuard>>> {
+        match self.inner.admission_policy.get() {
+            Some(policy) => policy.enroll(self.id(), image),
+            None => Ok(None),
+        }
+    }
+}
+
+impl contracts::storage::Transaction for super::WriteTransaction<'_> {
+    fn participant(&self) -> Result<[u8; 16]> {
+        self.with_raw_kv(|raw| Ok(raw.store_id()))
+    }
+    fn read_guarded(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.with_raw_kv(|raw| {
+            let prior = raw.get(key)?;
+            match &prior {
+                Some(value) => raw.assert_eq(key, value.as_slice())?,
+                None => raw.assert_absent(key)?,
+            }
+            Ok(prior.map(|value| value.as_slice().to_vec()))
+        })
+    }
+    fn replace_guarded(
+        &self,
+        key: &[u8],
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+    ) -> Result<()> {
+        self.with_raw_kv(|raw| {
+            match before {
+                Some(value) => raw.assert_eq(key, value)?,
+                None => raw.assert_absent(key)?,
+            }
+            match after {
+                Some(value) => raw.put(key, value),
+                None => raw.delete(key),
+            }
+        })
+    }
+    /// Apply the logical replacement to the same guarded image as its data.
+    fn replace_usage(&self, dataset: model::DatasetId, previous: u64, next: u64) -> Result<()> {
+        if dataset == model::DatasetId::SYSTEM {
+            return Ok(());
+        }
+        let change = contracts::storage::Replacement::new(dataset, 0, previous, next)?;
+        self.guard_replacement(change)?;
+        let key = contracts::storage::quota_dataset_bytes_key(dataset);
+        self.with_raw_kv(|raw| stage_guarded_u64_delta(raw, &key, change.delta()).map(drop))
+    }
+}
+
 /// Stage a CAS-guarded `u64` big-endian counter delta inside the same KV transaction.
-pub fn stage_guarded_u64_delta(raw: &mut dyn RawKv, key: &[u8], delta: i64) -> Result<Option<u64>> {
+fn stage_guarded_u64_delta(raw: &mut dyn RawKv, key: &[u8], delta: i64) -> Result<Option<u64>> {
     if delta == 0 {
         return Ok(None);
     }
@@ -99,7 +189,13 @@ pub fn stage_guarded_u64_delta(raw: &mut dyn RawKv, key: &[u8], delta: i64) -> R
             0
         }
     };
-    let new_value = apply_delta(current, delta);
-    raw.put(key, &new_value.to_be_bytes())?;
+    let new_value = current
+        .checked_add_signed(delta)
+        .ok_or_else(|| Error::corruption("guarded counter outside u64 range"))?;
+    if new_value == 0 {
+        raw.delete(key)?;
+    } else {
+        raw.put(key, &new_value.to_be_bytes())?;
+    }
     Ok(Some(new_value))
 }

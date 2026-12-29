@@ -939,3 +939,95 @@ async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expi
     server.shutdown().unwrap();
     auth.quiesce(Duration::from_secs(2)).await.unwrap();
 }
+
+#[test]
+fn namespace_lifetime() -> model::Result<()> {
+    use auth::authz::{AuthzStore, UpsertNamespaceInput};
+    use contracts::{
+        containers::{Create, Kind},
+        ownership::{Claims, ContainerClaim, Settlement},
+    };
+    let tables = mem_tables();
+    let open = || AuthzStore::new(tables.clone(), Default::default());
+    let (a, b) = (open()?, open()?);
+    let root = ActorAuthority::root();
+    let ns = "tenant";
+    let create = || {
+        a.upsert_namespace(
+            &root,
+            serde_json::from_value::<UpsertNamespaceInput>(json!({"namespace":ns})).unwrap(),
+        )
+    };
+    let (_, first) = create()?;
+    let (_, epoch) = create()?;
+    assert_eq!(b.namespace_incarnation(ns)?, first);
+    let req = |kind: Kind| {
+        serde_json::from_value::<Create>(json!({"kind":kind,"name":"example"})).unwrap()
+    };
+    let reserve = |store: &AuthzStore, kind| store.reserve_container(ns, epoch, req(kind));
+    assert!(a.reserve_container(ns, first, req(Kind::Bucket)).is_err());
+    let (x, y) = std::thread::scope(|s| {
+        let x = s.spawn(|| reserve(&a, Kind::Bucket));
+        let y = reserve(&b, Kind::Share);
+        (x.join().unwrap(), y)
+    });
+    let (x, y) = (x?, y?);
+    assert_eq!(reserve(&open()?, Kind::Bucket)?, x);
+    assert_eq!(a.container_count(ns)?, 2);
+    assert!(b.delete_namespace(&root, ns).is_err());
+    let claims = Claims::open(&tables)?;
+    let bind = |c: &ContainerClaim, home| {
+        let mut r = c.request.clone();
+        r.creation_token = Some(c.token());
+        claims.bind(&r, [home; 16])
+    };
+    let x = bind(&x, 1)?;
+    let y = bind(&y, 2)?;
+    assert!(bind(&x, 2).is_err());
+    struct Aborted;
+    impl Settlement for Aborted {
+        fn deleting(&self, _: &ContainerClaim) -> model::Result<bool> {
+            Ok(false)
+        }
+        fn settled(&self, _: &ContainerClaim) -> model::Result<bool> {
+            Ok(true)
+        }
+    }
+    for c in [&x, &x, &y] {
+        claims.release(c, &Aborted)?;
+    }
+    assert!(claims.verify_claim(&x).is_err());
+    let mut request = req(Kind::Bucket);
+    request.creation_token = a.reserve_bucket_owner("example", ns, None)?.creation_token;
+    let (deleted, acquired) = std::thread::scope(|scope| {
+        let delete = scope.spawn(|| a.delete_namespace(&root, ns));
+        let acquire = reserve(&b, Kind::Share);
+        (delete.join().unwrap(), acquire)
+    });
+    assert_ne!(deleted.is_ok(), acquired.is_ok());
+    if let Ok(c) = acquired {
+        assert_ne!(c.token(), y.token());
+        claims.release(&bind(&c, 2)?, &Aborted)?;
+        a.delete_namespace(&root, ns)?;
+    }
+    assert!(create()?.1 > first);
+    assert!(reserve(&b, Kind::Bucket).is_err());
+    let bind_s3 = |r: &Create| Claims::open(&tables)?.bind_bucket(r, [1; 16]);
+    assert!(bind_s3(&request).is_err());
+    let reserve_at = |now| a.reserve_bucket_owner_at("example", ns, None, now, 30_000);
+    let now = model::time::now_ms() + 60_000;
+    request.creation_token = reserve_at(now)?.creation_token;
+    let mut next = request.clone();
+    next.creation_token = reserve_at(now + 30_001)?.creation_token;
+    assert_ne!(request.creation_token, next.creation_token);
+    assert!(bind_s3(&request).is_err());
+    let claim = bind_s3(&next)?;
+    assert_eq!(bind_s3(&next)?, claim);
+    assert!(reserve_at(now + 60_002).is_err());
+    assert_eq!(open()?.container_count(ns)?, 1);
+    assert!(a.delete_namespace(&root, ns).is_err());
+    claims.release(&claim, &Aborted)?;
+    assert!(bind_s3(&next).is_err());
+    assert_eq!(a.container_count(ns)?, 0);
+    Ok(())
+}

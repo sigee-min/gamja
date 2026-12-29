@@ -19,7 +19,7 @@ use super::{
 };
 use contracts::{
     ops::StorageProfile,
-    slab::{Codec, ContentId, ExtentPtr, MAX_CHUNK_BYTES, SlabId},
+    slab::{Codec, ContentId, ExtentPtr, MAX_CHUNK_BYTES, SlabId, SlabRef},
 };
 use model::{ChunkId, Error, Result, cdc::Sketch};
 use parking_lot::Mutex;
@@ -29,10 +29,10 @@ use std::{
 };
 
 struct ProfileWriteState {
-    slab_id: SlabId,
+    slab_id: SlabRef,
     plan: Arc<PlacementPlan>,
     packer: StripePacker,
-    written_placements: Vec<(SlabId, Arc<PlacementPlan>)>,
+    written_placements: Vec<(SlabRef, Arc<PlacementPlan>)>,
     fail_after_verify: bool,
 }
 
@@ -51,8 +51,8 @@ impl ProfileWriteScope {
         &self.profile
     }
 
-    /// Pre-allocated initial [`SlabId`] verified against live cluster inventory.
-    pub fn initial_slab_id(&self) -> SlabId {
+    /// Pre-allocated initial [`SlabRef`] verified against live cluster inventory.
+    pub fn initial_slab_id(&self) -> SlabRef {
         self.state.lock().slab_id
     }
 
@@ -61,8 +61,8 @@ impl ProfileWriteScope {
         Arc::clone(&self.state.lock().plan)
     }
 
-    /// Every [`SlabId`] that actually received a committed stripe during this scope.
-    pub fn written_slab_ids(&self) -> Vec<SlabId> {
+    /// Every [`SlabRef`] that actually received a committed stripe during this scope.
+    pub fn written_slab_ids(&self) -> Vec<SlabRef> {
         self.state
             .lock()
             .written_placements
@@ -71,9 +71,9 @@ impl ProfileWriteScope {
             .collect()
     }
 
-    /// Every committed [`SlabId`] paired with the actual verified [`PlacementPlan`] used to
+    /// Every committed [`SlabRef`] paired with the actual verified [`PlacementPlan`] used to
     /// write it, in commit order across any slab rotations.
-    pub fn written_placements(&self) -> Vec<(SlabId, Arc<PlacementPlan>)> {
+    pub fn written_placements(&self) -> Vec<(SlabRef, Arc<PlacementPlan>)> {
         self.state.lock().written_placements.clone()
     }
 
@@ -128,7 +128,7 @@ pub fn active_profile_write_scope() -> Option<ProfileWriteScope> {
 /// explicit [`StorageProfile`] on its own dedicated slab segment.
 #[derive(Clone, Debug)]
 pub struct ProfileWriteReceipt {
-    pub slab_id: SlabId,
+    pub slab_id: SlabRef,
     pub extents: Vec<ExtentPtr>,
     pub plan: Arc<PlacementPlan>,
     pub verified_checksum: String,
@@ -140,15 +140,20 @@ impl SlabFabric {
     /// through the single canonical placement path (`plan_placement_for_storage_profile`).
     pub fn plan_for_storage_profile(
         &self,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         storage_profile: &StorageProfile,
     ) -> Result<Arc<PlacementPlan>> {
-        let _admission = self.admitted_placement()?;
+        let admission = self.admitted_placement()?;
         let cfg = self.config.read();
-        let plan = plan_placement_for_storage_profile(
-            slab_id,
+        let (targets, map) = super::store::placement_view(
+            &admission.excluded,
             &cfg.targets,
             cfg.cluster_map.as_ref(),
+        )?;
+        let plan = plan_placement_for_storage_profile(
+            slab_id,
+            &targets,
+            map.as_deref(),
             cfg.primary_hint,
             cfg.fault_tolerance,
             storage_profile,
@@ -156,7 +161,7 @@ impl SlabFabric {
         Ok(Arc::new(plan))
     }
 
-    /// Pre-allocate a fresh [`SlabId`] and fail-closed verify live placement for
+    /// Pre-allocate a fresh [`SlabRef`] and fail-closed verify live placement for
     /// `storage_profile` before entering `ObjectService` streaming writes.
     pub fn prepare_profile_write_scope(
         &self,
@@ -164,7 +169,9 @@ impl SlabFabric {
     ) -> Result<ProfileWriteScope> {
         storage_profile.validate()?;
         let seq = self.next_local_seq.fetch_add(1, Ordering::Relaxed).max(1);
-        let slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
+        let slab_id = self.slab_ref(SlabId(
+            (u64::from(self.replica_prefix) << 32) | u64::from(seq),
+        ));
         let plan = self.plan_for_storage_profile(slab_id, storage_profile)?;
         let packer = StripePacker::with_initial_slab(slab_id, Arc::clone(&self.next_local_seq));
         Ok(ProfileWriteScope {
@@ -298,6 +305,11 @@ impl SlabFabric {
                 }
                 Ok(())
             };
+            let _published = self
+                .publication(records.iter().map(|record| &*record.location))
+                .inspect_err(|_| {
+                    self.record_abandoned_records(records.iter().map(Arc::as_ref));
+                })?;
             if let Some(wal) = &self.wal {
                 // Single-slab fast path (common case); split frames only on 64 MiB rotation.
                 let mut idx = 0usize;
@@ -459,7 +471,7 @@ impl SlabFabric {
     }
 
     /// Return the bound [`StorageProfile`] recorded for `slab_id`, if any.
-    pub fn slab_storage_profile(&self, slab_id: SlabId) -> Option<StorageProfile> {
+    pub fn slab_storage_profile(&self, slab_id: SlabRef) -> Option<StorageProfile> {
         self.slab_profiles.lock().get(&slab_id).cloned()
     }
 }

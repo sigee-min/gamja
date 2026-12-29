@@ -1,16 +1,18 @@
 //! A reference is decided in the same conditional Tier 1 batch as its
-//! owning KV mutation. Only the approval projector may materialize a pin.
+//! owning KV mutation. A durable member pin precedes the guarded publication.
 use super::{Runtime, table_kv};
 use contracts::{
-    replication::AuthorityTerm,
+    replication::{AuthorityTerm, Configuration},
     slab::{
         ContentId, ExtentPtr, SlabPort,
         acquisition::{
             AcquiredExtent, Acquisition, AcquisitionPort, AcquisitionRelease,
             AcquisitionState as State, Receipt, key,
         },
+        forward::{self, MoveLedger, Plan, Write},
+        publication,
     },
-    storage::{KvBatchOp as Op, encode_tkv1_ops},
+    storage::{KvBatchOp as Op, KvDurabilityPort, encode_tkv1_ops},
 };
 use model::{ChunkId, Error, Result};
 use replication::slab::SlabFabric;
@@ -18,15 +20,27 @@ use volume::Store;
 
 use contracts::slab::acquisition::PREFIX;
 pub(super) use contracts::slab::acquisition::ledger_key;
+mod issuance;
+pub(super) use issuance::{FLOOR, reconcile};
 mod retirement;
-pub(super) use retirement::{release_key, release_on_ack};
+pub(super) use retirement::release_key;
 mod table;
 pub(super) use table::TableRecovery;
 
+pub(super) fn move_key(key: &[u8]) -> bool {
+    forward::row_forward_key(key)
+        || forward::open_page(key).is_some()
+        || key == forward::RETIRED_KEY
+        || key == forward::CLOSED_KEY
+}
+
 pub(super) fn projection_key(key: &[u8]) -> bool {
+    // A move decision only asserts the configuration it was planned against.
     ledger_key(key)
+        || move_key(key)
+        || key == Configuration::KEY
         || release_key(key)
-        || batch::pending_key(key)
+        || key == FLOOR
         || contracts::slab::publication::owner_index_key(key)
         || table_kv::is_allowed_tkv1_kv_key(key)
 }
@@ -37,32 +51,82 @@ pub(super) fn project(store: &Store, fabric: Option<&SlabFabric>, k: &[u8]) -> R
         .ok_or_else(|| Error::corruption("missing acquisition receipt"))?;
     let fabric = fabric.ok_or_else(|| Error::corruption("missing approval slab fabric"))?;
     let token = id.token();
+    fabric.observe_receipt(
+        token,
+        matches!(state, State::Retired(..) | State::Abandoned(_)),
+    );
+    // Checkpoint installation does not acquire terminal pins. The decided
+    // receipt itself settles a duplicate release or cancellation there.
+    if matches!(state, State::Retired(..) | State::Abandoned(_))
+        && fabric.acquisition_marker(&token).is_none()
+    {
+        return Ok(());
+    }
     match state {
-        State::Abandoned(None) => fabric.fence_unacquired(token)?,
-        State::Prepared => {
-            if fabric.acquisition_marker(&token).is_some() {
-                return Err(Error::corruption("pin without acquisition"));
-            }
-        }
-        State::Acquired(ptr) => fabric.apply_acquisition(token, ptr)?,
+        State::Acquired(ptr) | State::Committed(ptr, _) => fabric.apply_acquisition(token, ptr)?,
         State::Retired(ptr, item, _) => {
             fabric.release_acquisition(AcquisitionRelease {
                 extent: AcquiredExtent { id, ptr },
                 item,
             })?;
         }
-        State::Committed(ptr, _) | State::Abandoned(Some(ptr)) => {
-            if fabric.acquisition_marker(&token) != Some(ptr) {
-                return Err(Error::corruption("terminal decision without local pin"));
-            }
-            // Pre-publication cancellation has no retirement item. Keep
-            // the original ledger token for replay of existing aborts.
-            if matches!(state, State::Abandoned(_)) {
-                fabric.release_idempotent_batch(&[(token, ptr)])?;
-            }
-        }
+        State::Abandoned(ptr) => fabric.release_idempotent_batch(&[(token, ptr)])?,
     }
     Ok(())
+}
+
+impl MoveLedger for Runtime {
+    fn visit_owners(&self, emit: &mut dyn FnMut(ExtentPtr) -> Result<()>) -> Result<()> {
+        use crate::{backup::worm::roots, blob::keys, scan_prefix_paged};
+        // OBJ2 materializes a manifest only at checkpoint, which would drop the
+        // log that lagging members catch up from. Read the pending bodies.
+        let cut = self.pin_publication()?;
+        cut.visit_pending(|_, _, _, ptrs| ptrs.iter().try_for_each(|&ptr| emit(ptr)))?;
+        let snapshot = cut.snapshot();
+        // A shared manifest has one pin per stored occurrence regardless of
+        // how many named receipts (branch, snapshot or WORM) point to it.
+        scan_prefix_paged(snapshot, &keys::kind_prefix(keys::MANIFEST)).visit(|_, raw| {
+            for ptr in crate::gc::manifest_row_extents(raw)? {
+                emit(ptr)?;
+            }
+            Ok(())
+        })?;
+        for lock in roots::list_worm_locks_from_snapshot(snapshot)? {
+            roots::visit_inline_extents(snapshot, &lock.lock_id, emit)?;
+        }
+        crate::gc::visit_block_owners(snapshot, &mut |root: contracts::slab::TracedExtentRoot| {
+            emit(root.ptr)
+        })?;
+        scan_prefix_paged(snapshot, PREFIX).visit(|k, v| {
+            if let Some(ptr) = table_kv::receipt_body(k, v)? {
+                emit(ptr)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn closed(&self) -> Result<Option<Vec<u8>>> {
+        let held = self.pool().store.get(forward::CLOSED_KEY)?;
+        Ok(held.map(|held| held.to_vec()))
+    }
+
+    fn plan(&self) -> Result<Option<Plan>> {
+        // Only the writer of this order decides a move.
+        let Ok(epoch) = self.acquisition_epoch() else {
+            return Ok(None);
+        };
+        let configuration = self.pool().store.get(Configuration::KEY)?;
+        Ok(Some(Plan {
+            epoch,
+            configuration: configuration.map(|held| held.to_vec()),
+        }))
+    }
+
+    fn decide(&self, plan: &Plan, rows: &[Write]) -> Result<()> {
+        let store = self.pool().store.as_ref();
+        publication::decide_moves(self, store, 0, plan, rows)?;
+        Ok(())
+    }
 }
 
 fn conflict() -> Error {
@@ -76,10 +140,9 @@ impl Runtime {
         }
         self.require_writable()?;
         if let Some(quorum) = self.quorum() {
-            if term.0 == 0 || term != quorum.term() || quorum.quorum_size() < 2 {
+            if term.0 == 0 || term != quorum.term() {
                 return Err(conflict());
             }
-            self.read_fence()?;
             if quorum.current_term() != term || quorum.is_stepped_down() {
                 return Err(conflict());
             }
@@ -92,159 +155,5 @@ impl Runtime {
             .map(std::sync::Arc::as_ref)
             .ok_or_else(conflict)
     }
-
-    /// An absent receipt never authorizes reclaim or publication.
-    pub fn acquisition_state(&self, term: AuthorityTerm, id: Acquisition) -> Result<Option<State>> {
-        let fabric = self.fence_acquisition(term, id)?;
-        self.projected_state(fabric, id)
-    }
-
-    fn projected_state(&self, fabric: &SlabFabric, id: Acquisition) -> Result<Option<State>> {
-        if id.owner_shard() != self.shard_id() {
-            return Err(conflict());
-        }
-        let k = key(id);
-        let Some(Receipt(bound, state)) = self
-            .pool()
-            .store
-            .snapshot()?
-            .get_with(&k, |raw| Receipt::decode(&k, raw))?
-        else {
-            if fabric.acquisition_marker(&id.token()).is_some() {
-                return Err(Error::corruption("missing ledger for local pin"));
-            }
-            return Ok(None);
-        };
-        if bound != id {
-            return Err(conflict());
-        }
-        project(&self.pool().store, Some(fabric), &k)?;
-        Ok(Some(state))
-    }
-
-    fn transition(
-        &self,
-        term: AuthorityTerm,
-        id: Acquisition,
-        from: Option<State>,
-        to: State,
-        ops: &[Op<'_>],
-    ) -> Result<State> {
-        self.fence_acquisition(term, id)?;
-        let k = key(id);
-        let before = from.map(|s| Receipt(id, s).encode()).transpose()?;
-        let after = Receipt(id, to).encode()?;
-        let guard = match &before {
-            Some(bytes) => Op::AssertEq(&k, bytes),
-            None => Op::AssertAbsent(&k),
-        };
-        let mut batch = Vec::with_capacity(ops.len() + 2);
-        batch.extend([guard, Op::Put(&k, &after)]);
-        let pending = batch::pending(id);
-        if matches!(to, State::Abandoned(_) | State::Committed(_, _)) {
-            batch.push(Op::Delete(&pending));
-        }
-        batch.extend_from_slice(ops);
-        let encoded = encode_tkv1_ops(batch, 512)?;
-        let batch =
-            table_kv::ValidatedTableKvBatch::acquisition(&self.pool().store, encoded.into(), term)?;
-        self.submit_kv_batch(0, batch)?;
-        self.acquisition_state(term, id)?.ok_or_else(conflict)
-    }
-
-    pub fn prepare_acquisition(&self, term: AuthorityTerm, id: Acquisition) -> Result<State> {
-        if let Some(state) = self.acquisition_state(term, id)? {
-            return Ok(state);
-        }
-        self.transition(term, id, None, State::Prepared, &[])
-    }
-
-    /// Data is durable before proposing the pointer. The caller receives
-    /// it only after the approved acquisition and local WAL projection.
-    pub fn acquire_slab(
-        &self,
-        term: AuthorityTerm,
-        id: Acquisition,
-        raw: &[u8],
-    ) -> Result<ExtentPtr> {
-        if ContentId::from_bytes(raw) != id.content {
-            return Err(conflict());
-        }
-        let fabric = self.fence_acquisition(term, id)?;
-        let state = self.prepare_acquisition(term, id)?;
-        self.acquire_prepared(fabric, term, id, state, raw)
-    }
-
-    fn acquire_prepared(
-        &self,
-        fabric: &SlabFabric,
-        term: AuthorityTerm,
-        id: Acquisition,
-        state: State,
-        raw: &[u8],
-    ) -> Result<ExtentPtr> {
-        Receipt(id, state).acquire(fabric, raw, |ptr| {
-            match self.transition(term, id, Some(state), State::Acquired(ptr), &[])? {
-                State::Acquired(p) | State::Committed(p, _) => Ok(p),
-                _ => Err(conflict()),
-            }
-        })
-    }
-
-    /// The receipt guard and the owner mutation share one approval. A failed
-    /// condition or lost reply leaves the reference protected for resolution.
-    pub fn publish_acquisition(
-        &self,
-        term: AuthorityTerm,
-        id: Acquisition,
-        ops: &[Op<'_>],
-    ) -> Result<()> {
-        if !ops
-            .iter()
-            .any(|op| matches!(op,Op::Put(k,_) if ChunkId::from_bytes(k)==id.owner))
-            || ops.iter().any(|op| match op {
-                Op::Put(k, _) | Op::Delete(k) | Op::AssertEq(k, _) | Op::AssertAbsent(k) => {
-                    !table_kv::is_allowed_tkv1_kv_key(k)
-                }
-            })
-        {
-            return Err(conflict());
-        }
-        let digest = ChunkId::from_bytes(&encode_tkv1_ops(ops.iter().copied(), 256)?);
-        let current = self.acquisition_state(term, id)?;
-        match current {
-            Some(State::Committed(_, old)) if digest == old => Ok(()),
-            Some(State::Acquired(ptr)) => {
-                let next = State::Committed(ptr, digest);
-                if self.transition(term, id, current, next, ops)? == next {
-                    Ok(())
-                } else {
-                    Err(conflict())
-                }
-            }
-            _ => Err(conflict()),
-        }
-    }
-
-    /// A guarded cancellation is itself the definitive KV outcome. It
-    /// fences every later publication, including an in-flight stale retry.
-    pub fn abandon_acquisition(&self, term: AuthorityTerm, id: Acquisition) -> Result<()> {
-        let current = self.acquisition_state(term, id)?;
-        let ptr = match current {
-            Some(State::Prepared) => None,
-            Some(State::Acquired(ptr)) => Some(ptr),
-            Some(State::Abandoned(_)) => return Ok(()),
-            _ => return Err(conflict()),
-        };
-        if matches!(
-            self.transition(term, id, current, State::Abandoned(ptr), &[])?,
-            State::Abandoned(_)
-        ) {
-            Ok(())
-        } else {
-            Err(conflict())
-        }
-    }
 }
-
 pub(super) mod batch;

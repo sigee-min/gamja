@@ -625,8 +625,9 @@ mod scale {
         // Retaining unrelated inventories fills the single table participant's
         // data region. Keep the same server for every transition within a case.
         for iter in 0..count {
-            let f = crate::catalog::stack_branch::tests::K4Fixture::open_new(1000);
-            let (server, pool, _) = super::tests::serve(&f);
+            let dir = tempfile::tempdir().unwrap();
+            let (_workers, _, tables) = crate::test_support::open_k4_tables(dir.path()).unwrap();
+            let (server, pool, _) = super::tests::serve(tables);
             let store = stack_client::StackRegistryClient::new(pool, super::tests::gzip(64));
             let result =
                 stack_client::conformance::property::run_range(|| store.clone(), iter..iter + 1)

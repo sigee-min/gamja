@@ -1,18 +1,21 @@
-use crate::{
-    FileSystem,
-    directory::{node_in, save_node},
-    format::*,
-    model::*,
-};
+use crate::{FileSystem, directory::save_node, format::*, model::*};
 use ::model::PreparedReceipt;
 use contracts::files::{FileAttributes, FileKind, FileSetAttributes, FileTime};
+use contracts::storage::Transaction as _;
 use contracts::{BlobPort, NamespacePort};
 
+pub(super) struct TailBlock {
+    pub number: u64,
+    pub hash: ::model::ChunkId,
+    pub plan: Box<dyn crate::AtomicBlockPlan>,
+}
+
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub(crate) fn publish_blocks(
+    pub(super) fn publish_blocks(
         &self,
         inode: u64,
         prepared: &[(u64, PreparedReceipt)],
+        tail: Option<TailBlock>,
         size: Option<u64>,
         attributes: Option<&FileSetAttributes>,
         truncate: Option<u64>,
@@ -20,7 +23,16 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let mut committed = false;
         for _ in 0..16 {
             let tx = self.begin_write()?;
-            let mut node = node_in(&tx, inode)?;
+            let mut node = match super::mutation_node(&tx, inode) {
+                Err(Error::Stale) => {
+                    drop(tx);
+                    for (_, receipt) in prepared {
+                        self.abort_intent(&operation_key(self.dataset, receipt.operation_id))?;
+                    }
+                    return Err(Error::Stale);
+                }
+                result => result?,
+            };
             let old_size = node.attrs.size;
             if let Some(size) = size {
                 if size < node.attrs.size {
@@ -54,7 +66,21 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             }
             {
                 let mut blocks = tx.open_table(BLOCKS).map_err(backend)?;
-                let mut decisions = tx.open_table(DECISIONS).map_err(backend)?;
+                if let Some(tail) = &tail {
+                    let receipts = tail.plan.publish(&tx)?;
+                    super::atomic::verify_atomic_receipts(
+                        self.dataset,
+                        1,
+                        &[tail.hash],
+                        &receipts,
+                    )?;
+                    blocks
+                        .insert(
+                            block_key(inode, tail.number).as_slice(),
+                            encode_receipt(&receipts[0]).as_slice(),
+                        )
+                        .map_err(backend)?;
+                }
                 let mut pending = tx.open_table(PREPARING).map_err(backend)?;
                 for (block, receipt) in prepared {
                     let bytes = encode_receipt(receipt);
@@ -62,10 +88,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                         .insert(block_key(inode, *block).as_slice(), bytes.as_slice())
                         .map_err(backend)?;
                     let key = operation_key(receipt.dataset_id, receipt.operation_id);
-                    decisions
-                        .insert(key.as_slice(), bytes.as_slice())
-                        .map_err(backend)?;
-                    pending.remove(key.as_slice()).map_err(backend)?;
+                    if pending.remove(key.as_slice()).map_err(backend)?.is_none() {
+                        return Err(corrupt("missing pending block intent"));
+                    }
+                    self.blob.publish(&tx, receipt)?;
                 }
             }
             if let Some(boundary) = truncate {
@@ -76,10 +102,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             }
             save_node(&tx, &node)?;
             if node.attrs.size != old_size && crate::trees::visible_file_in(&tx, &node)? {
-                self.stage_dataset_bytes_delta(
-                    &tx,
-                    contracts::ops::signed_usage_delta(node.attrs.size, old_size),
-                )?;
+                tx.replace_usage(self.dataset, old_size, node.attrs.size)?;
             }
             if tx.commit_checked().map_err(uncertain)? {
                 committed = true;
@@ -89,9 +112,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if !committed {
             return Err(Error::Conflict);
         }
-        for (_, receipt) in prepared {
-            let _ = self.finalize(receipt);
-        }
+
         Ok(())
     }
 
@@ -126,32 +147,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if input.len() > MAX_IO {
             return Err(Error::Invalid);
         }
-        let end = offset
-            .checked_add(input.len() as u64)
-            .ok_or(Error::Invalid)?;
-        if !stage && let Some(approval) = &self.adapters.approval {
-            if input.is_empty() {
-                let (tx, pending) = self.read_transaction_for_inode(inode)?;
-                let (node, _) = self.projected_node_at(&tx, inode, pending)?;
-                check_write_target(&node.attrs, generation)?;
-                return Ok(0);
-            }
-            if input.len() <= crate::ApprovedWrite::MAX_BYTES {
-                if end > i64::MAX as u64 {
-                    return Err(Error::Invalid);
-                }
-                approval.require_healthy()?;
-                let check: crate::ApprovedWriteCheck =
-                    Box::new(move |attrs| check_write_target(attrs, generation));
-                match approval.write_approved(inode, offset, input, check)? {
-                    crate::ApprovedWriteOutcome::Written(written) => return Ok(written),
-                    crate::ApprovedWriteOutcome::FallbackCow => {
-                        return self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
-                            self.write_cow_or_atomic(inode, generation, offset, input, false)
-                        });
-                    }
-                }
-            }
+        if !stage && self.adapters.approval.is_some() {
             return self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
                 self.write_cow_or_atomic(inode, generation, offset, input, false)
             });
@@ -228,7 +224,14 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             consumed += count;
         }
         // An ambiguous DB commit must retain intents/decisions for restart recovery.
-        self.publish_blocks(inode, &prepared, Some(node.attrs.size.max(end)), None, None)?;
+        self.publish_blocks(
+            inode,
+            &prepared,
+            None,
+            Some(node.attrs.size.max(end)),
+            None,
+            None,
+        )?;
         Ok((input.len(), stored_bytes))
     }
 }

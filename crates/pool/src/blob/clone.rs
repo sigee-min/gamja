@@ -229,8 +229,8 @@ impl NativeBlob {
         // capacity plus manifest-write scratch budgeted while writing the manifest.
         pinned_out.resize_lease(extent_budget_bytes(pinned_cap, COMPOSE_SCRATCH_BYTES)?)?;
 
-        let mut next = identity::counter(tx)?;
-        let operation = identity::choose(tx, dataset, &mut next)?;
+        let operation = identity::mint()?;
+        NativeBlob::check_named_operation(tx, dataset, operation)?;
         write_manifest(tx, dataset, operation, 0, pinned_out.ptrs())?;
         let hash = merkle_digest_for_chunks(
             pinned_out
@@ -248,7 +248,7 @@ impl NativeBlob {
             shared: None,
         };
         tx.put(&keys::stage(dataset, operation), &stage.encode())?;
-        tx.put(&keys::operation_counter(), &next.to_be_bytes())?;
+
         let receipt = stage.receipt(dataset, operation)?;
         // Manifest-write scratch is no longer needed; keep `pinned`'s live capacity leased
         // through namespace publication commit or rollback.
@@ -382,8 +382,15 @@ fn commit_shared_clone(
         let header_key = keys::shared_manifest(source.dataset_id, canonical);
         tx.put(&header_key, &SharedManifest::from_stage(stage).encode())?;
     }
-    let mut next = identity::counter(tx)?;
-    let operation = identity::choose(tx, source.dataset_id, &mut next)?;
+    // A new root rewrites the stage it was taken from, as every other one does.
+    let mut rooted = stage.clone();
+    rooted.republish()?;
+    tx.put(
+        &keys::stage(source.dataset_id, source.operation_id),
+        &rooted.encode(),
+    )?;
+    let operation = identity::mint()?;
+    NativeBlob::check_named_operation(tx, source.dataset_id, operation)?;
     let cloned = Stage {
         kind: StageKind::Committed,
         merkle_digest: stage.merkle_digest,
@@ -394,6 +401,6 @@ fn commit_shared_clone(
         shared: Some(canonical),
     };
     tx.put(&keys::stage(source.dataset_id, operation), &cloned.encode())?;
-    tx.put(&keys::operation_counter(), &next.to_be_bytes())?;
+
     cloned.receipt(source.dataset_id, operation)
 }

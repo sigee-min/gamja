@@ -1130,7 +1130,9 @@ async fn spfresh_delete_merge_publishes_moved_survivor_records() {
     assert!(reg.hydrate_index(key, &h.store, h.slab.as_ref()).unwrap());
     dur.commit.fail_io_after(0, "inject");
     let err = reg.delete(key, &r0[&sr[5]].2, &h.store, h.slab.as_ref());
-    assert!(err.is_err() && !reg.is_loaded(key) && recs(&h) == before);
+    assert!(err.is_err());
+    assert!(!reg.is_loaded(key));
+    assert_eq!(recs(&h), before);
 }
 
 #[tokio::test]

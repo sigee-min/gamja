@@ -21,14 +21,14 @@ use contracts::{
 use std::sync::Arc;
 
 impl TxManager {
-    fn finish_rollback<D>(
+    fn finish_rollback(
         &self,
         tx_id: RdbTxId,
-        op: impl FnOnce(&mut TxState) -> RdbResult<(RollbackUndo, D)>,
+        op: impl FnOnce(&mut TxState) -> RdbResult<RollbackUndo>,
     ) -> RdbResult<()> {
         let now = self.clock.now_ms();
         let mut guard = self.inner.lock();
-        let (undo, detached) = op(guard.active_tx_mut(tx_id, now)?)?;
+        let undo = op(guard.active_tx_mut(tx_id, now)?)?;
         release_unique_reservations_keys(
             &mut guard.unique_reservations,
             tx_id,
@@ -40,8 +40,7 @@ impl TxManager {
             &undo.downgraded_reservations,
         );
         restore_row_locks(&mut guard.locks, tx_id, undo.row_lock_undos);
-        drop(guard);
-        drop(detached);
+
         Ok(())
     }
 
@@ -161,10 +160,6 @@ impl TxManager {
 
         // KV commit succeeded: disarm the RAII guard and compute exact unreferenced TOAST
         // pointers (intra-tx superseded allocations + unpinned pre-image pointers).
-        for pending in &mut tx.pending {
-            pending.published(&outcome.published);
-        }
-        tx.pending.clear();
         let committed_allocs = tx.allocated_toast.disarm_after_kv_commit();
         let mut to_release = outcome.retired_toast_to_release;
         if !committed_allocs.is_empty() {

@@ -5,7 +5,6 @@ use contracts::{
     table::{AttributeValue, KeyCondition, PartitionDirectoryPort, QueryReq, TableName, TablePort},
 };
 use model::{ChunkId, DatasetId, Error, Result};
-use parking_lot::Mutex;
 use pool::ReadSnapshotPort;
 use std::{
     collections::BTreeMap,
@@ -41,7 +40,6 @@ pub(super) fn put_kv(key: String, value: Vec<u8>) -> KvMutation {
 pub(super) struct CatalogKv {
     reads: Arc<dyn ReadSnapshotPort>,
     durability: Arc<dyn KvDurabilityPort>,
-    write_lock: Mutex<()>,
 }
 
 impl CatalogKv {
@@ -49,11 +47,7 @@ impl CatalogKv {
         reads: Arc<dyn ReadSnapshotPort>,
         durability: Arc<dyn KvDurabilityPort>,
     ) -> Self {
-        Self {
-            reads,
-            durability,
-            write_lock: Mutex::new(()),
-        }
+        Self { reads, durability }
     }
 
     fn full_key(key: &str) -> Result<Vec<u8>> {
@@ -136,7 +130,6 @@ impl CatalogKv {
 
     /// Durably create the epoch-0 `control` row exactly once; a no-op when it already exists.
     pub(super) fn init_control(&self, initial: &ControlRecord) -> Result<()> {
-        let _guard = self.write_lock.lock();
         let snapshot = self.reads.snapshot()?;
         if snapshot
             .get_with(&Self::full_key(CONTROL_KEY)?, |_| Ok(()))?
@@ -144,13 +137,13 @@ impl CatalogKv {
         {
             return Ok(());
         }
-        self.apply_locked(
+        self.apply(
+            None,
             &[KvMutation {
                 key: CONTROL_KEY.into(),
                 condition: KvCondition::Missing,
                 value: Some(encode(initial)?),
             }],
-            &[],
         )
     }
 
@@ -163,17 +156,6 @@ impl CatalogKv {
         &self,
         build: impl FnOnce(&mut ControlRecord) -> Result<Vec<KvMutation>>,
     ) -> Result<ControlRecord> {
-        self.commit_with_raw_deletes(build, &[])
-    }
-
-    /// Like [`Self::commit`], appending raw key deletions (such as a colocated dataset quota
-    /// counter) into the exact same replicated `TKV1` batch.
-    pub(super) fn commit_with_raw_deletes(
-        &self,
-        build: impl FnOnce(&mut ControlRecord) -> Result<Vec<KvMutation>>,
-        raw_deletes: &[&[u8]],
-    ) -> Result<ControlRecord> {
-        let _guard = self.write_lock.lock();
         let raw = self
             .reads
             .snapshot()?
@@ -191,40 +173,44 @@ impl CatalogKv {
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
         changes.push(put_kv(CONTROL_KEY.into(), encode(&control)?));
-        self.apply_locked(&changes, raw_deletes)?;
+        self.apply(Some(&Self::encode_inline(&raw)?), &changes)?;
         Ok(control)
     }
 
-    fn apply_locked(&self, changes: &[KvMutation], raw_deletes: &[&[u8]]) -> Result<()> {
+    fn apply(&self, prior: Option<&[u8]>, changes: &[KvMutation]) -> Result<()> {
         self.durability.before_write(DatasetId::SYSTEM.0)?;
         let mut encoded = Vec::with_capacity(changes.len());
-        let snapshot = self.reads.snapshot()?;
         for change in changes {
             let full = Self::full_key(&change.key)?;
-            if change.condition == KvCondition::Missing
-                && snapshot.get_with(&full, |_| Ok(()))?.is_some()
-            {
-                return Err(Error::Conflict("catalog record already exists".into()));
-            }
             let val = change
                 .value
                 .as_deref()
                 .map(Self::encode_inline)
                 .transpose()?;
-            encoded.push((full, val));
+            encoded.push((full, val, change.condition));
         }
-        let mut ops: Vec<KvBatchOp<'_>> = Vec::with_capacity(encoded.len() + raw_deletes.len());
-        for (k, v) in &encoded {
+        let mut ops: Vec<KvBatchOp<'_>> = Vec::with_capacity(encoded.len() + 1);
+        let control_key = Self::full_key(CONTROL_KEY)?;
+        if let Some(previous) = prior {
+            ops.push(KvBatchOp::AssertEq(&control_key, previous));
+        }
+        for (k, v, condition) in &encoded {
+            if *condition == KvCondition::Missing {
+                ops.push(KvBatchOp::AssertAbsent(k));
+            }
             ops.push(match v {
                 Some(bytes) => KvBatchOp::Put(k.as_slice(), bytes.as_slice()),
                 None => KvBatchOp::Delete(k.as_slice()),
             });
         }
-        for raw_key in raw_deletes {
-            ops.push(KvBatchOp::Delete(raw_key));
+        let batch = contracts::storage::encode_tkv1_ops(ops, 128)?;
+        if self
+            .durability
+            .commit_conditional_kv_ops(DatasetId::SYSTEM.0, &batch)?
+            != contracts::storage::KvCommitStatus::Committed
+        {
+            return Err(Error::conflict("catalog predicate failed"));
         }
-        self.durability
-            .commit_replicated_batch(DatasetId::SYSTEM.0, &ops, 128)?;
         self.durability
             .after_commit(DatasetId::SYSTEM.0, self.reads.generation()?)
     }

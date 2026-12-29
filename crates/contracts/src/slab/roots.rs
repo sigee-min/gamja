@@ -1,8 +1,4 @@
-//! Unified hexagonal `ExtentRootVisitor` port for `SlabFabric` GC tracing and reverse-scrubbing.
-//!
-//! Every storage domain that references [`ExtentPtr`]s (`Objects`, `Files`, `Block`, `Branch`,
-//! `Worm`, `Table`, `Rdb`, `Sqs`) implements [`ExtentRootVisitor`] so `OnlineGcEngine` and
-//! reverse-scrubbing audit 100% of live slab extents without upward crate dependencies.
+//! Store-scoped visitors for GC roots held by storage domains.
 
 use super::ExtentPtr;
 use model::Result;
@@ -50,7 +46,7 @@ impl ExtentRootDomain {
     }
 }
 
-/// A single live [`ExtentPtr`] reference discovered during GC root tracing or reverse-scrubbing.
+/// A single live [`ExtentPtr`] reference discovered during GC root tracing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TracedExtentRoot {
     pub domain: ExtentRootDomain,
@@ -88,8 +84,7 @@ pub trait ExtentRootVisitor: Send + Sync {
     ) -> Result<()>;
 }
 
-/// Thread-safe registry of [`ExtentRootVisitor`] adapters wired into `OnlineGcEngine`
-/// and reverse-scrubbing audits.
+/// Thread-safe registry of [`ExtentRootVisitor`] adapters wired into `OnlineGcEngine`.
 #[derive(Default)]
 pub struct ExtentRootRegistry {
     visitors: RwLock<Vec<Arc<dyn ExtentRootVisitor>>>,

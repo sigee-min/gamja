@@ -50,14 +50,13 @@ pub use owner::{
 pub use protocol::SYSTEM_DATASET;
 pub use quota_ilm::{
     AtomicTokenBucket, IlmAction, IlmEvaluator, IlmObject, IlmPlan, IlmPlannedAction, IlmRule,
-    IlmStorageClass, QuotaAdmission, QuotaDecision, QuotaEnforcer, QuotaReservation, QuotaRule,
-    QuotaScope, QuotaUsage, RateLimitDecision,
+    IlmStorageClass, QuotaEnforcer, QuotaRule, QuotaScope, QuotaUsage, RateLimitDecision,
 };
 pub use roots::RootReference;
 pub use scan::{AsScanPage, PageCursorIter, PageFetcher, SnapshotPageFetcher, scan_prefix_paged};
 pub use scrub::{BitRotScrubber, ScrubConfig, ScrubReport};
 pub use shield::{ShieldDetector, is_precompressed_format};
-pub use storage::{Finalization, UploadOutcome};
+pub use storage::UploadOutcome;
 pub use store_view::{ReadSnapshotPort, StoreTelemetryView};
 pub use telemetry_ring::{
     DownsampleReport, FlushReport, OPS_KEY_PREFIX, RingInspection, RingRecord, RingRecoveryStats,

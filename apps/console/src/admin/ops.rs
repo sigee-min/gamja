@@ -75,10 +75,9 @@ pub fn admin_op_to_controller(op: &ConsoleAdminOp) -> Result<AdminOpKind> {
         ConsoleAdminOp::ReplPromote {
             target_node_id,
             group,
-            new_term,
             min_required_order,
             peers,
-        } => repl_promote_op(target_node_id, group, *new_term, *min_required_order, peers)?,
+        } => repl_promote_op(target_node_id, group, *min_required_order, peers)?,
         ConsoleAdminOp::ReplReconcile { target_node_id } => AdminOpKind::TriggerReconcile {
             target_node_id: target_node_id.clone(),
         },
@@ -202,7 +201,6 @@ fn repl_step_down_op(
 fn repl_promote_op(
     target_node_id: &str,
     group: &str,
-    new_term: u64,
     min_required_order: u64,
     peers: &[PromotePeer],
 ) -> Result<AdminOpKind> {
@@ -210,10 +208,8 @@ fn repl_promote_op(
         target_node_id: target_node_id.to_owned(),
         request: PromoteTermRequest {
             group: decode_group_id(group)?,
-            new_term: AuthorityTerm(new_term),
             min_required_order,
             peers: peers.to_vec(),
-            force_subquorum: false,
         },
     })
 }

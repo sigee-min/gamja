@@ -9,12 +9,11 @@ use super::{
 use contracts::{
     ObjectService,
     block::{BlockAdmin, BlockOwner, SECTOR_BYTES},
-    containers::{Create, Directory, Kind as ContainerKind},
+    containers::{Directory, Kind as ContainerKind},
     files::{
         FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort,
         FilesReadIoPort, FilesWriteIoPort,
     },
-    replication::AuthorityTerm,
     routing::{OwnerEpoch, ShardId},
     table::{
         AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
@@ -68,6 +67,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     cfg.datasets.buckets_enabled = true;
     cfg.datasets.shares_enabled = true;
     cfg.nfs_root = Some(NfsRootConfig {
+        tenant: "catalog-tenant".into(),
         dataset: 20,
         create: true,
         read_only: false,
@@ -102,17 +102,10 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     blk.write(acc, 0, &blk_d).unwrap();
     blk.flush(acc).unwrap();
     let dyn_b = pki
-        .catalog(addr)
-        .unwrap()
-        .create(Create {
-            kind: ContainerKind::Bucket,
-            name: "durable-logs".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        })
+        .create(
+            addr,
+            crate::outbox_fixture::create_bucket_req("durable-logs"),
+        )
         .unwrap();
     let oinfo = pki
         .objects(addr, 1, "user")
@@ -238,8 +231,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
 #[test]
 fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     let dir = tempfile::tempdir().unwrap();
-    let (term, token) = (AuthorityTerm(1), "gamja-journal-reuse-test-token-32");
-    let c = QuorumTcpCluster::start(dir.path(), gid(9), term, token, 64 << 20, true).unwrap();
+    let c = QuorumTcpCluster::start(dir.path(), gid(9), 64 << 20, true).unwrap();
     let acc = acc([7; 16]);
     let (marker, epoch) = (4 * 32, acc.owner_epoch);
     let mut expected = vec![0u8; (marker + 1) * SECTOR_BYTES];

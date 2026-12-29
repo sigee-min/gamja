@@ -374,6 +374,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "tenant": { "type": "string" },
         "enabled": { "type": "boolean" },
         "replicaCount": { "type": "integer", "minimum": 1, "maximum": 16 },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },

@@ -407,5 +407,9 @@ pub(in crate::backup::worm) fn append_manifest_and_pin_writes(
         worm_pin_key(record.target.base_generation, &record.lock_id),
         encode_worm_pin_payload(record).to_vec(),
     ));
+    kv_writes.push((
+        contracts::branch_cow::pins::LAST_MADE.to_vec(),
+        crate::blob::mint()?.0.to_be_bytes().to_vec(),
+    ));
     Ok(())
 }

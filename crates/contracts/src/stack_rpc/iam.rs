@@ -171,6 +171,32 @@ impl Projection {
             | (Action::Delete(_), Some(_), None, Some(counts))
                 if counts.previous.is_some() && counts.value.is_some() =>
             {
+                // The submitted image may change only the selected entity count.
+                // Reconstruct its exact predecessor, including the resource fence.
+                let mut before: crate::ownership::NamespaceCounts =
+                    serde_json::from_slice(counts.value.as_deref().ok_or(Error::Unauthorized)?)
+                        .map_err(|_| Error::Unauthorized)?;
+                let value = match c.kind {
+                    Kind::IamRole => &mut before.roles,
+                    Kind::IamPolicy => &mut before.policies,
+                    _ => return Err(Error::Unauthorized),
+                };
+                *value = match c.action {
+                    Action::Create => value.checked_sub(1),
+                    Action::Delete(_) => value.checked_add(1),
+                    _ => None,
+                }
+                .ok_or(Error::Unauthorized)?;
+                if counts.previous
+                    != Some(
+                        model::ChunkId::from_bytes(
+                            &serde_json::to_vec(&before).map_err(Error::backend)?,
+                        )
+                        .0,
+                    )
+                {
+                    return Err(Error::Unauthorized);
+                }
                 plan.push(counts.action(
                     table,
                     &target.pk,

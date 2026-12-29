@@ -7,9 +7,12 @@ use volume::kv::WriteTransaction;
 pub(crate) const PUBLICATIONS: volume::kv::TableDefinition<&[u8], &[u8]> =
     volume::kv::TableDefinition::new("object_publications");
 pub(crate) fn key(request: &PublicationRequest) -> [u8; 40] {
+    mapping_key(request.dataset_id, request.request_id)
+}
+pub(super) fn mapping_key(dataset: DatasetId, id: ChunkId) -> [u8; 40] {
     let mut key = [0; 40];
-    key[..8].copy_from_slice(&request.dataset_id.0.to_be_bytes());
-    key[8..].copy_from_slice(&request.request_id.0);
+    key[..8].copy_from_slice(&dataset.0.to_be_bytes());
+    key[8..].copy_from_slice(&id.0);
     key
 }
 pub(crate) fn encode_mapping(fingerprint: ChunkId, operation: OperationId) -> [u8; 49] {
@@ -72,6 +75,19 @@ pub(crate) fn verify_schema(tx: &volume::kv::ReadTransaction) -> Result<()> {
     tx.open_table(PUBLICATIONS)?;
     Ok(())
 }
+impl MetadataStore {
+    pub fn check_unpublished(&self, dataset: DatasetId, id: ChunkId) -> Result<()> {
+        let tx = self.database.begin_read()?;
+        if tx
+            .open_table(PUBLICATIONS)?
+            .get(mapping_key(dataset, id).as_slice())?
+            .is_some()
+        {
+            return Err(Error::conflict("publication already decided"));
+        }
+        Ok(())
+    }
+}
 impl NamespacePublication for MetadataStore {
     fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
         let fingerprint = request.fingerprint()?;
@@ -105,7 +121,6 @@ impl NamespacePublication for MetadataStore {
             if matches!(existing.outcome, Outcome::Aborted) {
                 return Err(Error::conflict("publication operation was aborted"));
             }
-            super::outbox::admit_upload(&self.outbox_len, &tx, &existing.request)?;
             return Ok(existing.request);
         }
         let objects = tx.open_table(OBJECTS)?;
@@ -137,7 +152,6 @@ impl NamespacePublication for MetadataStore {
             operation_id: operation,
             expected_generation: current.map_or(0, |object| object.generation),
         };
-        super::outbox::admit_upload(&self.outbox_len, &tx, &upload)?;
         upload
             .expected_generation
             .checked_add(1)
@@ -145,7 +159,7 @@ impl NamespacePublication for MetadataStore {
         let mapping = encode_mapping(fingerprint, operation);
         tx.open_table(PUBLICATIONS)?
             .insert(key(request).as_slice(), mapping.as_slice())?;
-        let encoded = OperationRecord::pending(upload.clone()).encode()?;
+        let encoded = OperationRecord::pending(upload.clone(), &tx)?.encode()?;
         tx.open_table(OPERATIONS)?.insert(
             operation_key(request.dataset_id, operation).as_slice(),
             encoded.as_slice(),

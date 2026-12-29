@@ -1,20 +1,26 @@
 //! Tier 1 `QuorumReplica` implementation for deterministic follower apply,
 //! monotonic authority term fencing, `ReadFence`, and `FetchLog` catch-up sync.
 
+mod learner;
 use super::{
-    ApprovalApplyPort, CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
-    ReplicatedLog,
+    ApprovalApplyPort, CatchupLog, LeaderPresence, QuorumConfig, QuorumCoordinator, QuorumPeer,
+    ReplState, ReplicatedLog,
 };
-use contracts::agent::PromoteTermRequest;
-use contracts::controller::{VoteReply, VoteRequest};
+use contracts::controller::VoteReply;
 use contracts::replication::{
     AuthorityTerm, FetchLogReply, FetchLogRequest, LogCursor, MAX_FETCH_LOG_BYTES,
     MAX_FETCH_LOG_ENTRIES, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId,
     ReplicaId, ReplicateReply, ReplicatedBatch, encode_shard_route,
 };
+use contracts::replication::{Ballot, BallotReply, Configuration, Disks};
+pub(crate) use learner::Transfer;
+pub use learner::{CheckpointRows, PROOF_KEY};
 use model::{Error, Result};
 use parking_lot::Mutex;
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, OnceLock, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 use volume::journal::approval::ReplicatedRecord;
 
 /// Summary returned by [`ReplicaApplier::catch_up_from`].
@@ -37,12 +43,19 @@ pub type StepDownHook = Arc<dyn Fn(AuthorityTerm) + Send + Sync>;
 pub struct ReplicaApplier {
     group: ReplicaGroupId,
     replica: ReplicaId,
+    bootstrap: std::collections::BTreeSet<ReplicaId>,
     /// Keeps the approval runtime alive; [`ReplicatedLog`] only holds it weakly.
     runtime: Arc<dyn ApprovalApplyPort>,
     state: Arc<ReplState>,
     log: Arc<ReplicatedLog>,
     coordinator: Mutex<Option<Weak<QuorumCoordinator>>>,
+    // A quorum elected us, but the current-term barrier still needs settlement.
+    establishing: Mutex<Option<(Arc<QuorumCoordinator>, ReplicatedBatch)>>,
     on_step_down: Mutex<Option<StepDownHook>>,
+    confirmed: AtomicU64,
+    contact: AtomicU64,
+    presence: OnceLock<Arc<LeaderPresence>>,
+    disks: Disks,
 }
 
 impl ReplicaApplier {
@@ -57,28 +70,90 @@ impl ReplicaApplier {
         runtime: Arc<dyn ApprovalApplyPort>,
         state: Arc<ReplState>,
         catchup: Arc<CatchupLog>,
+        voters: impl IntoIterator<Item = ReplicaId>,
+        disks: Disks,
     ) -> Result<Self> {
         let log = ReplicatedLog::new(group, replica, &runtime, catchup)?;
         state.ensure_meta(group, replica, AuthorityTerm::ZERO)?;
-        // Re-project any committed prefix already present in the archive after a restart before checkpoint.
-        let committed_floor = log.committed_floor()?.min(runtime.last_order());
-        if committed_floor > runtime.projected_order() {
-            log.commit_through(committed_floor)?;
+        if runtime.projected_order() > 0
+            && (runtime.projected_order() > log.archive().last_order()
+                || state.configuration()?.is_some_and(|c| {
+                    c.learners.get(&replica) == Some(&state.member(replica).store)
+                }))
+        {
+            // Repeats are no-ops, and an archived suffix says nothing about the pins.
+            runtime.restore_checkpoint()?;
+            if log.archive().last_order() < runtime.projected_order() {
+                log.archive().anchor(runtime.projected_order())?;
+            }
         }
-        Ok(Self {
+        let applier = Self {
+            disks,
             group,
             replica,
+            bootstrap: voters.into_iter().collect(),
             runtime,
             state,
             log,
             coordinator: Mutex::new(None),
+            establishing: Mutex::new(None),
             on_step_down: Mutex::new(None),
-        })
+            confirmed: AtomicU64::new(0),
+            contact: AtomicU64::new(0),
+            presence: OnceLock::new(),
+        };
+        applier.reopen_committed()?;
+        if let Some(active) = applier.state.installed()?
+            && let Some(held) = active.disks.get(&replica)
+            && held
+                .iter()
+                .any(|(disk, store)| applier.disks.get(disk) != Some(store))
+        {
+            return Err(Error::conflict(
+                "removing a registered disk requires relocation",
+            ));
+        }
+        Ok(applier)
+    }
+
+    fn reopen_committed(&self) -> Result<()> {
+        let end = self.log.committed_floor()?.min(self.runtime.last_order());
+        if end <= self.applied_order() {
+            return Ok(());
+        }
+        if let Some(active) = self.state.installed()? {
+            let joining = if active.learners.contains_key(&self.replica) {
+                self.next_configuration(&active)?
+                    .filter(|next| next.joint.contains_key(&self.replica))
+                    .map(|next| next.order)
+            } else {
+                (active.joint.contains_key(&self.replica)
+                    && !active.voters.contains_key(&self.replica))
+                .then_some(active.order)
+            };
+            if let Some(order) =
+                joining.filter(|&order| order > self.applied_order() && order <= end)
+            {
+                // Isolate the readiness check from earlier projections. A
+                // silent holder leaves the join committed and unprojected.
+                self.log.commit_through(order - 1)?;
+                if let Err(error) = self.log.commit_through(order) {
+                    if crate::BodyRefusal::of(&error).is_some()
+                        || matches!(error, Error::ResourceExhausted(_))
+                    {
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.log.commit_through(end)?;
+        Ok(())
     }
 
     /// Optionally link a local Primary [`QuorumCoordinator`] via a `Weak` handle so
     /// incoming higher-term RPCs step down leadership immediately.
-    pub fn attach_coordinator(&self, coordinator: &Arc<QuorumCoordinator>) {
+    fn attach_coordinator(&self, coordinator: &Arc<QuorumCoordinator>) {
         *self.coordinator.lock() = Some(Arc::downgrade(coordinator));
     }
 
@@ -87,8 +162,21 @@ impl ReplicaApplier {
         *self.on_step_down.lock() = Some(hook);
     }
 
+    /// Share the member's record of its leader with this lane.
+    pub fn set_leader_presence(&self, presence: Arc<LeaderPresence>) {
+        let _ = self.presence.set(presence);
+    }
+
+    fn leader_heard(&self, term: AuthorityTerm, leader: ReplicaId) {
+        self.contact.fetch_add(1, Ordering::Release);
+        if let Some(presence) = self.presence.get() {
+            presence.heard(term, leader);
+        }
+    }
+
     fn require_projected(&self) -> Result<()> {
-        if self.applied_order() < self.log.committed_floor()? {
+        let committed = self.log.committed_floor()?;
+        if self.applied_order() < committed && self.log.commit_through(committed)? < committed {
             return Err(Error::conflict("certified prefix awaits projection"));
         }
         Ok(())
@@ -156,107 +244,349 @@ impl ReplicaApplier {
         &self.state
     }
 
-    /// Commit this replica as the owner of `new_term`, verifying that its durable applied order
-    /// meets `min_required_order` BEFORE persisting anything.
-    ///
-    /// `new_term` must either be strictly higher than the durable `current_term` (the term is then
-    /// claimed by recording this replica's own vote for it) or equal to it with this replica's
-    /// vote already cast for itself (an election it won). Any other equal term belongs to, or may
-    /// still be granted to, another candidate and is rejected as stale, so no two replicas can
-    /// both commit leadership of one term.
-    ///
-    /// On success, `ReplMeta.current_term` is durably `new_term` with `voted_for = self`, any
-    /// attached lower-term `QuorumCoordinator` is stepped down, and the durable order is returned.
-    /// Nothing is committed here: the held tail commits only through quorum on this term's
-    /// leadership barrier (see [`QuorumCoordinator::new`]).
-    pub fn promote_to_term(&self, new_term: AuthorityTerm, min_required_order: u64) -> Result<u64> {
-        new_term.validate()?;
+    pub(crate) fn cast_ballot(&self, ballot: Ballot, contact: Option<u64>) -> Result<BallotReply> {
+        if ballot.group() != self.group {
+            return Err(Error::conflict("ballot group mismatch"));
+        }
+        let preview = matches!(ballot, Ballot::PreVote(..));
+        let transfer = matches!(ballot, Ballot::PreVote(_, _, true));
+        let (request, config) = match ballot {
+            Ballot::Identify(..) => {
+                return Ok(BallotReply::Identity(
+                    self.state.member(self.replica),
+                    self.disks.clone(),
+                    self.state.installed()?.is_some(),
+                ));
+            }
+            Ballot::Verify(request, next) => {
+                request.validate()?;
+                let _guard = self.log.apply_lock.lock();
+                let current = self
+                    .state
+                    .configuration()?
+                    .ok_or_else(|| Error::conflict("learner has no configuration"))?;
+                current.require_successor(&next)?;
+                let member = self.state.member(self.replica);
+                let meta = self
+                    .state
+                    .load_meta()?
+                    .ok_or_else(|| Error::conflict("missing learner metadata"))?;
+                if current.learners.get(&self.replica) != Some(&member.store)
+                    || current.disks.get(&self.replica) != Some(&self.disks)
+                    || next.joint.is_empty()
+                    || !current.is_voter(request.candidate)
+                    || meta.current_term != request.term
+                    || meta.leader.is_some_and(|id| id != request.candidate)
+                    || self.last_log() != LogCursor::new(request.last_term, request.last_order)
+                    || request.last_order != self.applied_order()
+                    || request.last_order.checked_add(1) != Some(next.order)
+                {
+                    return Err(Error::conflict("learner is not caught up with the leader"));
+                }
+                // Verification may arrive before the first heartbeat.
+                self.state.bind_leader(request.term, request.candidate)?;
+                self.runtime.require_leadable()?;
+                self.require_proof(&current)?;
+                return Ok(BallotReply::Verified(
+                    member,
+                    crate::state::Installed::new(next)?.id(),
+                ));
+            }
+            Ballot::PreVote(request, config, _) | Ballot::Elect(request, config) => {
+                (request, config)
+            }
+            Ballot::Controller(_) => return Err(Error::conflict("expected a storage ballot")),
+        };
+        request.validate()?;
+        if request.group != self.group {
+            return Err(Error::InvalidArgument("vote request group mismatch".into()));
+        }
         #[cfg(any(test, feature = "test-diagnostics"))]
-        let probe = self.trace_apply(new_term, min_required_order, false);
+        let probe = self.trace_apply(request.term, request.last_order, false);
         let _guard = self.log.apply_lock.lock();
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
-        self.require_projected()?;
-        self.runtime.require_leadable()?;
-
+        if contact.is_some_and(|at_start| self.election_contact() != at_start) {
+            return Err(Error::conflict("election interrupted by newer contact"));
+        }
         let meta = self
             .state
             .load_meta()?
-            .ok_or_else(|| Error::Conflict("replica metadata not initialized".into()))?;
-        let owns_term = new_term == meta.current_term && meta.voted_for == Some(self.replica);
-        if new_term < meta.current_term || (new_term == meta.current_term && !owns_term) {
-            return Err(PromoteTermRequest::stale_term_error(
-                new_term,
-                meta.current_term,
-            ));
+            .ok_or_else(|| Error::conflict("missing voter metadata"))?;
+        if request.term < meta.current_term || (preview && request.term == meta.current_term) {
+            return Ok(BallotReply::Vote(VoteReply {
+                term: meta.current_term,
+                granted: false,
+            }));
         }
-
-        let durable_order = self.runtime.last_order();
-        if durable_order < min_required_order {
-            return Err(Error::Conflict(format!(
-                "replica durable order {durable_order} lags behind required order {min_required_order}"
-            ).into()));
+        config.validate()?;
+        if !config.is_voter(self.replica)
+            || !config.is_voter(request.candidate)
+            || config.store(self.replica) != Some(self.state.member(self.replica).store)
+        {
+            return Err(Error::conflict("ballot outside voter configuration"));
         }
-
-        if !owns_term {
-            let (_, granted) = self.state.cast_vote(new_term, self.replica, true)?;
-            if !granted {
-                return Err(PromoteTermRequest::stale_term_error(
-                    new_term,
-                    meta.current_term,
-                ));
+        if preview {
+            if self.applied_order() < self.log.committed_floor()? {
+                return Err(Error::conflict("certified prefix awaits projection"));
+            }
+        } else {
+            self.require_projected()?;
+        }
+        match self.state.configuration()? {
+            None => {
+                self.check_initial(&config)?;
+                if !preview {
+                    self.state.bootstrap(&config)?;
+                }
+            }
+            Some(current) => {
+                if current.retired.contains(&request.candidate)
+                    || current.store(self.replica) != config.store(self.replica)
+                    || current
+                        .store(request.candidate)
+                        .is_some_and(|id| Some(id) != config.store(request.candidate))
+                {
+                    return Err(Error::conflict("retired or replaced voter"));
+                }
+                if current.learners.contains_key(&self.replica) {
+                    current.require_successor(&config)?;
+                    self.require_proof(&current)?;
+                }
             }
         }
-        self.notify_step_down(new_term);
-        Ok(durable_order)
+        let last = self.last_log();
+        if preview {
+            let held = !transfer
+                && self
+                    .presence
+                    .get()
+                    .is_some_and(|heard| heard.refuses(meta.current_term, &request));
+            return Ok(BallotReply::Vote(VoteReply {
+                term: meta.current_term,
+                granted: !held
+                    && crate::evaluate_vote_request(
+                        meta.current_term,
+                        meta.voted_for,
+                        last,
+                        &request,
+                    )
+                    .granted,
+            }));
+        }
+        let (meta, granted) = self.state.cast_vote(&request, last)?;
+        if granted && request.candidate != self.replica {
+            self.contact.fetch_add(1, Ordering::Release);
+        }
+        self.notify_step_down(meta.current_term);
+        Ok(BallotReply::Vote(VoteReply {
+            term: meta.current_term,
+            granted,
+        }))
     }
 
-    /// Establish verified Primary leadership for the term this replica owns: build a
-    /// [`QuorumCoordinator`] at `config.term`, confirm it with a quorum `ReadFence(config.term)`
-    /// (fencing any returning stale Primary), and attach it to this applier.
-    ///
-    /// Fails closed (coordinator shut down, nothing attached) unless this replica durably owns
-    /// `config.term` (see [`Self::promote_to_term`]) and the quorum read fence succeeds.
-    pub fn assume_leadership(
+    pub fn campaign(
         &self,
         config: QuorumConfig,
         peers: Vec<QuorumPeer>,
-    ) -> Result<std::sync::Arc<QuorumCoordinator>> {
+    ) -> Result<Arc<QuorumCoordinator>> {
+        let pending = self.establishing.lock().take();
+        if let Some((coord, barrier)) = pending
+            && !coord.is_stepped_down()
+            && self.current_term()? == coord.term()
+        {
+            return self.establish(coord, barrier);
+        }
+        crate::election::campaign(self, config, peers)
+    }
+
+    // An interrupted switch can leave a membership entry behind the next
+    // candidate's barrier. A joint entry already needs both voter sets. A
+    // final entry keeps them until the decision reaches the apply cursor.
+    fn next_configuration(&self, active: &Configuration) -> Result<Option<Configuration>> {
+        let mut cursor = self.applied_order().max(active.order);
+        let last = self.last_log().order;
+        while cursor < last {
+            let end = cursor + 1;
+            let (_, entry) = self
+                .log
+                .held_entries(cursor, end)?
+                .pop()
+                .ok_or_else(|| Error::corruption("missing election suffix"))?;
+            cursor = end;
+            if entry.shard_id != 0 {
+                continue;
+            }
+            let descriptor =
+                volume::journal::approval::Decision::descriptor_bytes(&entry.mutation)?;
+            if let Some(raw) = descriptor.strip_prefix(Configuration::KEY) {
+                let next = Configuration::decode(raw)?;
+                if next.order != cursor {
+                    return Err(Error::corruption("membership position mismatch"));
+                }
+                active.require_successor(&next)?;
+                return Ok(Some(next));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn electors(
+        &self,
+        config: &QuorumConfig,
+        peers: &[QuorumPeer],
+    ) -> Result<Configuration> {
+        config.validate_membership(peers)?;
         if config.group != self.group || config.replica != self.replica {
-            return Err(Error::InvalidArgument(
-                "leadership config does not match this replica".into(),
-            ));
+            return Err(Error::conflict("lane identity mismatch"));
         }
-        let meta = self
-            .state
-            .load_meta()?
-            .ok_or_else(|| Error::Conflict("replica metadata not initialized".into()))?;
-        if meta.current_term != config.term || meta.voted_for != Some(self.replica) {
-            return Err(PromoteTermRequest::stale_term_error(
-                config.term,
-                meta.current_term,
-            ));
+        let elector = if let Some(active) = self.state.configuration()? {
+            self.next_configuration(&active)?
+                .filter(|next| !next.joint.is_empty())
+                .unwrap_or(active)
+        } else {
+            let mut voters = std::collections::BTreeMap::from([(
+                self.replica,
+                self.state.member(self.replica).store,
+            )]);
+            let mut disks = std::collections::BTreeMap::from([(self.replica, self.disks.clone())]);
+            for (id, reply) in
+                crate::election::ballots(config, peers, Ballot::Identify(self.group, self.replica))?
+            {
+                if !self.bootstrap.contains(&id) {
+                    continue;
+                }
+                let BallotReply::Identity(member, inventory, _) = reply else {
+                    return Err(Error::conflict("missing voter identity"));
+                };
+                if member.replica != id {
+                    return Err(Error::conflict("unexpected voter identity"));
+                }
+                voters.insert(id, member.store);
+                disks.insert(id, inventory);
+            }
+            let initial = Configuration {
+                final_order: Some(0),
+                order: 0,
+                voters,
+                disks,
+                retiring: None,
+                retired: Default::default(),
+                joint: Default::default(),
+                learners: Default::default(),
+                replaced: Default::default(),
+            };
+            self.check_initial(&initial)?;
+            initial
+        };
+        if !elector.is_voter(self.replica)
+            || elector.store(self.replica) != Some(self.state.member(self.replica).store)
+            || elector
+                .voters
+                .keys()
+                .chain(elector.joint.keys())
+                .any(|id| *id != self.replica && !peers.iter().any(|p| p.replica == *id))
+        {
+            return Err(Error::conflict("election does not match the lane voters"));
         }
-        let coordinator =
-            QuorumCoordinator::new(config, peers, self.state.clone(), self.log.clone())?;
-        if let Err(error) = coordinator.read_fence(self.last_log().order) {
-            coordinator.shutdown();
+        Ok(elector)
+    }
+    fn check_initial(&self, config: &Configuration) -> Result<()> {
+        config.validate()?;
+        if config.order != 0
+            || !config.joint.is_empty()
+            || !config.learners.is_empty()
+            || config.disks.get(&self.replica) != Some(&self.disks)
+            || !config.voters.keys().eq(self.bootstrap.iter())
+            || config.store(self.replica) != Some(self.state.member(self.replica).store)
+            || self.last_log().order != 0
+        {
+            return Err(Error::conflict("invalid initial voter set"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lead(
+        &self,
+        config: QuorumConfig,
+        peers: Vec<QuorumPeer>,
+        elected: LogCursor,
+        voters: Configuration,
+    ) -> Result<Arc<QuorumCoordinator>> {
+        let (coordinator, barrier) = {
+            let _guard = self.log.apply_lock.lock();
+            if self.last_log() != elected {
+                return Err(Error::conflict("candidate log changed during election"));
+            }
+            self.state.bind_leader(config.term, self.replica)?;
+            let coordinator = QuorumCoordinator::new(
+                config,
+                peers,
+                self.state.clone(),
+                self.log.clone(),
+                voters,
+                self.presence.get().cloned(),
+            )?;
+            self.attach_coordinator(&coordinator);
+            let barrier = coordinator.append_control(None)?;
+            (coordinator, barrier)
+        };
+        self.establish(coordinator, barrier)
+    }
+
+    fn establish(
+        &self,
+        coordinator: Arc<QuorumCoordinator>,
+        barrier: ReplicatedBatch,
+    ) -> Result<Arc<QuorumCoordinator>> {
+        let result = self.confirm_barrier(&coordinator, &barrier);
+        if let Err(error) = result {
+            if !coordinator.is_stepped_down() && self.current_term()? == coordinator.term() {
+                *self.establishing.lock() = Some((coordinator, barrier));
+            }
             return Err(error);
         }
-        self.attach_coordinator(&coordinator);
         Ok(coordinator)
+    }
+
+    fn confirm_barrier(
+        &self,
+        coordinator: &QuorumCoordinator,
+        barrier: &ReplicatedBatch,
+    ) -> Result<()> {
+        let order = barrier.last_order();
+        if coordinator.committed_order() < order {
+            coordinator.replicate_batch(barrier.clone())?;
+        }
+        let _guard = self.log.apply_lock.lock();
+        if self.current_term()? != coordinator.term() || coordinator.is_stepped_down() {
+            return Err(Error::conflict("term changed during election"));
+        }
+        self.log.commit_through(order)?;
+        drop(_guard);
+        coordinator.announce_control(barrier.clone(), &coordinator.configuration())?;
+        coordinator.publish_configuration()?;
+        coordinator.begin_batch()?;
+        Ok(())
     }
 
     /// Pull only a peer's committed prefix. A probe term is not leader authority.
     pub fn catch_up_from(&self, peer: &dyn QuorumReplica) -> Result<CatchupReport> {
+        // The group may drop a body before a learner has proved it. Nothing
+        // older can then be proved, so the learner takes a later cut.
+        let mut unproved = match self.prove_snapshot() {
+            Err(error) if crate::BodyRefusal::of(&error).is_some() => Some(error),
+            other => other.map(|()| None)?,
+        };
         let mut applied_batches = 0u64;
         let mut applied_entries = 0u64;
         let mut last_term = self.current_term()?;
         let mut cursor = self.log.committed_floor()?;
 
-        loop {
+        'fetch: loop {
             let min_term = self.current_term()?;
             let reply = peer.fetch_log(FetchLogRequest {
+                requester_store: self.state.member(self.replica).store.0,
                 group: self.group,
                 requester: self.replica,
                 min_term,
@@ -265,6 +595,21 @@ impl ReplicaApplier {
                 max_bytes: MAX_FETCH_LOG_BYTES as u32,
             })?;
 
+            let Some(config) = self.state.installed()? else {
+                if self.bootstrap.contains(&self.replica) {
+                    return Err(Error::conflict("missing voter configuration"));
+                }
+                cursor = self.install_snapshot(peer, reply.term)?.order;
+                last_term = reply.term;
+                continue;
+            };
+            if !self.follows(&config, peer.replica_id())?
+                || config
+                    .store(peer.replica_id())
+                    .is_some_and(|id| id.0 != reply.source_store)
+            {
+                return Err(Error::conflict("unexpected catch-up source"));
+            }
             if reply.term < min_term {
                 return Err(Error::Conflict(
                     format!(
@@ -277,14 +622,22 @@ impl ReplicaApplier {
             if reply.term > min_term {
                 last_term = self.observe_term(reply.term)?;
             }
-            if reply.is_cursor_pruned(cursor) {
-                return Err(CatchupLog::follower_lags_retained_error(
-                    cursor,
-                    reply.earliest_retained_order,
-                ));
+            if let Some(error) = unproved.take() {
+                if reply.leader_commit <= cursor {
+                    return Err(error);
+                }
+                cursor = self.install_snapshot(peer, reply.term)?.order;
+                continue;
             }
-            if reply.batches.is_empty() || cursor >= reply.leader_commit {
+            if reply.is_cursor_pruned(cursor) {
+                cursor = self.install_snapshot(peer, reply.term)?.order;
+                continue;
+            }
+            if cursor >= reply.leader_commit {
                 break;
+            }
+            if reply.batches.is_empty() {
+                return Err(Error::conflict("missing committed catch-up entries"));
             }
 
             for batch in reply.batches {
@@ -299,7 +652,17 @@ impl ReplicaApplier {
                 }
                 let entry_count = batch.entries.len() as u64;
                 let before = self.log.committed_floor()?;
-                match self.apply_batch(&batch, Some(reply.term))? {
+                let applied = match self.apply_batch(&batch, Some(reply.term)) {
+                    Err(error)
+                        if crate::BodyRefusal::of(&error).is_some()
+                            && batch.last_order() < reply.leader_commit =>
+                    {
+                        unproved = Some(error);
+                        continue 'fetch;
+                    }
+                    applied => applied?,
+                };
+                match applied {
                     ReplicateReply::Accepted {
                         term,
                         durable_order,
@@ -324,13 +687,21 @@ impl ReplicaApplier {
                     }
                 }
             }
-            if !reply.has_more || cursor >= reply.leader_commit {
+            if cursor >= reply.leader_commit {
                 break;
+            }
+            if !reply.has_more {
+                return Err(Error::conflict("incomplete committed catch-up range"));
             }
         }
 
+        let _guard = self.log.apply_lock.lock();
+        if self.current_term()? != last_term {
+            return Err(Error::conflict("term changed during catch-up"));
+        }
         self.log.commit_through(cursor)?;
         self.require_projected()?;
+        self.confirm_projection(last_term, cursor)?;
         Ok(CatchupReport {
             applied_batches,
             applied_entries,
@@ -339,11 +710,68 @@ impl ReplicaApplier {
         })
     }
 
+    // A member that missed a replacement knows the newcomer only as the leader
+    // it follows.
+    fn follows(&self, config: &Configuration, peer: ReplicaId) -> Result<bool> {
+        Ok(config.is_voter(peer)
+            || self
+                .state
+                .load_meta()?
+                .is_some_and(|meta| meta.leader == Some(peer)))
+    }
+
+    fn participants(&self, current: &crate::state::Installed, sender: ReplicaId) -> Result<()> {
+        if current.store(self.replica) != Some(self.state.member(self.replica).store)
+            || (!current.is_voter(sender) && !current.learners.contains_key(&sender))
+        {
+            return Err(Error::conflict("unknown or retired replication member"));
+        }
+        Ok(())
+    }
+
     fn coordinator_ref(&self) -> Option<Arc<QuorumCoordinator>> {
         self.coordinator.lock().as_ref().and_then(Weak::upgrade)
     }
 
+    /// A follower needs live evidence that it has projected a decision from this term.
+    pub fn expire_confirmation(&self) {
+        self.confirmed.store(0, Ordering::Release);
+    }
+    pub fn election_contact(&self) -> u64 {
+        self.contact.load(Ordering::Acquire)
+    }
+    pub fn confirmed_leader(&self) -> Option<ReplicaId> {
+        let meta = self.state.load_meta().ok()??;
+        (meta.current_term == self.confirmed_term())
+            .then_some(meta.leader)
+            .flatten()
+    }
+    pub fn confirmed_term(&self) -> AuthorityTerm {
+        AuthorityTerm(self.confirmed.load(Ordering::Acquire))
+    }
+
+    fn confirm_projection(&self, term: AuthorityTerm, through: u64) -> Result<()> {
+        if !self.state.configuration()?.is_some_and(|cfg| {
+            cfg.is_voter(self.replica)
+                && cfg.store(self.replica) == Some(self.state.member(self.replica).store)
+        }) {
+            self.confirmed.store(0, Ordering::Release);
+            return Ok(());
+        }
+        if through > 0
+            && self.confirmed_term() != term
+            && self.applied_order() >= through
+            && self.log.term_at(through)? == Some(term)
+        {
+            self.confirmed.store(term.get(), Ordering::Release);
+        }
+        Ok(())
+    }
+
     fn notify_step_down(&self, higher_term: AuthorityTerm) {
+        if higher_term > self.confirmed_term() {
+            self.confirmed.store(0, Ordering::Release);
+        }
         let mut deposed = false;
         if let Some(coord) = self.coordinator_ref()
             && higher_term > coord.term()
@@ -390,22 +818,42 @@ impl ReplicaApplier {
         #[cfg(any(test, feature = "test-diagnostics"))]
         let probe = self.trace_apply(rpc_term, batch.last_order(), false);
         let mut leader_match = self.log.apply_lock.lock();
+        let (mut meta, mut current) = self.state.authority()?;
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
-
-        let mut meta = self
-            .state
-            .load_meta()?
-            .ok_or_else(|| Error::Conflict("replica metadata not initialized".into()))?;
 
         if rpc_term < meta.current_term {
             return Ok(ReplicateReply::StaleTerm {
                 current_term: meta.current_term,
             });
         }
-        if rpc_term > meta.current_term {
-            meta = self.state.advance_term(rpc_term)?;
+        if self.applied_order() < self.log.committed_floor()? {
+            self.require_projected()?;
+            (meta, current) = self.state.authority()?;
+        }
+        let active = &current.config;
+        // Its own vote in this term admits a candidate this configuration does
+        // not name yet. The entry that names it arrives with the appends.
+        let chosen = rpc_term == meta.current_term && meta.voted_for == Some(batch.leader);
+        if authority_term.is_none() && !chosen {
+            self.participants(&current, batch.leader)?;
+            if !active.is_voter(batch.leader)
+                && !self
+                    .next_configuration(active)?
+                    .is_some_and(|c| c.is_voter(batch.leader))
+            {
+                return Err(Error::conflict("append sender is not a voter"));
+            }
+        }
+        // Fetch transfers a committed prefix and gives its source no authority.
+        if authority_term.is_none()
+            && (rpc_term != meta.current_term || meta.leader != Some(batch.leader))
+        {
+            meta = self.state.bind_leader(rpc_term, batch.leader)?;
             self.notify_step_down(rpc_term);
+        }
+        if authority_term.is_none() {
+            self.leader_heard(meta.current_term, batch.leader);
         }
         let gap = |cursor: LogCursor| ReplicateReply::LogGap {
             term: meta.current_term,
@@ -417,6 +865,7 @@ impl ReplicaApplier {
         // predecessors may already be pruned; their overlapping entries are compared below.
         let local = self.log.last_log()?;
         if batch.prev_order > local.order {
+            self.expire_confirmation();
             return Ok(gap(local));
         }
         let floor = self.log.committed_floor()?;
@@ -435,6 +884,14 @@ impl ReplicaApplier {
                     .truncate_locked(batch.prev_order - 1, &mut leader_match)?;
                 return Ok(gap(self.log.last_log()?));
             }
+        }
+
+        if batch.entries.is_empty() && batch.prev_order <= self.applied_order() {
+            self.confirm_projection(meta.current_term, batch.prev_order)?;
+            return Ok(ReplicateReply::Accepted {
+                term: meta.current_term,
+                durable_order: batch.prev_order,
+            });
         }
 
         // Entries this replica already holds are verified against what it actually holds: a
@@ -469,6 +926,57 @@ impl ReplicaApplier {
         let pre_commit = batch.leader_commit.min(prefix);
         self.log.commit_through(pre_commit)?;
 
+        // A learner takes over the outgoing disks. Pin new bodies through
+        // the append, including a retransmission of an uncommitted suffix.
+        if pre_commit > floor {
+            current = self
+                .state
+                .installed()?
+                .ok_or_else(|| Error::conflict("missing projected membership"))?;
+        }
+        let active = &current.config;
+        self.require_proof(active)?;
+        let proof = if !active.voters.contains_key(&self.replica)
+            && batch.last_order() > floor.max(pre_commit)
+        {
+            let proposed;
+            let under = if active.learners.contains_key(&self.replica) {
+                proposed = active.joint_configuration()?;
+                &proposed
+            } else {
+                active.as_ref()
+            };
+            let start = batch
+                .entries
+                .partition_point(|entry| entry.order <= floor.max(pre_commit));
+            let before = (
+                self.state.load_meta()?,
+                self.log.last_log()?,
+                self.applied_order(),
+            );
+            drop(leader_match);
+            let proof = self.runtime.verify_bodies(under, &batch.entries[start..])?;
+            leader_match = self.log.apply_lock.lock();
+            if before
+                != (
+                    self.state.load_meta()?,
+                    self.log.last_log()?,
+                    self.applied_order(),
+                )
+                || self
+                    .state
+                    .installed()?
+                    .is_none_or(|now| now.id() != current.id())
+            {
+                return Err(Error::conflict(
+                    "learner advanced during verification; retry",
+                ));
+            }
+            proof.validate()?;
+            Some(proof)
+        } else {
+            None
+        };
         let wrapped_mutations: Vec<Option<Vec<u8>>> = batch.entries[matched..]
             .iter()
             .map(|entry| {
@@ -494,6 +1002,9 @@ impl ReplicaApplier {
             ));
         }
 
+        if let Some(held) = proof {
+            held.validate()?;
+        }
         let matched_through = batch.last_order();
         if authority_term.is_none() {
             leader_match.record(meta.current_term, batch.leader, matched_through);
@@ -501,6 +1012,9 @@ impl ReplicaApplier {
         let post_commit = batch.leader_commit.min(matched_through);
         if post_commit > pre_commit {
             self.log.commit_through(post_commit)?;
+        }
+        if authority_term.is_none() && post_commit == batch.leader_commit {
+            self.confirm_projection(meta.current_term, post_commit)?;
         }
         self.runtime.notify_checkpoint_if_needed();
 
@@ -530,20 +1044,26 @@ impl QuorumReplica for ReplicaApplier {
         let leader_match = self.log.apply_lock.lock();
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
-        let mut meta = self
-            .state
-            .load_meta()?
-            .ok_or_else(|| Error::Conflict("replica metadata not initialized".into()))?;
-
+        self.require_projected()?;
+        let (mut meta, current) = self.state.authority()?;
         if request.term < meta.current_term {
             return Ok(ReadFenceReply::StaleTerm {
                 current_term: meta.current_term,
             });
         }
-        if request.term > meta.current_term {
-            meta = self.state.advance_term(request.term)?;
+        self.participants(&current, request.leader)?;
+        let active = &current.config;
+        if !active.is_voter(request.leader) || !active.is_voter(self.replica) {
+            return Err(Error::conflict("read fence sender is not a voter"));
+        }
+        if request.term > meta.current_term || meta.leader.is_none() {
+            meta = self.state.bind_leader(request.term, request.leader)?;
             self.notify_step_down(request.term);
         }
+        if meta.leader.is_some_and(|leader| leader != request.leader) {
+            return Err(Error::conflict("fence sender does not lead this term"));
+        }
+        self.leader_heard(meta.current_term, request.leader);
         if let Some(through) =
             leader_match.through(meta.current_term, request.leader, request.read_order)
         {
@@ -558,29 +1078,16 @@ impl QuorumReplica for ReplicaApplier {
         })
     }
 
-    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
-        request.validate()?;
-        if request.group != self.group {
-            return Err(Error::InvalidArgument("vote request group mismatch".into()));
-        }
-        #[cfg(any(test, feature = "test-diagnostics"))]
-        let probe = self.trace_apply(request.term, request.last_order, false);
-        let _guard = self.log.apply_lock.lock();
-        #[cfg(any(test, feature = "test-diagnostics"))]
-        let _hold = probe.acquired();
-        self.require_projected()?;
-        let candidate_log = LogCursor::new(request.last_term, request.last_order);
-        let up_to_date = crate::election::is_log_up_to_date(candidate_log, self.last_log());
-        let (meta, granted) = self
-            .state
-            .cast_vote(request.term, request.candidate, up_to_date)?;
-        self.notify_step_down(meta.current_term);
-        Ok(VoteReply {
-            term: meta.current_term,
-            granted,
-        })
+    fn ballot(&self, ballot: Ballot) -> Result<BallotReply> {
+        self.cast_ballot(ballot, None)
     }
 
+    fn checkpoint_page(
+        &self,
+        request: contracts::replication::CheckpointRequest,
+    ) -> Result<contracts::replication::CheckpointPage> {
+        self.transfer(request)
+    }
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
         request.validate()?;
         if request.group != self.group() {
@@ -599,17 +1106,39 @@ impl QuorumReplica for ReplicaApplier {
                 .into(),
             ));
         }
+        let config = self
+            .state
+            .configuration()?
+            .ok_or_else(|| Error::conflict("no active voter configuration"))?;
+        if config.store(request.requester).map(|s| s.0) != Some(request.requester_store)
+            || config.store(self.replica) != Some(self.state.member(self.replica).store)
+        {
+            return Err(Error::conflict("unknown fetch participant"));
+        }
         // Only a leader push can ship speculative entries. The archive contains commits only.
         let archive = self.replicated_log().archive();
+        // A learner never replays from the start: it asks at zero for the term,
+        // then takes a checkpoint, however far the log has been pruned.
+        let from_start =
+            request.after_order == 0 && config.learners.contains_key(&request.requester);
         let slice = archive.fetch(
-            request.after_order,
+            if from_start
+                || request.after_order.saturating_add(1) < archive.earliest_retained_order()
+            {
+                archive.last_order()
+            } else {
+                request.after_order
+            },
             request.max_entries as usize,
             request.max_bytes as usize,
         )?;
         Ok(FetchLogReply {
+            source_store: self.state.member(self.replica).store.0,
             term: meta.current_term,
             leader_commit: archive.last_order(),
-            earliest_retained_order: slice.earliest_retained_order,
+            earliest_retained_order: slice
+                .earliest_retained_order
+                .max(archive.earliest_retained_order()),
             batches: slice.batches,
             has_more: slice.has_more,
         })

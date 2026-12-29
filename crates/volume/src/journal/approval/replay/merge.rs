@@ -140,7 +140,6 @@ pub(super) fn merge_from(
             lane,
             shard: streams[lane].shard,
             extent: record.extent(),
-            sequence: record.sequence(),
         };
         let mut cuts = ends;
         cuts[lane] = record.cut;
@@ -175,19 +174,6 @@ pub(super) fn stamp(
     dst[28..44].copy_from_slice(&origin_incarnation);
     dst[44..52].copy_from_slice(&origin_sequence.to_be_bytes());
     dst[52] = u8::from(quorum);
-}
-
-pub(super) fn derive_operation_id(incarnation: [u8; 16], sequence: u64, part: u8) -> u128 {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"gamja/journal/operation/v1");
-    hash.update(&incarnation);
-    hash.update(&sequence.to_be_bytes());
-    if part != 0 {
-        hash.update(&[part]);
-    }
-    let mut first16 = [0u8; 16];
-    first16.copy_from_slice(&hash.finalize().as_bytes()[..16]);
-    u128::from_be_bytes(first16) >> 1
 }
 
 pub(super) const APPROVAL_CHECKPOINT_KEY_BYTES: usize = 32;

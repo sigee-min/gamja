@@ -40,7 +40,6 @@ fn command_key(ds: DatasetId) -> Vec<u8> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 enum Stage {
-    Outbox,
     Metadata,
     Filesystem,
     Blobs,
@@ -84,10 +83,7 @@ impl Cursor {
 
 fn current(pool: &Pool, ds: DatasetId, key: &[u8]) -> Result<Option<Cursor>> {
     let snapshot = pool.store.snapshot()?;
-    let value = match snapshot.get(&MetadataStore::retired_key(ds))? {
-        Some(value) => Some(value),
-        None => snapshot.get(key)?,
-    };
+    let value = snapshot.get(&MetadataStore::retired_key(ds))?;
     value.as_deref().map(|v| Cursor::decode(key, v)).transpose()
 }
 
@@ -176,14 +172,9 @@ pub(super) fn project(
     fenced(pool, ds)?;
     prepare_stage(pool, ds, previous, cmd.stage)?;
     let marker = MetadataStore::retired_key(ds);
-    let destination = if cmd.stage == Stage::Outbox {
-        key
-    } else {
-        &marker
-    };
     let ack = |count: usize| {
         let mut writes = vec![(
-            destination.to_vec(),
+            marker.to_vec(),
             Cursor {
                 deleted: count as u8,
                 ..cmd
@@ -196,10 +187,7 @@ pub(super) fn project(
         writes
     };
     let stage = |raw: &mut dyn volume::kv::RawKv, count: usize| -> Result<()> {
-        let before = match raw.get(&marker)? {
-            Some(v) => Some(v),
-            None => raw.get(key)?,
-        };
+        let before = raw.get(&marker)?;
         if before
             .as_deref()
             .map(|v| Cursor::decode(key, v))
@@ -208,16 +196,12 @@ pub(super) fn project(
         {
             return Err(Error::Conflict("concurrent dataset purge".into()));
         }
-        if cmd.stage == Stage::Metadata && previous.is_some_and(|p| p.stage == Stage::Outbox) {
-            raw.delete(key)?;
-        }
         for (k, v) in ack(count) {
             raw.put(&k, &v)?;
         }
         Ok(())
     };
     match cmd.stage {
-        Stage::Outbox => pool.metadata.purge_dataset_outbox_batch(ds, LIMIT, stage)?,
         Stage::Metadata => pool.metadata.purge_dataset_batch(ds, LIMIT, stage)?,
         Stage::Filesystem => pool.apply_filesystem_purge(ds, LIMIT, origin.is_some(), ack)?,
         Stage::Blobs | Stage::Finish => {
@@ -289,9 +273,6 @@ impl Runtime {
         Ok(usize::from(ack.deleted))
     }
 
-    pub fn purge_dataset_outbox_batch(&self, ds: DatasetId) -> Result<usize> {
-        self.purge(ds, Stage::Outbox)
-    }
     pub fn purge_dataset_metadata_batch(&self, ds: DatasetId) -> Result<usize> {
         if !self.checkpoint_for_retirement(ds)? {
             return Err(Error::Conflict("dataset checkpoint pending".into()));

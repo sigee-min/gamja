@@ -150,7 +150,8 @@ impl ObjectProfileEnforcer {
             .containers(ContainerKind::Bucket)?
             .into_iter()
             .find(|c| c.dataset == dataset.0)
-            .map(|c| c.bucket_instance());
+            .map(|c| c.bucket_instance())
+            .transpose()?;
         let Some(instance): Option<BucketInstance> = instance else {
             return Ok(None);
         };

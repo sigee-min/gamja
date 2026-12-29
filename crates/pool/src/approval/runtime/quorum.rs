@@ -55,6 +55,13 @@ impl Runtime {
     ) -> Result<Option<Arc<replication::QuorumCoordinator>>> {
         self.require_healthy()?;
         self.bound.shared.executor.require_leadable()?;
+        // The campaign has confirmed every lane. Reconcile the shared CAS once,
+        // before taking the frontier or the quorum lock used by live traffic.
+        if self.shard_id() == 0
+            && let Some(fabric) = self.pool().blob.fabric()
+        {
+            fabric.restore_body_counts()?;
+        }
         let _retention = retention_change();
         // A writer admitted before demotion must finish or fail as a
         // follower before it could submit under a new primary term.
@@ -220,12 +227,13 @@ impl contracts::storage::KvDurabilityPort for Runtime {
     ) -> Result<Option<Box<dyn contracts::slab::acquisition::TableAcquisitions>>> {
         self.require_writable()?;
         match self.quorum_mode()? {
-            QuorumMode::Primary(coord) if coord.quorum_size() >= 2 => {
-                self.begin_table_acquisitions(coord.term()).map(Some)
-            }
+            QuorumMode::Primary(coord) => self.begin_table_acquisitions(coord.term()).map(Some),
             QuorumMode::Follower => {
                 Err(Error::Conflict("follower cannot stage table writes".into()))
             }
+            QuorumMode::Standalone if self.pool().blob.fabric().is_some() => self
+                .begin_table_acquisitions(contracts::replication::AuthorityTerm(0))
+                .map(Some),
             _ => Ok(None),
         }
     }
@@ -240,9 +248,7 @@ impl contracts::storage::KvDurabilityPort for Runtime {
         let term = match self.quorum_mode()? {
             QuorumMode::Standalone => None,
             QuorumMode::Primary(coord)
-                if coord.quorum_size() >= 2
-                    && !coord.is_stepped_down()
-                    && coord.term() == coord.current_term() =>
+                if !coord.is_stepped_down() && coord.term() == coord.current_term() =>
             {
                 Some(coord.term().0)
             }
@@ -262,9 +268,7 @@ impl contracts::storage::KvDurabilityPort for Runtime {
         if epoch != decision.epoch() {
             return Err(Error::Conflict("stale acquisition epoch".into()));
         }
-        let Some(term) = epoch.term else {
-            return decision.apply_local();
-        };
+        let term = epoch.term.unwrap_or(0);
         let batch = table_kv::ValidatedTableKvBatch::acquisition(
             &self.pool().store,
             decision.encoded()?.into(),
@@ -348,7 +352,200 @@ fn kv_commit_status(applied: bool) -> Result<contracts::storage::KvCommitStatus>
     })
 }
 
+impl Runtime {
+    /// Restore acquired and committed pins from the checkpoint. Closed
+    /// receipts settle retries without recreating a pin on the newcomer.
+    fn restore_receipts(&self) -> Result<()> {
+        let pool = &self.bound.pool;
+        let fabric = pool
+            .blob
+            .fabric()
+            .ok_or_else(|| Error::corruption("missing approval slab fabric"))?;
+        // The checkpoint also carries the move rows, and the first lane
+        // installs them before any lane pins or proves a body.
+        fabric.load_forwards()?;
+        fabric.reset_receipt_index(self.shard_id());
+        self.index_receipts(true)?;
+        crate::approval::acquisition::reconcile(&pool.store, fabric)
+    }
+
+    /// Build the same queues on every member before applying new decisions.
+    /// A takeover then already has the predecessor's unfinished sweep.
+    pub(super) fn index_receipts(&self, restore: bool) -> Result<()> {
+        use contracts::slab::acquisition::{AcquisitionState as State, PREFIX, Receipt};
+        let pool = self.pool();
+        let Some(fabric) = pool.blob.fabric() else {
+            return Ok(());
+        };
+        crate::scan_prefix_paged(&pool.store.snapshot()?, PREFIX).visit(|k, v| {
+            let Receipt(id, state) = Receipt::decode(k, v)?;
+            fabric.observe_receipt(
+                id.token(),
+                matches!(state, State::Retired(..) | State::Abandoned(_)),
+            );
+            if restore && let State::Acquired(ptr) | State::Committed(ptr, _) = state {
+                fabric.apply_acquisition(id.token(), ptr)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A proof by this device as the member `under` names for its store. A
+    /// replaced or reformatted disk is another store and names no member.
+    fn member_proof(
+        &self,
+        under: &contracts::replication::Configuration,
+    ) -> Result<replication::MemberProof<'_>> {
+        let pool = &self.bound.pool;
+        let store = pool.store.block_container().store_id();
+        let own = [&under.voters, &under.joint, &under.learners]
+            .into_iter()
+            .flatten()
+            .find_map(|(replica, held)| (*held == store).then_some(*replica))
+            .ok_or_else(|| Error::conflict("this store is not a configured member"))?;
+        // A successor takes over the disks that resolve to it; the others are
+        // proven by the member they resolve to.
+        let local = under
+            .disks
+            .get(&own)
+            .ok_or_else(|| Error::corruption("member without disks"))?;
+        let (replaced, moved): (
+            std::collections::BTreeMap<_, _>,
+            std::collections::BTreeMap<_, _>,
+        ) = under
+            .successors()?
+            .into_iter()
+            .partition(|(_, holder)| local.contains_key(holder));
+        let others = under
+            .disks
+            .iter()
+            .filter(|(id, _)| **id != own)
+            .flat_map(|(_, disks)| disks.keys().copied())
+            .chain(moved.into_keys())
+            .collect();
+        pool.blob
+            .fabric()
+            .ok_or_else(|| Error::corruption("missing approval slab fabric"))?
+            .name_disks(&under.disks)
+            .member_proof(replaced, others)
+    }
+}
+
 impl replication::ApprovalApplyPort for Runtime {
+    fn checkpoint_view(
+        &self,
+        cursor: contracts::replication::LogCursor,
+    ) -> Result<volume::Snapshot> {
+        self.settle_all_pending_objects()?;
+        self.bound
+            .shared
+            .executor
+            .checkpoint_view(cursor.order, cursor.term.get())
+    }
+    fn install_checkpoint(
+        &self,
+        cursor: contracts::replication::LogCursor,
+        rows: &mut replication::CheckpointRows,
+    ) -> Result<()> {
+        self.bound.shared.executor.install_checkpoint(
+            cursor.order,
+            cursor.term.get(),
+            replication::CheckpointRows::local,
+            || rows.next_row(),
+        )?;
+        self.membership_changed()
+    }
+
+    fn restore_checkpoint(&self) -> Result<()> {
+        self.restore_receipts()
+            .inspect_err(|_| self.fenced.store(true, Ordering::Release))
+    }
+
+    fn verify_bodies(
+        &self,
+        under: &contracts::replication::Configuration,
+        entries: &[contracts::replication::ReplicatedEntry],
+    ) -> Result<replication::BodyProof<'_>> {
+        let store = &self.bound.pool.store;
+        let mut proof = self.member_proof(under)?;
+        for entry in entries {
+            let mutation = volume::journal::approval::Decision::descriptor_bytes(&entry.mutation)?;
+            let payload = &entry.payload;
+            let bodies = if mutation.starts_with(contracts::table::TKV1_MAGIC) {
+                table_kv::record_bodies(store, mutation, payload)?
+            } else {
+                crate::object_approval::record_pointers(mutation, payload)?
+            };
+            for ptr in bodies {
+                proof.prove(ptr)?;
+            }
+        }
+        proof.validate()?;
+        Ok(replication::BodyProof::new(move || proof.validate()))
+    }
+
+    fn verify_stored(
+        &self,
+        under: &contracts::replication::Configuration,
+    ) -> Result<replication::BodyProof<'_>> {
+        let mut proof = self.member_proof(under)?;
+        self.settle_all_pending_objects()?;
+        let snapshot = self.bound.pool.store.snapshot()?;
+        // An interrupted checkpoint proof resumes only against the same ordered
+        // stream of identities and the same destination mapping.
+        let store = &self.bound.pool.store;
+        let key = replication::PROOF_KEY;
+        let resume = snapshot.get(key)?;
+        let mut digest = blake3::Hasher::new();
+        digest.update(&under.encode()?);
+        let mut count = 0u64;
+        let mut prove = |ptr: contracts::slab::ExtentPtr| -> Result<()> {
+            count += 1;
+            digest.update(&ptr.encode()?);
+            if let Some(progress) = resume.as_deref().filter(|v| v.len() == 40) {
+                let done = model::binary::read_u64_be(&progress[..8])?;
+                if count < done {
+                    return Ok(());
+                }
+                if count == done {
+                    if &progress[8..] != digest.finalize().as_bytes() {
+                        return Err(Error::corruption("learner proof prefix changed"));
+                    }
+                    return Ok(());
+                }
+            }
+            proof.prove(ptr)?;
+            proof.validate()?;
+            let mut value = count.to_be_bytes().to_vec();
+            value.extend_from_slice(digest.finalize().as_bytes());
+            store.transaction_wait(std::time::Duration::from_secs(2), |tx| tx.put(key, &value))
+        };
+        crate::gc::trace_snapshot_extent_roots(
+            &snapshot,
+            &[],
+            &|| Ok(()),
+            &mut |root: contracts::slab::TracedExtentRoot| prove(root.ptr),
+        )?;
+        // Acquisition receipts name the slab-backed table, SQL and queue payloads.
+        let prefix = contracts::slab::acquisition::PREFIX;
+        let mut rows = snapshot.export(Some(prefix))?;
+        while let Some(row) = rows.next_row()? {
+            if !row.key().starts_with(prefix) {
+                break;
+            }
+            if let Some(ptr) = table_kv::receipt_body(row.key(), row.value())? {
+                prove(ptr)?;
+            }
+        }
+        if let Some(progress) = resume.as_deref().filter(|v| v.len() == 40)
+            && count < model::binary::read_u64_be(&progress[..8])?
+        {
+            return Err(Error::corruption("short learner proof prefix"));
+        }
+        proof.validate()?;
+        Ok(replication::BodyProof::new(move || proof.validate()))
+    }
+
     fn require_leadable(&self) -> Result<()> {
         self.require_healthy()?;
         self.bound.shared.executor.require_leadable()
@@ -377,8 +574,12 @@ impl replication::ApprovalApplyPort for Runtime {
         self.wait_payload_room(attempt)
     }
 
-    fn append_barrier(&self, term: u64) -> Result<u64> {
-        Runtime::append_leadership_barrier(self, term)
+    fn append_control(
+        &self,
+        term: u64,
+        config: Option<&contracts::replication::Configuration>,
+    ) -> Result<u64> {
+        self.bound.shared.executor.append_control(term, config)
     }
 
     fn project_through(&self, order: u64) -> Result<u64> {

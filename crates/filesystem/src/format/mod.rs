@@ -16,7 +16,6 @@ pub(crate) const OBJECT_META: TableDefinition<u64, &[u8]> = TableDefinition::new
 pub(crate) const BLOCKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("blocks");
 pub(crate) const PREPARING: TableDefinition<&[u8], &[u8]> = TableDefinition::new("preparing");
 pub(crate) const TRUNCATES: TableDefinition<u64, u64> = TableDefinition::new("truncates");
-pub(crate) const DECISIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("decisions");
 pub const BLOCK_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_IO: usize = 1024 * 1024;
 pub const MAX_NODE_BYTES: usize = 4300;

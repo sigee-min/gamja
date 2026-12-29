@@ -179,7 +179,9 @@ impl BranchStore {
 
             let mut ops = Vec::with_capacity(8);
             let fresh_main_cut = parent_base_gen.is_none() && resolved_as_of_gen.is_none();
-            if fresh_main_cut && dataset.is_some() && self.runtime.is_some() {
+            // Generations are local to a store. This row carries the cut to
+            // every member, so later history there is numbered after the pin.
+            if base_generation > main_last_gen {
                 ops.push(OwnedKvOp::Put(
                     keys::MAIN_LAST_GEN.to_vec(),
                     base_generation.to_be_bytes().to_vec(),
@@ -272,7 +274,62 @@ impl BranchStore {
         guards.push(prior.as_deref().map_or(KvGuard::Absent(&stamp_key), |v| {
             KvGuard::Equal(&stamp_key, v)
         }));
-        self.commit_catalog_ops(staged.dataset.as_slice(), &guards, &staged.ops)?;
+        let mut retained = volume::kv::Retained::default();
+        let owner_key = [
+            crate::quota_ilm::publication::BRANCH_OWNER,
+            branch_ref.branch_id.as_bytes(),
+        ]
+        .concat();
+        if let Some(policy) = self.store.publication_policy()
+            && matches!(
+                branch_ref.scope,
+                BranchScope::Bucket(_) | BranchScope::Namespace(_)
+            )
+            && (staged.stack.is_none() || staged.extra_guard.is_some())
+        {
+            let dataset = staged.dataset.ok_or(Error::Unauthorized)?;
+            let runtime = self.runtime.as_ref().ok_or(Error::Unauthorized)?;
+            let bytes = if let Some(parent) =
+                branch_ref.parent_branch.as_ref().filter(|id| !id.is_main())
+            {
+                let key = [
+                    crate::quota_ilm::publication::BRANCH_OWNER,
+                    parent.as_bytes(),
+                ]
+                .concat();
+                let prior = self.store.get(&key)?.ok_or(Error::Unauthorized)?;
+                crate::quota_ilm::publication::branch_size(prior.as_slice(), dataset)?
+            } else if !staged.record_fork_ts {
+                let key = contracts::storage::quota_dataset_bytes_key(dataset);
+                branch::view::read_base_at(
+                    &self.store.snapshot()?,
+                    None,
+                    branch_ref.base_generation,
+                    &key,
+                )?
+                .map(|bytes| {
+                    bytes
+                        .as_ref()
+                        .try_into()
+                        .map(u64::from_be_bytes)
+                        .map_err(|_| Error::corruption("invalid historical usage"))
+                })
+                .transpose()?
+                .unwrap_or_default()
+            } else {
+                runtime.durable_dataset_bytes(dataset)?.unwrap_or_default()
+            };
+            retained = policy.retain(self.store.id(), &[(dataset, bytes)])?;
+            guards.push(KvGuard::Absent(&owner_key));
+            staged.ops.push(OwnedKvOp::Put(
+                owner_key.clone(),
+                std::mem::take(&mut retained.record),
+            ));
+        }
+        retained.decided(
+            self.commit_catalog_ops(staged.dataset.as_slice(), &guards, &staged.ops)
+                .map(|()| true),
+        )?;
         Ok(branch_ref)
     }
 }

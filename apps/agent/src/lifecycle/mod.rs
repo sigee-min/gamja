@@ -18,11 +18,8 @@ pub(crate) use ilm_worker::transition::effective_storage_from_plan;
 pub use ilm_worker::{
     AgentIlmRuntime, IlmStats, IlmTickReport, StorageProfileRegistry, TransitionFaultPoint,
 };
-pub use promote::{
-    AsyncPromotionReporter, BatchPromotionReport, GroupPromotionOutcome, promote_groups_parallel,
-};
 pub use snapshot_worker::{AgentSnapshotRuntime, SnapshotSchedulerStats, SnapshotTickReport};
-pub use workers::{AutoSealWorker, HealerWorker, OrphanGcTickReport, OrphanGcWorker};
+pub use workers::{AutoSealWorker, HealerWorker, ReclaimWorker};
 
 use gateway_kit::{ShutdownSignal, TaskSupervisor};
 use model::{Error, JitterSchedule, Result, log::Field, time::now_ms};

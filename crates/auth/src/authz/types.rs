@@ -158,28 +158,9 @@ impl PolicyRef {
     }
 }
 
-/// Stored metadata and optional root-authored boundary policy for a namespace (`authz/v1/ns/<ns>`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NamespaceRecord {
-    pub namespace: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub boundary_policy_json: Option<String>,
-    pub created_at: u64,
-    pub updated_at: u64,
-}
+pub use contracts::ownership::NamespaceRecord;
 
-/// Atomic per-namespace O(1) entity counters (`authz/v1/ns/<ns>/meta/counts`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NamespaceCounts {
-    pub policies: u64,
-    pub roles: u64,
-}
+pub use contracts::ownership::NamespaceCounts;
 
 /// Stored managed IAM policy (`authz/v1/ns/<ns>/policy/<name>`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,21 +204,8 @@ impl RoleRecord {
     }
 }
 
-/// Stored S3 bucket resource policy (`authz-resource/v1/s3/<bucket>`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResourcePolicyRecord {
-    pub bucket_id: String,
-    pub owner_generation: u64,
-    /// Resource epoch at publication. Removal and recreation cannot reuse a revision.
-    pub revision: u64,
-    pub bucket: String,
-    pub authoring_namespace: String,
-    pub policy_json: String,
-    pub updated_at: u64,
-}
-
 pub use contracts::containers::ownership::{BucketOwnerRecord, BucketOwnerState};
+pub use contracts::ownership::ResourcePolicyRecord;
 
 /// Cursor-paginated list result returned by `AuthzStore` and `/auth/v1/authz/*` list endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

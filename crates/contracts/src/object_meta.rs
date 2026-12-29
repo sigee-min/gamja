@@ -195,7 +195,7 @@ pub struct EffectiveObjectStorage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shard_replicas: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub slab_ids: Vec<u64>,
+    pub slab_ids: Vec<crate::slab::SlabRef>,
     pub tier_role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transitioned_from_version: Option<String>,

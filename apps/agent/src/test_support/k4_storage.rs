@@ -27,7 +27,7 @@ pub fn agent_config(
     tls_dir: &str,
 ) -> AgentConfig {
     let mut cfg: AgentConfig = toml::from_str(&format!(
-        "node_id={node_id:?}\nrack={rack:?}\ndevices=[{:?}]\nrpc_bind={:?}\nheartbeat_interval_ms=1000\nmax_blocking_workers=4\ndrain_timeout_seconds=15\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=true\n[limits]\nmemory_bytes={}\n[storage]\nmedia_class=\"nvme\"\nnvme_shards_per_disk=4\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[ec]\nauto_seal_enabled=false\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n",
+        "node_id={node_id:?}\nrack={rack:?}\ndevices=[{:?}]\nrpc_bind={:?}\nheartbeat_interval_ms=1000\nmax_blocking_workers=4\ndrain_timeout_seconds=15\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=true\n[limits]\nmemory_bytes={}\n[storage]\nmedia_class=\"nvme\"\nnvme_shards_per_disk=4\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[ec]\nauto_seal_enabled=false\nauto_seal_interval_secs=0\nreclaim_interval_secs=86400\n",
         data_dir.to_str().unwrap(),
         rpc_bind.to_string(),
         tls_dir,

@@ -1,10 +1,8 @@
 use super::super::branch_codec::{
     BranchObjectEntry, encode_deleted_entry, encode_receipt_entry_meta, entry_to_object_info,
 };
-use super::{
-    BranchedObjectService, ObjectBranchView, resolve_non_main_selector, validate_branch_key,
-};
-use ::model::{DatasetId, Error, ObjectCondition, ObjectMutation, PreparedReceipt, Result};
+use super::{BranchedObjectService, resolve_non_main_selector, validate_branch_key};
+use ::model::{DatasetId, Error, ObjectCondition, Result};
 use contracts::branch::{BranchId, BranchSelector};
 use std::io::Read;
 
@@ -42,15 +40,28 @@ impl BranchedObjectService {
         contracts::object_meta::validate_application_metadata(application_metadata)?;
         let view = self.open_branch_view(sel)?;
         let okey = validate_branch_key(dataset, key)?;
-        self.check_condition(dataset, key, condition, view.as_ref(), &okey)?;
 
-        let op = self.namespace.allocate_operation(dataset)?;
-        let prepared = self.blob.prepare_with_size(dataset, op, input)?;
-        let receipt = prepared.receipt;
+        let check = |raw: Option<&[u8]>| {
+            self.classify(dataset, key, condition, view.as_of_generation(), raw)
+        };
+        if condition != ObjectCondition::Any {
+            check(view.get(&okey)?.as_deref())?;
+        }
         let modified = Some(::model::time::now_secs());
         let meta_hdr = encode_receipt_entry_meta(modified, application_metadata)?;
-        let mutation =
-            self.publish_receipt(view.as_ref(), dataset, key, &okey, &receipt, &meta_hdr)?;
+        let (prepared, mutation) = view.publish(
+            &okey,
+            input,
+            &|receipt| {
+                contracts::branch_cow::encode_receipt_payload(
+                    receipt,
+                    &meta_hdr,
+                    volume::tree::MAX_VALUE_BYTES - 1,
+                )
+            },
+            &check,
+        )?;
+        let receipt = prepared.receipt;
         let entry = BranchObjectEntry::LiveReceipt {
             modified_secs: modified,
             application_metadata: application_metadata.to_vec(),
@@ -62,27 +73,6 @@ impl BranchedObjectService {
                 .with_mutation(mutation),
             stored_bytes: prepared.stored_bytes,
         })
-    }
-
-    pub(super) fn publish_receipt(
-        &self,
-        view: &dyn ObjectBranchView,
-        dataset: DatasetId,
-        key: &str,
-        overlay_key: &[u8],
-        receipt: &PreparedReceipt,
-        meta: &[u8],
-    ) -> Result<ObjectMutation> {
-        view.put_receipt(
-            overlay_key,
-            receipt,
-            meta,
-            &|raw| match self.visible_object(dataset, key, view.as_of_generation(), raw) {
-                Ok(_) => Ok(ObjectMutation::Replaced),
-                Err(Error::NotFound) => Ok(ObjectMutation::Created),
-                Err(error) => Err(error),
-            },
-        )
     }
 
     pub fn delete_object_branch(
@@ -98,7 +88,9 @@ impl BranchedObjectService {
         ensure_mutable_branch(sel)?;
         let view = self.open_branch_view(sel)?;
         let okey = validate_branch_key(dataset, key)?;
-        self.check_condition(dataset, key, condition, view.as_ref(), &okey)?;
-        view.put(&okey, &encode_deleted_entry())
+        view.edit(&[(&okey, &encode_deleted_entry())], &|raw| {
+            self.classify(dataset, key, condition, view.as_of_generation(), raw)
+        })
+        .map(drop)
     }
 }

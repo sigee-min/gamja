@@ -59,19 +59,6 @@ pub fn open_with_store(root: &Path) -> (Arc<volume::Store>, Fs) {
 pub fn open(root: &Path) -> Fs {
     open_with_store(root).1
 }
-pub fn pending_decision_count(store: &Arc<volume::Store>) -> usize {
-    let db = volume::kv::Database::raw(store.clone(), b"filesystem").unwrap();
-    let tx = db.begin_read().unwrap();
-    let mut count = 0usize;
-    filesystem::roots::visit_snapshot_receipts(&tx, DATASET, &mut |root| {
-        if root.reason == filesystem::roots::ReceiptReason::DecisionReplay {
-            count += 1;
-        }
-        Ok(())
-    })
-    .unwrap();
-    count
-}
 pub fn bytes(mut s: u64, len: usize) -> Vec<u8> {
     (0..len)
         .map(|_| {

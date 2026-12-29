@@ -8,7 +8,7 @@ use super::{
 use contracts::{
     ops::{ColdRf1RiskAcknowledgement, StorageProfile, StorageProtectionPolicy, StorageTier},
     replication::ErasureScheme,
-    slab::{ContentId, ExtentPtr, ShardLoc, SlabId, SlabLoc},
+    slab::{ContentId, ExtentPtr, Generation, ShardLoc, SlabId, SlabLoc, SlabRef, StoreId},
 };
 use model::{
     ChunkId, Error, Result,
@@ -48,6 +48,8 @@ pub(super) const OP_RESERVE_SLAB: u8 = 17;
 pub(super) const OP_ALLOCATION_FENCE: u8 = 18;
 pub(super) const OP_BIND_SLAB_PROFILE: u8 = 21;
 pub(super) const OP_PIN_PROFILE_EXTENT: u8 = 22;
+const OP_ORIGIN: u8 = 23;
+pub(super) const OP_FORGET: u8 = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WalOp {
@@ -57,20 +59,29 @@ pub(super) enum WalOp {
     Pin(ContentId, u64),
     PinProfileExtent(ExtentPtr, u64),
     Release(ExtentPtr),
-    RetireSlab(SlabId),
+    RetireSlab(SlabRef),
     Relocated(ExtentPtr, ExtentPtr),
     RestoreLive(ExtentPtr, u64),
-    RegisterSlabTotal(SlabId, u64),
+    RegisterSlabTotal(SlabRef, u64),
     ReleaseIdempotent([u8; 32], ExtentPtr),
     Settlement([u8; 32], [u8; 32]),
+    Forget([u8; 32]),
     ReleaseToken([u8; 32]),
     Acquisition([u8; 32], ExtentPtr),
     PendingDeleteSlab(SlabLoc),
-    CompleteDeleteSlab(SlabId),
+    CompleteDeleteSlab(SlabRef),
     CheckpointBegin,
     ReserveSlab(SlabLoc),
     AllocationFence(SlabId),
-    BindSlabProfile(SlabId, Box<StorageProfile>),
+    BindSlabProfile(SlabRef, Box<StorageProfile>),
+    Origin(StoreId, Generation),
+}
+
+/// The store that writes this log and the generation of one of its opens.
+pub(super) fn encode_origin(w: &mut BinaryWriter, store: StoreId, generation: Generation) {
+    w.write_u8(OP_ORIGIN);
+    w.write_bytes(&store.0);
+    w.write_u64_be(generation.get());
 }
 
 pub(super) fn checked_op_count(count: usize) -> Result<u32> {
@@ -80,8 +91,8 @@ pub(super) fn checked_op_count(count: usize) -> Result<u32> {
 
 pub(super) fn encode_frame_with(
     w: &mut BinaryWriter,
-    seen: &mut HashSet<SlabId>,
-    write_body: impl FnOnce(&mut BinaryWriter, &mut HashSet<SlabId>) -> Result<()>,
+    seen: &mut HashSet<SlabRef>,
+    write_body: impl FnOnce(&mut BinaryWriter, &mut HashSet<SlabRef>) -> Result<()>,
 ) -> Result<()> {
     let frame_start = w.len();
     w.write_bytes(&Magic::SlabMetaWal.as_8());
@@ -123,9 +134,9 @@ pub(super) fn encode_allocation_fence(w: &mut BinaryWriter, id: SlabId) {
     w.write_u64_be(id.0);
 }
 
-pub(super) fn encode_complete_delete_slab(w: &mut BinaryWriter, slab_id: SlabId) {
+pub(super) fn encode_complete_delete_slab(w: &mut BinaryWriter, slab_id: SlabRef) {
     w.write_u8(OP_COMPLETE_DELETE_SLAB);
-    w.write_u64_be(slab_id.0);
+    w.write_bytes(&slab_id.to_bytes());
 }
 
 pub(super) fn encode_release_token(w: &mut BinaryWriter, token: &[u8; 32]) {
@@ -221,12 +232,12 @@ pub(super) fn encode_pin_profile_extent(
 
 pub(super) fn encode_bind_slab_profile(
     w: &mut BinaryWriter,
-    slab_id: SlabId,
+    slab_id: SlabRef,
     profile: &StorageProfile,
 ) -> Result<()> {
     profile.validate()?;
     w.write_u8(OP_BIND_SLAB_PROFILE);
-    w.write_u64_be(slab_id.0);
+    w.write_bytes(&slab_id.to_bytes());
     w.write_str_u16(&profile.profile_id, 256, "profile_id", Endian::Big)?;
     w.write_u64_be(profile.revision);
     w.write_str_u16(&profile.disk_class, 256, "disk_class", Endian::Big)?;
@@ -495,7 +506,7 @@ pub(super) fn encode_stripe_record(
 
 fn decode_stripe_record(
     r: &mut BinaryReader<'_>,
-    locations: &mut HashMap<SlabId, Arc<SlabLoc>>,
+    locations: &mut HashMap<SlabRef, Arc<SlabLoc>>,
 ) -> Result<StripeRecord> {
     let include_location = match r.read_u8()? {
         STRIPE_REC_FULL => true,
@@ -581,7 +592,7 @@ fn read_ptr(r: &mut BinaryReader<'_>, label: &'static str) -> Result<ExtentPtr> 
 /// against the bytes present, and the last record fails unless it ends the payload.
 pub(super) fn decode_wal_ops<'a>(
     payload: &'a [u8],
-    locations: &'a mut HashMap<SlabId, Arc<SlabLoc>>,
+    locations: &'a mut HashMap<SlabRef, Arc<SlabLoc>>,
 ) -> Result<impl Iterator<Item = Result<WalOp>> + 'a> {
     let mut r = BinaryReader::new(payload, "MetaWalFrame");
     let count = r.read_u32_be()? as usize;
@@ -599,7 +610,7 @@ pub(super) fn decode_wal_ops<'a>(
 
 fn decode_wal_op(
     r: &mut BinaryReader<'_>,
-    locations: &mut HashMap<SlabId, Arc<SlabLoc>>,
+    locations: &mut HashMap<SlabRef, Arc<SlabLoc>>,
 ) -> Result<WalOp> {
     Ok(match r.read_u8()? {
         OP_STRIPE => WalOp::Stripe(decode_stripe_record(r, locations)?),
@@ -609,27 +620,27 @@ fn decode_wal_op(
         OP_PIN => WalOp::Pin(ContentId(r.read_bytes::<32>()?), 1),
         OP_PIN_N => WalOp::Pin(ContentId(r.read_bytes::<32>()?), r.read_u64_be()?),
         OP_RELEASE => WalOp::Release(read_ptr(r, "wal_ptr")?),
-        OP_RETIRE_SLAB => WalOp::RetireSlab(SlabId(r.read_u64_be()?)),
+        OP_RETIRE_SLAB => WalOp::RetireSlab(SlabRef::read(r)?),
         OP_RELOCATED => WalOp::Relocated(read_ptr(r, "old_ptr")?, read_ptr(r, "new_ptr")?),
         OP_RESTORE_LIVE => WalOp::RestoreLive(read_ptr(r, "wal_ptr")?, r.read_u64_be()?),
-        OP_REGISTER_SLAB_TOTAL => {
-            WalOp::RegisterSlabTotal(SlabId(r.read_u64_be()?), r.read_u64_be()?)
-        }
+        OP_REGISTER_SLAB_TOTAL => WalOp::RegisterSlabTotal(SlabRef::read(r)?, r.read_u64_be()?),
         OP_RELEASE_IDEMPOTENT => {
             let token = r.read_bytes::<32>()?;
             let ptr = read_ptr(r, "wal_ptr")?;
             WalOp::ReleaseIdempotent(token, ptr)
         }
         OP_ACQUISITION => WalOp::Acquisition(r.read_bytes::<32>()?, read_ptr(r, "acquisition")?),
+        OP_FORGET => WalOp::Forget(r.read_bytes()?),
         OP_SETTLEMENT => WalOp::Settlement(r.read_bytes()?, r.read_bytes()?),
         OP_RELEASE_TOKEN => WalOp::ReleaseToken(r.read_bytes::<32>()?),
         OP_PENDING_DELETE_SLAB => WalOp::PendingDeleteSlab(decode_slab_loc(r, "primary_node")?),
-        OP_COMPLETE_DELETE_SLAB => WalOp::CompleteDeleteSlab(SlabId(r.read_u64_be()?)),
+        OP_COMPLETE_DELETE_SLAB => WalOp::CompleteDeleteSlab(SlabRef::read(r)?),
         OP_CHECKPOINT_BEGIN => WalOp::CheckpointBegin,
         OP_RESERVE_SLAB => WalOp::ReserveSlab(decode_slab_loc(r, "primary_node")?),
         OP_ALLOCATION_FENCE => WalOp::AllocationFence(SlabId(r.read_u64_be()?)),
+        OP_ORIGIN => WalOp::Origin(StoreId(r.read_bytes()?), Generation::new(r.read_u64_be()?)?),
         OP_BIND_SLAB_PROFILE => {
-            let slab_id = SlabId(r.read_u64_be()?);
+            let slab_id = SlabRef::read(r)?;
             let profile = decode_storage_profile(r)?;
             WalOp::BindSlabProfile(slab_id, Box::new(profile))
         }

@@ -12,13 +12,10 @@ mod repair;
 mod snapshot;
 mod throttle;
 
-use super::{
-    OrphanShardGc,
-    slab::{SlabFabric, StripeRecord},
-};
+use super::slab::{SlabFabric, StripeRecord};
 use contracts::{
-    replication::{BrakeReason, ReconcilePolicy, ReconcileReport, ReplicaId, StripeHealth},
-    slab::{SlabId, SlabLoc},
+    replication::{BrakeReason, ReconcilePolicy, ReconcileReport, StripeHealth},
+    slab::SlabRef,
 };
 use model::{BandwidthBucket, Result};
 use parking_lot::Mutex;
@@ -51,18 +48,17 @@ struct GraceObservation {
 }
 
 pub(super) struct HealerState {
-    first_unhealthy_seen: BTreeMap<(SlabId, u8), GraceObservation>,
+    first_unhealthy_seen: BTreeMap<(SlabRef, u8), GraceObservation>,
     sweep_epoch: u64,
     pass_clean_from_start: bool,
     bucket: BandwidthBucket,
-    scan_cursor: Option<SlabId>,
+    scan_cursor: Option<SlabRef>,
     last_report: Option<ReconcileReport>,
 }
 
 /// Bounded Tier 2 `SlabFabric` self-healing reconciler enforcing all 3 operational safety brakes.
 pub struct SelfHealer {
     fabric: Arc<SlabFabric>,
-    orphan_gc: Arc<OrphanShardGc>,
     policy: ReconcilePolicy,
     clock: Arc<dyn Clock>,
     rebalance_throttle: RebalanceThrottle,
@@ -73,7 +69,6 @@ pub struct SelfHealer {
 impl SelfHealer {
     pub fn new(
         fabric: Arc<SlabFabric>,
-        orphan_gc: Arc<OrphanShardGc>,
         policy: ReconcilePolicy,
         clock: Arc<dyn Clock>,
     ) -> Result<Self> {
@@ -86,7 +81,6 @@ impl SelfHealer {
         let rebalance_throttle = RebalanceThrottle::uncapped(Arc::clone(&clock));
         Ok(Self {
             fabric,
-            orphan_gc,
             policy,
             clock,
             rebalance_throttle,
@@ -102,29 +96,8 @@ impl SelfHealer {
         })
     }
 
-    pub fn with_system_clock(
-        fabric: Arc<SlabFabric>,
-        orphan_gc: Arc<OrphanShardGc>,
-        policy: ReconcilePolicy,
-    ) -> Result<Self> {
-        Self::new(fabric, orphan_gc, policy, Arc::new(SystemClock))
-    }
-
-    /// Inject the canonical [`OrphanShardGc`] authority used to schedule relocated orphan deletes.
-    pub fn with_orphan_gc(mut self, orphan_gc: Arc<OrphanShardGc>) -> Self {
-        self.orphan_gc = orphan_gc;
-        self
-    }
-
-    /// Configure the grace window (in milliseconds) on the owned [`OrphanShardGc`] instance.
-    pub fn with_orphan_delete_grace_ms(mut self, grace_ms: u64) -> Result<Self> {
-        let mut cfg = self.orphan_gc.config();
-        cfg.grace_window_ms = grace_ms;
-        self.orphan_gc = Arc::new(crate::OrphanShardGc::new(
-            Arc::clone(self.orphan_gc.state()),
-            cfg,
-        )?);
-        Ok(self)
+    pub fn with_system_clock(fabric: Arc<SlabFabric>, policy: ReconcilePolicy) -> Result<Self> {
+        Self::new(fabric, policy, Arc::new(SystemClock))
     }
 
     /// Attach a live dynamic rebalance throttle cap in MB/s (`0` = uncapped).
@@ -137,14 +110,6 @@ impl SelfHealer {
         &self.fabric
     }
 
-    pub fn orphan_delete_grace_ms(&self) -> u64 {
-        self.orphan_gc.config().grace_window_ms
-    }
-
-    pub fn orphan_gc(&self) -> &Arc<OrphanShardGc> {
-        &self.orphan_gc
-    }
-
     pub fn policy(&self) -> &ReconcilePolicy {
         &self.policy
     }
@@ -154,7 +119,7 @@ impl SelfHealer {
     }
 
     /// Inspect one slab's current shard health without modifying any state.
-    pub fn inspect_slab_health(&self, slab_id: SlabId) -> Result<StripeHealth> {
+    pub fn inspect_slab_health(&self, slab_id: SlabRef) -> Result<StripeHealth> {
         let stripes = self.fabric.directory().slab_stripes(slab_id);
         let Some(first) = stripes.first() else {
             return Err(model::Error::NotFound);
@@ -251,7 +216,7 @@ impl SelfHealer {
         Ok(report)
     }
 
-    fn fetch_next_slab_batch(&self) -> (Vec<SlabId>, bool) {
+    fn fetch_next_slab_batch(&self) -> (Vec<SlabRef>, bool) {
         let scan_after = {
             let mut state = self.state.lock();
             state.bucket.refill();
@@ -277,7 +242,7 @@ impl SelfHealer {
 
     fn sweep_slab(
         &self,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         ctx: &ReconcileSlabCtx<'_>,
         report: &mut ReconcileReport,
         first_probe_error: &mut Option<model::Error>,
@@ -308,7 +273,7 @@ impl SelfHealer {
 
     fn reconcile_slab(
         &self,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         stripes: &[Arc<StripeRecord>],
         probe: &SlabProbe,
         ctx: &ReconcileSlabCtx<'_>,
@@ -360,6 +325,7 @@ impl SelfHealer {
             epoch,
             probe,
             eligible_missing: &eligible_missing,
+            excluded: &self.fabric.excluded_disks(),
         })? {
             Ok(plan) => plan,
             Err(brake) => {
@@ -388,7 +354,7 @@ impl SelfHealer {
         let corrupt_healed = pushed.corrupt_healed;
         let repaired_bytes = pushed.repaired_bytes;
 
-        if !self.commit_repaired_slab(slab_id, shard_bytes_sum, &location, &assignments, pushed)? {
+        if !self.commit_repaired_slab(slab_id, &assignments, pushed)? {
             return Ok(false);
         }
         report.stripes_repaired += 1;
@@ -398,7 +364,7 @@ impl SelfHealer {
         Ok(false)
     }
 
-    fn clear_slab_grace_windows(&self, slab_id: SlabId) {
+    fn clear_slab_grace_windows(&self, slab_id: SlabRef) {
         self.state
             .lock()
             .first_unhealthy_seen
@@ -416,7 +382,12 @@ impl SelfHealer {
         state.scan_cursor = None;
     }
 
-    fn clear_healthy_grace_windows(&self, slab_id: SlabId, total_shards: usize, probe: &SlabProbe) {
+    fn clear_healthy_grace_windows(
+        &self,
+        slab_id: SlabRef,
+        total_shards: usize,
+        probe: &SlabProbe,
+    ) {
         let mut state = self.state.lock();
         for idx in 0..total_shards {
             if probe.present.get(idx).copied().unwrap_or(false) {
@@ -427,7 +398,7 @@ impl SelfHealer {
 
     fn filter_grace_window(
         &self,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         missing_or_unreachable: &[u8],
         now_ms: u64,
     ) -> (Vec<u8>, bool) {
@@ -486,9 +457,7 @@ impl SelfHealer {
 
     fn commit_repaired_slab(
         &self,
-        slab_id: SlabId,
-        shard_bytes: u64,
-        old_location: &SlabLoc,
+        slab_id: SlabRef,
         assignments: &[HealAssignment],
         pushed: PushedSlab,
     ) -> Result<bool> {
@@ -498,18 +467,6 @@ impl SelfHealer {
         {
             return Ok(false);
         }
-
-        let relocated: Vec<(u8, ReplicaId)> = assignments
-            .iter()
-            .map(|a| (a.shard_idx, a.replica))
-            .collect();
-        self.orphan_gc.enqueue_relocated_shards(
-            slab_id,
-            shard_bytes,
-            old_location,
-            &relocated,
-            self.clock.now_ms(),
-        )?;
 
         let mut state = self.state.lock();
         for assignment in assignments {

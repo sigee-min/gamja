@@ -65,6 +65,8 @@ impl CellDurableStore {
         qhash: [u8; 8],
         validate: impl FnOnce() -> SqsResult<()>,
     ) -> SqsResult<Option<LiveGeneration>> {
+        self.drain_embedded(&qhash)
+            .map_err(SqsError::from_model_error)?;
         let key = live_key(&qhash);
         if let Some(token) = self.read_token(&key)? {
             return Ok(Some(LiveGeneration { qhash, token }));
@@ -103,16 +105,21 @@ impl CellDurableStore {
     pub(super) fn commit_send(
         &self,
         live: &LiveGeneration,
+        group: super::Group,
         guards: &[(&[u8], Option<&[u8]>)],
         ops: &[KvOp<'_>],
     ) -> SqsResult<bool> {
         let key = live_key(&live.qhash);
-        let committed = self.commit_guarded_kv_ops(
+        let committed = self.apply_guarded(
             u64::from_be_bytes(live.qhash),
             (&key, Some(&live.token)),
             guards,
             ops,
+            group,
         )?;
+        if committed {
+            self.finish_commit(u64::from_be_bytes(live.qhash))?;
+        }
         if !committed && (guards.is_empty() || self.read_token(&key)? != Some(live.token)) {
             return Err(SqsError::non_existent_queue());
         }

@@ -3,10 +3,7 @@ use super::fixtures::{
     test_merge_req, test_put,
 };
 use super::observations::cdc_count;
-use crate::{
-    bind_ephemeral_listeners, test_pki,
-    wave16a_multishard::{ReplSpec, attach_repl, k4_agent_cfg},
-};
+use crate::test_pki;
 use contracts::{
     BlobPort, ObjectService,
     branch::{
@@ -15,7 +12,6 @@ use contracts::{
     },
     branch_cow::{OVERLAY_LIVE, branch_hist_pair_keys, branch_obj_key},
     branch_rpc::{BranchRpcReq, BranchRpcResp},
-    containers::{Create, Directory, Kind as ContainerKind},
     table::{TableBranchContext, TableId, TableSchema},
 };
 use gamja_agent::{AgentConfig, AgentNode, table_runtime::TableRuntime};
@@ -189,74 +185,22 @@ pub(super) fn verify_restarted_table_merge(
     restarted.shutdown()
 }
 
-pub(super) fn start_replicated_pair(
-    dir: &tempfile::TempDir,
-) -> Result<(AgentNode, AgentNode, AgentConfig)> {
-    let mut listeners = bind_ephemeral_listeners(2).into_iter();
-    let (p_listener, f_listener) = (listeners.next().unwrap(), listeners.next().unwrap());
-    let roles = [
-        ("primary", 1, "rack-a", p_listener.addr()),
-        ("follower", 2, "rack-b", f_listener.addr()),
-    ];
-    let mut cfgs = (0..2).map(|i| {
-        let (role, replica_id, rack, addr) = roles[i];
-        let (peer_role, peer_id, peer_rack, peer_addr) = roles[1 - i];
-        let root = dir.path().join(role);
-        let mut cfg = k4_agent_cfg(
-            &format!("merge-{role}"),
-            rack,
-            &root.join("data"),
-            addr,
-            false,
-            32,
-        );
-        let peer_node = format!("merge-{peer_role}");
-        attach_repl(
-            &mut cfg,
-            ReplSpec {
-                role,
-                replica_id,
-                group_id: 27,
-                peer_id,
-                peer_node: &peer_node,
-                peer_rack,
-                peer_addr,
-                root: &root,
-            },
-        );
-        cfg
-    });
-    let (p_cfg, f_cfg) = (cfgs.next().unwrap(), cfgs.next().unwrap());
-    let primary = AgentNode::start_with_listener(p_cfg, p_listener)?;
-    let follower = AgentNode::start_with_listener(f_cfg.clone(), f_listener)?;
-    for node in [&primary, &follower] {
-        assert_eq!(node.microstore_router().shards().len(), 4);
-    }
-    Ok((primary, follower, f_cfg))
-}
-
 pub(super) fn replicate_bucket_prefix(
     primary: &AgentNode,
 ) -> Result<(DatasetId, ObjectInfo, ObjectInfo)> {
     let pki = test_pki();
-    let catalog = pki.catalog(primary.rpc_addr())?;
+
     let objects = pki.objects(primary.rpc_addr(), 1, "user")?;
     let client = pki
         .console_peer_pool()
         .branch_client(primary.rpc_addr(), Duration::from_secs(5))?;
     let name = "repl-merge-bucket";
     let dataset = DatasetId(
-        catalog
-            .create(Create {
-                kind: ContainerKind::Bucket,
-                name: name.into(),
-                read_only: false,
-                uid: None,
-                gid: None,
-                mode: None,
-                creation_token: None,
-            })?
-            .dataset,
+        pki.create(
+            primary.rpc_addr(),
+            crate::outbox_fixture::create_bucket_req(name),
+        )?
+        .dataset,
     );
     let shard = primary.microstore_router().pin_dataset_healthy(dataset)?;
     let stage = |name_id: &str, body: &[u8]| -> Result<BranchId> {

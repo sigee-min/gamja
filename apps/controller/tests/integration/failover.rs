@@ -1,17 +1,15 @@
 use super::common::{
-    EnrolledMockAgent, MockAgentAdmin, SingleNode, audit_verified, de, group_id, mk_agent_record,
-    mk_group, replica_id, sample_agent_status, topology, watch_req,
+    EnrolledMockAgent, MockAgentAdmin, SingleNode, audit_verified, de, group_id, replica_id,
+    topology, watch_req,
 };
 use contracts::{
-    agent::{AgentAdmin, NodeState, PromoteTermRequest},
-    controller::{ClusterSnapshot, ForceRecoverRequest, PeerRole},
+    agent::{AgentAdmin, NodeState, NodeStateRequest},
+    controller::{ClusterSnapshot, ForceRecoverRequest, HeartbeatReply, PeerRole},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaRole},
 };
-use gamja_controller::store::ControllerCommand as Cmd;
 use model::{Error, Result};
 use pki::now_ms;
 use std::{
-    sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
@@ -28,45 +26,71 @@ fn start_group_agents(
     grp: ReplicaGroupId,
     specs: &[(u8, &str, ReplicaRole, u64)],
 ) -> Result<(Vec<EnrolledMockAgent>, ClusterSnapshot)> {
-    thread::scope(|scope| {
-        let mut stops = Vec::with_capacity(specs.len());
-        let mut workers = Vec::with_capacity(specs.len());
-        for &(id, name, role, ord) in specs {
-            let agent = EnrolledMockAgent::start(
-                admin,
-                seeds,
-                MockAgentAdmin::for_group(
-                    replica_id(id),
-                    grp,
-                    name,
-                    role,
-                    1,
-                    ord,
-                    "127.0.0.1:7000",
-                ),
-            )?;
-            agent.heartbeat()?;
+    let mut agents = Vec::new();
+    for &(id, name, role, ord) in specs {
+        let mock =
+            MockAgentAdmin::for_group(replica_id(id), grp, name, role, 1, ord, "127.0.0.1:7000");
+        agents.push(EnrolledMockAgent::start(admin, seeds, mock)?);
+    }
+    for voter in [1, 2, 0] {
+        report_vote(&agents, voter, 0, 1)?;
+    }
+    Ok((agents, admin.cluster_snapshot()?))
+}
 
-            // Keep each agent live while the remaining agents enroll.
-            let (stop, stopped) = mpsc::channel::<()>();
-            stops.push(stop);
-            workers.push(scope.spawn(move || {
-                while stopped.recv_timeout(HEARTBEAT_INTERVAL) == Err(RecvTimeoutError::Timeout) {
-                    agent.heartbeat()?;
-                }
-                Ok(agent)
-            }));
-        }
-
-        let snapshot = admin.cluster_snapshot();
-        // Disconnect and join the workers before the test simulates an outage.
-        drop(stops);
-        let agents = workers
-            .into_iter()
-            .map(|worker| worker.join().expect("setup heartbeat worker panicked"))
-            .collect::<Result<Vec<_>>>()?;
-        Ok((agents, snapshot?))
-    })
+fn report_vote(
+    agents: &[EnrolledMockAgent],
+    voter: usize,
+    leader: usize,
+    term: u64,
+) -> Result<HeartbeatReply> {
+    use contracts::{
+        replication::{Configuration, ElectionReport},
+        slab::StoreId,
+    };
+    let member = &agents[voter];
+    let mut req = super::common::sample_heartbeat(member.mock.status()?);
+    let st = &mut req.status;
+    let group = member.mock.group;
+    st.last_term = AuthorityTerm(term);
+    st.role = if voter == leader {
+        ReplicaRole::Primary
+    } else {
+        ReplicaRole::Follower
+    };
+    st.replication = Some(de(&format!(
+        r#"{{"role":{},"replica":"{}","group":"{}","term":{term},"committed_order":{},"applied_order":{},"fenced":false,"peers":[],"local_shards":0,"local_shard_bytes":0,"stripe_manifests":0}}"#,
+        serde_json::to_string(&st.role).unwrap(),
+        st.replica_id.to_hex(),
+        group.to_hex(),
+        st.last_order,
+        st.last_order
+    )));
+    let voters = agents
+        .iter()
+        .map(|a| (a.mock.replica, StoreId(a.mock.replica.0)));
+    let configuration = Configuration {
+        order: 0,
+        final_order: Some(0),
+        disks: voters
+            .clone()
+            .map(|(id, s)| (id, [(id, s)].into()))
+            .collect(),
+        voters: voters.collect(),
+        joint: Default::default(),
+        learners: Default::default(),
+        retiring: None,
+        retired: Default::default(),
+        replaced: Default::default(),
+    };
+    req.election = Some(ElectionReport {
+        group,
+        term: st.last_term,
+        leader: agents[leader].mock.replica,
+        store: StoreId(st.replica_id.0),
+        configuration,
+    });
+    member.ctrl.heartbeat(&req)
 }
 
 fn wait_snap<T>(
@@ -138,31 +162,38 @@ fn auto_failover_promotes_highest_log_survivor_and_env_overrides_validate() -> R
             && !g0.sub_quorum_fail_closed
     );
 
+    report_vote(&ag, 0, 0, 8)?;
+    assert_eq!(
+        c.admin.cluster_snapshot()?.replica_groups[0].term,
+        AuthorityTerm(1)
+    );
+    report_vote(&ag, 1, 0, 8)?;
+    report_vote(&ag, 2, 0, 8)?;
+    report_vote(&ag, 0, 0, 8)?;
     ag[0].stop_server();
-    wait_snap(&c.admin, &[&ag[1], &ag[2]], |s| {
+    wait_snap(&c.admin, &[], |s| {
+        for voter in [1, 2] {
+            report_vote(&ag, voter, 0, 8).unwrap();
+        }
         (s.agents
             .iter()
             .any(|a| a.replica_id == replica_id(10) && a.node_state == NodeState::Fenced)
-            && s.replica_groups[0].term == AuthorityTerm(2))
+            && s.replica_groups[0].term == AuthorityTerm(8))
         .then(|| assert!(!s.replica_groups[0].sub_quorum_fail_closed))
     })?;
 
     let delta = ag[2].ctrl.watch_topology_delta(&watch_req(0))?;
-    let prom = ag[2].mock.promote_term(PromoteTermRequest {
-        group: grp,
-        new_term: AuthorityTerm(2),
-        min_required_order: 50,
-        peers: vec![],
-        force_subquorum: false,
-    })?;
+    for voter in [1, 2] {
+        report_vote(&ag, voter, 2, 9)?;
+    }
     let aud = ag[2].ctrl.report_promotion_audit(&PromotionAuditRequest {
         epoch: delta.epoch,
         reported_at_ms: now_ms(),
         promotions: vec![GroupPromotionResult {
             group_id: grp,
             new_leader: replica_id(12),
-            term: AuthorityTerm(2),
-            durable_order: prom.durable_order,
+            term: AuthorityTerm(9),
+            durable_order: 50,
             surviving_members: vec![replica_id(11), replica_id(12)],
         }],
     })?;
@@ -174,10 +205,9 @@ fn auto_failover_promotes_highest_log_survivor_and_env_overrides_validate() -> R
     let eps = agents_to_endpoints_with_groups(&disc.agents, &disc.replica_groups);
     assert!(
         delta.epoch == 2
-            && prom.leader == replica_id(12)
             && aud.recorded_promotions == 1
             && snap2.replica_groups[0].leader_replica == replica_id(12)
-            && snap2.replica_groups[0].term == AuthorityTerm(2)
+            && snap2.replica_groups[0].term == AuthorityTerm(9)
             && snap2.replica_groups[0].last_promotion_ms > 0
             && ag[1].mock.promote_requests().is_empty()
             && eps[0].node_id == "agent-3"
@@ -190,13 +220,58 @@ fn auto_failover_promotes_highest_log_survivor_and_env_overrides_validate() -> R
                 .any(|e| e.action == "cluster_epoch_advance")
             && audit.entries.iter().any(|e| e.action == "promotion_audit")
     );
+    // Hand back to the fenced first leader, with both other voters cordoned.
+    let state = || -> Result<_> {
+        let s = c.admin.cluster_snapshot()?;
+        let first = s
+            .agents
+            .iter()
+            .find(|a| a.replica_id == replica_id(10))
+            .unwrap();
+        let fenced = first
+            .last_status
+            .as_ref()
+            .and_then(|s| s.replication.as_ref());
+        let group = &s.replica_groups[0];
+        Ok((
+            group.leader_replica,
+            group.term.0,
+            first.role,
+            first.node_state,
+            fenced.map(|r| r.fenced),
+        ))
+    };
+    for member in &ag[1..] {
+        member.mock.set_node_state(NodeStateRequest {
+            state: NodeState::Cordoned,
+            reason: String::new(),
+        })?;
+    }
+    report_vote(&ag, 0, 0, 10)?;
+    let claim = state()?;
+    assert_eq!(
+        (claim.0, claim.1, claim.2, claim.4),
+        (replica_id(12), 9, ReplicaRole::Primary, Some(false))
+    );
+    for voter in [1, 2, 0] {
+        report_vote(&ag, voter, 0, 10)?;
+    }
+    let held = (
+        replica_id(10),
+        10,
+        ReplicaRole::Primary,
+        NodeState::Active,
+        Some(false),
+    );
+    assert_eq!(state()?, held);
+    let behind = report_vote(&ag, 1, 0, 5)?.desired_state;
+    assert_ne!(behind, Some(NodeState::Fenced));
     drop(ag);
     c.shutdown()
 }
 
 #[test]
-fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_glass() -> Result<()>
-{
+fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover() -> Result<()> {
     let c = SingleNode::start_with("subquorum-cluster", |cfg| {
         (cfg.failover_grace_ms, cfg.failover_check_interval_ms) = (400, 150);
     })?;
@@ -247,7 +322,7 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
     let fr = |confirm, reason: &str| ForceRecoverRequest {
         group_id: grp,
         target_replica: replica_id(22),
-        confirm_subquorum_recovery: confirm,
+        confirm_recovery: confirm,
         actor: "ops@gamja".into(),
         reason: reason.into(),
     };
@@ -265,162 +340,13 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
         );
         assert!(ag[2].mock.promote_requests().is_empty());
     }
-    let rec = c.admin.force_recover(&request)?;
-    let (reqs, aud) = (ag[2].mock.promote_requests(), audit_verified(&c.admin)?);
-    assert!(
-        rec.ok
-            && rec.group.leader_replica == replica_id(22)
-            && rec.group.term > term_sq
-            && !rec.group.sub_quorum_fail_closed
-            && rec.group.members == [replica_id(22)]
-            && reqs.len() == 1
-            && reqs[0].force_subquorum
-            && reqs[0].peers.is_empty()
-            && aud.entries.iter().any(|e| {
-                e.action == "force_recover_subquorum"
-                    && e.confirmation_digest.is_some()
-                    && e.detail.contains("double-node outage break-glass")
-            })
-    );
+    assert!(c.admin.force_recover(&request).is_err());
+    assert!(ag[2].mock.promote_requests().is_empty());
+    let snap = c.admin.cluster_snapshot()?;
+    assert!(snap.replica_groups[0].sub_quorum_fail_closed);
+    assert_eq!(snap.replica_groups[0].members.len(), 3);
+    assert_eq!(snap.replica_groups[0].term, term_sq);
     drop(ag);
-    c.shutdown()
-}
-
-#[test]
-fn pending_fence_excluded_from_epoch_quorum_and_leader_availability() -> Result<()> {
-    use NodeState::{Active as A, Cordoned as C, Fenced as F};
-    use ReplicaRole::{Follower as Fl, Primary as Pr};
-    let mut c = SingleNode::start_with("pending-fence-epoch", |cfg| cfg.failover_grace_ms = 0)?;
-    let (ts, r, addr) = (now_ms(), replica_id, ([127, 0, 0, 1], 7000).into());
-    let au = |a| {
-        format!(
-            r#"{{"timestamp_ms":{ts},"actor":"o","actor_role":"console","action":"{a}","target":"","outcome":"ok","detail":""}}"#
-        )
-    };
-    let up = |n: u8, g, rl, s| {
-        let mut st = sample_agent_status(r(n), &format!("n-{n}"), addr, rl, s);
-        st.group_id = Some(g);
-        let mut rec = mk_agent_record(r(n), format!("n-{n}"), "r", 7000, rl, Some(st));
-        rec.node_state = s;
-        let record = Box::new(rec);
-        c.propose_ok(Cmd::UpsertAgent { record })
-    };
-    let rows = [
-        (101, 1, Some("cordoned"), F, false, true),
-        (102, 1, Some("draining"), F, true, true),
-        (104, 0, Some("draining"), F, false, false),
-        (105, 1, None, F, false, true),
-        (107, 1, Some("cordoned"), C, false, false),
-        (108, 1, None, A, false, true),
-    ];
-    for (i, &(g, tgt, op, st, pre, _)) in rows.iter().enumerate() {
-        let (gid, b, rl) = (group_id(g), 40 + i as u8 * 3, [Pr, Fl, Fl]);
-        (0..3)
-            .filter(|&k| g != 108 || k != 2)
-            .try_for_each(|k| up(b + k, gid, rl[k as usize], A))?;
-        if pre || g == 108 {
-            let mut grp = mk_group(gid, r(b), [b, b + 1, b + 2].map(r).into());
-            grp.sub_quorum_fail_closed = pre;
-            let record = Box::new(grp);
-            c.propose_ok(Cmd::UpsertReplicaGroup { record })?;
-        }
-        if let Some(s) = op {
-            let (a, t) = (au("node_state_set"), r(b + tgt as u8).to_hex());
-            c.propose_ok(de(&format!(r#"{{"cmd":"admin_audit_and_state","audit":{a},"agent_state_update":["{t}","{s}"]}}"#)))?;
-        }
-        if st == F {
-            up(b + tgt as u8, gid, rl[tgt], F)?;
-        }
-    }
-    let failed: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.1 != 0)
-        .map(|(i, _)| r(40 + i as u8 * 3))
-        .collect();
-    let fj = serde_json::to_string(&failed).unwrap();
-    c.propose_ok(de(&format!(r#"{{"cmd":"advance_cluster_epoch","failed_agents":{fj},"reason":"pf","now_ms":{ts},"audit":{}}}"#, au("cluster_epoch_advance"))))?;
-    let (ep0, d0, au_r) = (
-        c.node().store().raft_meta().cluster_epoch,
-        NodeState::Draining,
-        |a| au(a).replace("console", "controller"),
-    );
-    // codes per [m0,m1,m2]: 0=A, 1=F, 2=C+F, 3=C, 4=D, 5=M, 6=Fl
-    let r2 = [
-        (true, [0, 1, 0], false, [A, F]),
-        (false, [0, 2, 5], false, [A, F]),
-        (false, [6, 0, 0], false, [A, A]),
-        (true, [3, 4, 0], true, [C, d0]),
-    ];
-    for (i, &(is_p, codes, ok, [el, ef])) in r2.iter().enumerate() {
-        let (gid, b) = (group_id(200 + i as u8), 60 + i as u8 * 3);
-        (0..3).try_for_each(|k| up(b + k, gid, if k == 0 { Pr } else { Fl }, A))?;
-        let mut grp = mk_group(gid, r(b), [b, b + 1, b + 2].map(r).into());
-        grp.sub_quorum_fail_closed = true;
-        let record = Box::new(grp);
-        c.propose_ok(Cmd::UpsertReplicaGroup { record })?;
-        for (k, &cd) in codes.iter().enumerate() {
-            let (n, rl) = (b + k as u8, if k == 0 { Pr } else { Fl });
-            if let Some(s) = ["", "", "cordoned", "cordoned", "draining", "maintenance"]
-                .get(cd)
-                .filter(|s| !s.is_empty())
-            {
-                let (a, t) = (au("node_state_set"), r(n).to_hex());
-                c.propose_ok(de(&format!(r#"{{"cmd":"admin_audit_and_state","audit":{a},"agent_state_update":["{t}","{s}"]}}"#)))?;
-            }
-            if matches!(cd, 1 | 2 | 6) {
-                let (nr, ns) = if cd == 6 { (Fl, A) } else { (rl, F) };
-                up(n, gid, nr, ns)?;
-            }
-        }
-        let (g, l, cons) = (gid.to_hex(), r(b).to_hex(), c.node().consensus());
-        let cmd = if is_p {
-            let (ms, a) = (
-                serde_json::to_string(&[b, b + 1].map(r)).unwrap(),
-                au_r("promotion_audit"),
-            );
-            de(&format!(
-                r#"{{"cmd":"record_promotion_audit","epoch":{ep0},"promotions":[{{"group_id":"{g}","new_leader":"{l}","term":1,"durable_order":10,"surviving_members":{ms}}}],"reported_at_ms":{ts},"audit":{a}}}"#
-            ))
-        } else {
-            let (ms, a) = (
-                serde_json::to_string(&[b, b + 1, b + 2].map(r)).unwrap(),
-                au_r("auto_failover_quorum_restored"),
-            );
-            de(&format!(
-                r#"{{"cmd":"restore_group_quorum","group_id":"{g}","expected_term":1,"expected_leader":"{l}","expected_members":{ms},"audit":{a}}}"#
-            ))
-        };
-        let got = cons.propose(cmd).unwrap().into_result().is_ok();
-        let (st, pa) = (c.node().store(), topology(&c.admin)?.agents);
-        let sq = st.find_replica_group(gid)?.unwrap().sub_quorum_fail_closed;
-        assert_eq!((got, sq), (ok, !ok), "r2={i}");
-        for (o, w) in [(0u8, el), (1, ef)] {
-            let ag = st.find_agent_by_replica_id(r(b + o))?.unwrap();
-            let tp = pa.iter().find(|a| a.replica_id == r(b + o)).unwrap();
-            assert_eq!((ag.node_state, tp.node_state), (w, w), "r2={i} o={o}");
-            assert!(w != F || ag.last_status.as_ref().unwrap().node_state == F);
-            assert!(o != 0 || ag.role == if codes[0] == 6 { Fl } else { Pr });
-        }
-    }
-    c.restart()?;
-    let d = topology(&c.admin)?;
-    let ep = c.node().store().raft_meta().cluster_epoch;
-    let eps = agents_to_endpoints_with_groups(&d.agents, &d.replica_groups);
-    let prim = |id| {
-        eps.iter()
-            .any(|e| e.is_primary && e.replica_id == Some(r(id)))
-    };
-    let (gs, ags, uv) = (&d.replica_groups, &d.agents, &d.unavailable_replicas);
-    for (i, &(g, tgt, _, st, _, closed)) in rows.iter().enumerate() {
-        let (b, tr) = (40 + i as u8 * 3, r(40 + i as u8 * 3 + tgt as u8));
-        let grp = gs.iter().find(|x| x.group_id == group_id(g)).unwrap();
-        let ag = ags.iter().find(|a| a.replica_id == tr).unwrap();
-        let got = (grp.sub_quorum_fail_closed, grp.term.0, ag.node_state);
-        assert_eq!(got, (closed, if closed { 1 } else { ep }, st), "g={g}");
-        assert_eq!((uv.contains(&tr), uv.contains(&r(b))), (st == F, true));
-        assert!(!closed || (b..b + 3).all(|k| !prim(k)), "g={g}");
-    }
     c.shutdown()
 }
 

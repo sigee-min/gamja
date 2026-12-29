@@ -6,50 +6,91 @@
 //! mounted on it) serializes its read-modify-write from lookup through publication.
 
 use super::BranchOverlayView;
-use crate::branch::{
-    commit::{commit_kv_ops, lock_overlay},
-    keys as pool_keys,
-};
+use crate::branch::commit::{commit_conditional_branch_ops, commit_kv_ops, lock_overlay};
 use branch::{
     keys,
     view::{OverlaySnapshot, OverlayWrite},
 };
 use contracts::storage::{check_tkv1_transfer, tkv1_put_batch_bytes};
-use model::{Error, PreparedReceipt, Result};
+use model::{Error, Result};
 use parking_lot::MutexGuard;
 use std::hash::Hash;
 use volume::{KvOp, Snapshot, budget::WriteCost};
 
 impl BranchOverlayView {
+    pub fn publish_object(
+        &self,
+        runtime: &crate::approval::Runtime,
+        key: &[u8],
+        input: &mut dyn std::io::Read,
+        encode: &dyn Fn(&model::PreparedReceipt) -> model::Result<Vec<u8>>,
+        check: &dyn Fn(Option<&[u8]>) -> model::Result<model::ObjectMutation>,
+    ) -> model::Result<(contracts::PreparedBlob, model::ObjectMutation)> {
+        let (dataset, _) =
+            filesystem::objects::parse_dataset_obj_key(key).ok_or(Error::Unauthorized)?;
+        if runtime.pool().id() != self.inner.store().id()
+            || self.inner.store().publication_policy().is_none()
+        {
+            return Err(Error::Unauthorized);
+        }
+        let submit = |bytes| runtime.stage_pages(dataset, bytes);
+        let mut stream = crate::blob::journal::Stream::new(dataset)?;
+        let result = (|| {
+            stream.prepare(&runtime.pool().blob(), input, submit)?;
+            let receipt = stream.stage.receipt(dataset, stream.attempt)?;
+            let value = encode(&receipt)?;
+            if filesystem::objects::decode_branch_receipt(&value)?.as_ref() != Some(&receipt) {
+                return Err(Error::Unauthorized);
+            }
+            let mutation = self
+                .begin_mutation()
+                .write_batch_inner(
+                    std::iter::once((key, Some(value.as_slice()))),
+                    BatchMode::Publish(runtime, &stream),
+                    |snap| check(snap.get_bytes(key)?.as_deref()),
+                )?
+                .inspected
+                .ok_or_else(|| Error::corruption("missing branch mutation"))?;
+            Ok((
+                contracts::PreparedBlob {
+                    receipt,
+                    stored_bytes: stream.stored,
+                },
+                mutation,
+            ))
+        })();
+        if let Err(error) = &result
+            && !matches!(error, Error::OutcomeUnknown(_))
+            && runtime.require_healthy().is_ok()
+        {
+            stream.cancel(submit)?;
+        }
+        result
+    }
+
     /// Stage/commit a live key write isolated strictly inside this branch's `\x82br/<id>\0` overlay.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         self.write_batch(&[(key, Some(value))])
     }
 
-    /// Commit a receipt-tracked value, returning the caller's interpretation of the previous
-    /// resolved value only after successful publication. The inspection runs under the overlay
-    /// lock on the same snapshot used to build the write; the value's domain owns its meaning.
-    pub fn put_receipt_with<T>(
+    /// Inspect the source and apply all reference changes at the same branch cut.
+    pub fn edit_objects<T>(
         &self,
-        key: &[u8],
-        receipt: &PreparedReceipt,
-        app_meta: &[u8],
-        inspect: impl FnOnce(Option<&[u8]>) -> Result<T>,
+        runtime: &crate::approval::Runtime,
+        edits: &[(&[u8], &[u8])],
+        check: impl FnOnce(Option<&[u8]>) -> Result<T>,
     ) -> Result<T> {
-        if pool_keys::receipt_domain(key)? != pool_keys::ReceiptDomain::Object(receipt.dataset_id) {
-            return Err(Error::InvalidArgument(
-                "receipt requires a matching branch object key".into(),
-            ));
-        }
-        let payload = pool_keys::encode_receipt_payload(receipt, app_meta)?;
+        let (source, _) = edits
+            .first()
+            .ok_or_else(|| Error::conflict("empty object change"))?;
         self.begin_mutation()
             .write_batch_inner(
-                [(key, Some(payload.as_slice()))].into_iter(),
-                BatchMode::Atomic,
-                |view| inspect(view.get_bytes(key)?.as_deref()),
+                edits.iter().map(|&(k, v)| (k, Some(v))),
+                BatchMode::Edit(runtime),
+                |view| check(view.get_bytes(source)?.as_deref()),
             )?
             .inspected
-            .ok_or_else(|| Error::Corruption("empty receipt publication".into()))
+            .ok_or_else(|| Error::corruption("empty reference publication"))
     }
 
     /// Stage/commit a tombstone (`0x00`) inside this branch's overlay without affecting `main`.
@@ -97,6 +138,25 @@ pub(crate) struct OverlayMutation<'v> {
 }
 
 impl OverlayMutation<'_> {
+    pub(crate) fn publish_projection(
+        &self,
+        runtime: &crate::approval::Runtime,
+        stream: &crate::blob::journal::Stream,
+        fixed: &[KvOp<'_>],
+        retire: Option<&[u8]>,
+    ) -> Result<()> {
+        let mut ops = fixed.to_vec();
+        if let Some(key) = retire {
+            ops.push(KvOp::Put(key, &[]));
+        }
+        self.write_batch_inner(
+            ops.iter().copied().map(kv_op_parts),
+            BatchMode::Publish(runtime, stream),
+            |_| Ok(()),
+        )
+        .map(drop)
+    }
+
     /// Atomically publish a batch of [`KvOp`] puts and deletes under this section.
     pub(crate) fn write_batch(&self, ops: &[KvOp<'_>]) -> Result<()> {
         self.write_batch_inner(
@@ -178,7 +238,10 @@ impl OverlayMutation<'_> {
                 inspected: None,
             });
         }
-        if matches!(mode, BatchMode::Atomic) {
+        if matches!(
+            mode,
+            BatchMode::Atomic | BatchMode::Edit(_) | BatchMode::Publish(..)
+        ) {
             for (key, _) in ops.clone() {
                 validate_user_key(key.as_ref())?;
             }
@@ -199,7 +262,7 @@ impl OverlayMutation<'_> {
             tkv1_limit: view.bridge.tkv1_transfer_limit(),
         };
         let (accepted, deferred) = match mode {
-            BatchMode::Atomic => (ops.len(), None),
+            BatchMode::Atomic | BatchMode::Edit(_) | BatchMode::Publish(..) => (ops.len(), None),
             BatchMode::Distinct => (budget.fit(ops.clone(), ops.len(), None)?, None),
             BatchMode::Prefix { required } => (budget.fit(ops.clone(), required, None)?, None),
             BatchMode::Deferred {
@@ -225,13 +288,105 @@ impl OverlayMutation<'_> {
                 }
             }
         };
+        let mut proofs = std::collections::BTreeMap::new();
+        let mut change: Option<contracts::storage::Replacement> = None;
+        let mut seen = std::collections::BTreeSet::new();
         for (key, value) in ops.take(accepted).chain(deferred) {
+            if store.publication_policy().is_some()
+                && key
+                    .as_ref()
+                    .starts_with(contracts::branch_cow::BRANCH_OBJ_PREFIX)
+            {
+                let (dataset, name) = filesystem::objects::parse_dataset_obj_key(key.as_ref())
+                    .ok_or(Error::Unauthorized)?;
+                let size = |raw: &[u8]| match filesystem::objects::decode_branch_receipt(raw)? {
+                    Some(receipt) if receipt.dataset_id == dataset => Ok(receipt.logical_bytes),
+                    Some(_) => Err(Error::Unauthorized),
+                    None => Ok(0),
+                };
+                let previous = match overlay_snap.get_bytes(key.as_ref())? {
+                    Some(raw) => size(&raw)?,
+                    None => {
+                        filesystem::metadata::MetadataStore::object_size_at(snap, dataset, name)?
+                    }
+                };
+                let next = value.map(size).transpose()?.unwrap_or_default();
+                if let Some(raw) = value
+                    && let Some(receipt) = filesystem::objects::decode_branch_receipt(raw)?
+                    && !matches!(mode, BatchMode::Publish(..))
+                {
+                    if !matches!(mode, BatchMode::Edit(_)) {
+                        return Err(Error::Unauthorized);
+                    }
+                    proofs.insert(
+                        receipt.operation_id,
+                        crate::blob::journal::RootProof::capture(snap, &receipt)?,
+                    );
+                }
+                if !seen.insert(key.as_ref().to_vec()) {
+                    return Err(Error::conflict("duplicate branch reference"));
+                }
+                let (before, after) = if let Some(other) = change {
+                    if other.dataset != dataset {
+                        return Err(Error::Unauthorized);
+                    }
+                    (other.previous, other.next)
+                } else {
+                    (0, 0)
+                };
+                let overflow = || Error::corruption("branch reference size overflow");
+                change = Some(contracts::storage::Replacement::new(
+                    dataset,
+                    snap.generation(),
+                    before.checked_add(previous).ok_or_else(overflow)?,
+                    after.checked_add(next).ok_or_else(overflow)?,
+                )?);
+            }
             write.stage(key, value)?;
         }
         let entries = write.finish()?;
-        drop(overlay_snap);
-        let kv_ops: Vec<_> = entries.iter().map(|(k, v)| KvOp::Put(k, v)).collect();
-        commit_kv_ops(store, view.bridge.as_ref(), &kv_ops)?;
+        let mut kv_ops: Vec<_> = entries.iter().map(|(k, v)| KvOp::Put(k, v)).collect();
+        if let Some(image) = change {
+            let key = [
+                crate::quota_ilm::publication::BRANCH_OWNER,
+                branch_id.as_bytes(),
+            ]
+            .concat();
+            let before = snap.get(&key)?.ok_or(Error::Unauthorized)?;
+            let retained =
+                crate::quota_ilm::publication::edit_branch(store, before.as_slice(), image)?;
+            kv_ops.push(KvOp::Put(&key, &retained.record));
+            drop(overlay_snap);
+            let owner_guard = volume::KvGuard::Equal(&key, before.as_slice());
+            let commit = if let BatchMode::Publish(runtime, stream) = mode {
+                stream.publish(runtime, image.dataset, Some(owner_guard), &kv_ops)
+            } else if let BatchMode::Edit(runtime) = mode {
+                if runtime.pool().id() != store.id() {
+                    return Err(Error::Unauthorized);
+                }
+                let mut guards = vec![owner_guard];
+                for proof in proofs.values() {
+                    proof.stage(&mut guards, &mut kv_ops);
+                }
+                runtime.publish_roots(&guards, &kv_ops)
+            } else {
+                commit_conditional_branch_ops(store, view.bridge.as_ref(), &[owner_guard], &kv_ops)
+            };
+            if !retained.decided(commit)? {
+                return Err(Error::conflict("branch owner changed"));
+            }
+        } else {
+            drop(overlay_snap);
+            if let BatchMode::Publish(runtime, stream) = mode {
+                if runtime.pool().id() != store.id()
+                    || !stream.publish(runtime, model::DatasetId::SYSTEM, None, &kv_ops)?
+                {
+                    return Err(Error::conflict("projection manifest changed"));
+                }
+            } else {
+                commit_kv_ops(store, view.bridge.as_ref(), &kv_ops)?;
+            }
+        }
         Ok(BatchOutcome {
             accepted,
             deferred: deferred.is_some(),
@@ -259,6 +414,11 @@ fn validate_user_key(key: &[u8]) -> Result<()> {
 
 enum BatchMode<'a, K> {
     Atomic,
+    Edit(&'a crate::approval::Runtime),
+    Publish(
+        &'a crate::approval::Runtime,
+        &'a crate::blob::journal::Stream,
+    ),
     Distinct,
     Prefix {
         required: usize,

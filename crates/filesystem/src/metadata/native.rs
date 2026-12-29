@@ -3,6 +3,7 @@ use super::{MetadataStore, format::*};
 use ::model::*;
 use contracts::branch_cow::HistoryChangeKind;
 use contracts::s3_events::{S3EventPublicationSource, S3EventSeqGuard};
+use contracts::storage::Transaction as _;
 
 pub enum NativeCommit {
     Published(CommittedObject),
@@ -149,7 +150,8 @@ impl MetadataStore {
             };
         let (previous, _, _) = target.previous_state(&tx, &encoded, false)?;
         if let Some(existing) = &reserved
-            && existing.request.expected_generation != previous
+            && (existing.request.expected_generation.max(existing.deleted) != previous
+                || existing.deleted != deleted_in(&tx, &encoded)?)
         {
             return Err(Error::conflict("namespace generation changed"));
         }
@@ -195,7 +197,10 @@ impl MetadataStore {
                                 Error::conflict("publication mapping changed during prepare")
                             });
                         }
-                        if existing.request.expected_generation != post_previous {
+                        if existing.request.expected_generation.max(existing.deleted)
+                            != post_previous
+                            || existing.deleted != deleted_in(&tx, &encoded)?
+                        {
                             return Err(Error::conflict("namespace generation changed"));
                         }
                         (Some(existing), false)
@@ -227,9 +232,11 @@ impl MetadataStore {
             if let Some(pre) = post_preimage {
                 self.stage_cow_preimages(&tx, &[pre])?;
             }
-            let delta =
-                contracts::ops::signed_usage_delta(object.receipt.logical_bytes, post_prev_size);
-            self.stage_dataset_bytes_delta(&tx, request.dataset_id, delta)?;
+            tx.replace_usage(
+                request.dataset_id,
+                post_prev_size,
+                object.receipt.logical_bytes,
+            )?;
             let _s3_event_guard = self.stage_s3_created_event_in(
                 &tx,
                 object,
@@ -283,8 +290,7 @@ impl MetadataStore {
             if let Some(pre) = preimage {
                 self.stage_cow_preimages(&tx, &[pre])?;
             }
-            let delta = contracts::ops::signed_usage_delta(object.receipt.logical_bytes, prev_size);
-            self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
+            tx.replace_usage(dataset, prev_size, object.receipt.logical_bytes)?;
             let kind = if source.is_some() {
                 contracts::s3_events::ObjectCreatedKind::Copy
             } else {
@@ -303,6 +309,7 @@ impl MetadataStore {
         &self,
         raw: volume::Transaction<'store>,
         object: &ObjectInfo,
+        binding: Option<contracts::storage::RequestBinding>,
         source: Option<&S3EventPublicationSource>,
         event_guards: &mut Vec<S3EventSeqGuard>,
         prepare: impl FnOnce(&mut volume::Transaction<'_>) -> Result<Vec<PreparedReceipt>>,
@@ -314,6 +321,19 @@ impl MetadataStore {
             ));
         };
         let operation = operation_key(object.dataset_id, receipt.operation_id);
+        if let Some(binding) = binding {
+            use super::publication::{PUBLICATIONS, encode_mapping, mapping_key};
+            let key = mapping_key(object.dataset_id, binding.id);
+            let value = encode_mapping(binding.fingerprint, receipt.operation_id);
+            let mut mappings = tx.open_table(PUBLICATIONS)?;
+            if let Some(prior) = mappings.get(key.as_slice())? {
+                if prior.value() != value.as_slice() {
+                    return Err(Error::corruption("publication identity changed"));
+                }
+            } else {
+                mappings.insert(key.as_slice(), value.as_slice())?;
+            }
+        }
         let record = {
             let operations = tx.open_table(OPERATIONS)?;
             operations
@@ -384,10 +404,7 @@ impl MetadataStore {
                 source,
             )?);
         }
-        let delta = contracts::ops::signed_usage_delta(object.size, prev_size);
-        if delta != 0 {
-            self.stage_dataset_bytes_delta(&tx, object.dataset_id, delta)?;
-        }
+        tx.replace_usage(object.dataset_id, prev_size, object.size)?;
         tx.into_staged_native()
     }
 
@@ -468,7 +485,10 @@ impl NativeObjectTarget<'_> {
         let prev_size = current
             .as_ref()
             .map_or(0, |object| object.receipt.logical_bytes);
-        let previous = current.map_or(0, |object| object.generation);
+        let previous = match current {
+            Some(object) => object.generation,
+            None => deleted_in(tx, encoded)?,
+        };
         if previous == u64::MAX {
             return Err(Error::conflict("namespace generation exhausted"));
         }
@@ -510,7 +530,9 @@ impl NativeObjectTarget<'_> {
                     "prepared receipt does not match reserved publication".into(),
                 ));
             }
-            if existing.request.expected_generation != previous {
+            if existing.request.expected_generation.max(existing.deleted) != previous
+                || existing.deleted != deleted_in(tx, encoded)?
+            {
                 return Err(Error::conflict("namespace generation changed"));
             }
             {
@@ -546,6 +568,7 @@ impl NativeObjectTarget<'_> {
             };
             request.validate()?;
             OperationRecord {
+                deleted: 0,
                 request,
                 outcome: Outcome::Committed {
                     generation,

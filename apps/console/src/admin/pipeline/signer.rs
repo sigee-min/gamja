@@ -10,6 +10,8 @@ use zeroize::Zeroizing;
 
 pub(in crate::admin) struct ConfirmationSigner {
     hmac_key: Zeroizing<[u8; 32]>,
+    // The signing key and the set of spent confirmations share one process lifetime.
+    promotions: parking_lot::Mutex<std::collections::BTreeMap<Vec<u8>, u64>>,
 }
 
 impl ConfirmationSigner {
@@ -18,6 +20,7 @@ impl ConfirmationSigner {
         getrandom::fill(&mut key).map_err(Error::backend)?;
         Ok(Self {
             hmac_key: Zeroizing::new(key),
+            promotions: Default::default(),
         })
     }
 
@@ -65,7 +68,7 @@ impl ConfirmationSigner {
         actor: &str,
         cmd_hash: &str,
         token: &'t str,
-    ) -> Result<&'t str> {
+    ) -> Result<(&'t str, Vec<u8>, u64)> {
         if token.len() > 256 {
             return Err(Error::Unauthorized);
         }
@@ -83,6 +86,16 @@ impl ConfirmationSigner {
             .map_err(|_| Error::Unauthorized)?;
         let mac = self.build_mac(session_id, actor, cmd_hash, parts[3], expires_at)?;
         mac.verify_slice(&tag).map_err(|_| Error::Unauthorized)?;
-        Ok(parts[3])
+        Ok((parts[3], tag, expires_at))
+    }
+
+    pub(super) fn consume_promotion(&self, tag: Vec<u8>, expires_at: u64) -> Result<()> {
+        let mut used = self.promotions.lock();
+        let now = now_secs();
+        used.retain(|_, expiry| *expiry >= now);
+        if expires_at < now || used.insert(tag, expires_at).is_some() {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
     }
 }

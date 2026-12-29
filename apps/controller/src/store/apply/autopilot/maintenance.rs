@@ -3,14 +3,14 @@
 use super::super::{ApplyRejection, ApplyResult, ops::append_outbox_event_in_tx};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AGENTS_TABLE, AUDIT_LOG, PLACEMENT_POLICIES_TABLE, REPLICA_GROUPS_TABLE,
+    AGENTS_TABLE, AUDIT_LOG, PLACEMENT_POLICIES_TABLE,
     apply::events::{AdminAgentStatePayload, AgentStateUpdatedPayload, encode_event_data},
     commands::{ApplyOutcome, RaftMeta},
     snapshot::{SnapshotDelta, TopologySnapshotDelta},
 };
 use contracts::{
     agent::NodeState,
-    controller::{ErasurePolicyUpdate, PlacementPolicyRecord, ReplicaGroupRecord},
+    controller::{ErasurePolicyUpdate, PlacementPolicyRecord},
     events::{CloudEvent, EventSeverity},
     replication::ReplicaId,
 };
@@ -186,7 +186,6 @@ pub(in crate::store) fn apply_admin_audit_and_state(
     meta: &mut RaftMeta,
     audit: AuditInput,
     agent_state_update: Option<(ReplicaId, NodeState)>,
-    group_update: Option<ReplicaGroupRecord>,
 ) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
     if let Some((replica_id, new_state)) = agent_state_update {
@@ -214,10 +213,6 @@ pub(in crate::store) fn apply_admin_audit_and_state(
             );
             append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
         }
-    }
-    if let Some(group) = group_update {
-        REPLICA_GROUPS_TABLE.put(tx, group.group_id.as_bytes().as_slice(), &group)?;
-        delta.topology.replica_groups.push(group);
     }
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(

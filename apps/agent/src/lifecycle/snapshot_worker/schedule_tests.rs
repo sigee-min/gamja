@@ -1,7 +1,7 @@
 //! Isolate snapshot windows, locks, and retention per schedule and dataset.
 use super::AgentSnapshotRuntime as Rt;
 use crate::{catalog::Catalog as Cat, lifecycle::ApprovalWorkers as Aw};
-use contracts::{containers::Directory, storage::KvBatchOp as Op};
+use contracts::storage::KvBatchOp as Op;
 use model::{DatasetId, Error, Result};
 use pool::{DiskSpec, MicroStoreRouter as R};
 use std::{collections::BTreeSet, path::Path, sync::Arc};
@@ -38,7 +38,7 @@ fn isolates_windows_locks_and_retention() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut e = open(dir.path())?;
     let bkt = crate::test_support::outbox_fixture::create_bucket_req;
-    let ds = |n| DatasetId(e.2.create(bkt(n)).unwrap().dataset);
+    let ds = |n| DatasetId(e.2.create_fixture(bkt(n)).unwrap().dataset);
     let (d1, d2) = (ds("bk1"), ds("bk2"));
     let sh = |d| e.3.shard_for_dataset_healthy(d).unwrap().shard_id;
     assert_eq!(sh(d1), sh(d2));

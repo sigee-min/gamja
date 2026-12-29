@@ -1,6 +1,5 @@
 use super::{
     NativeBlob, WRITER_WAIT,
-    batch::release_extents,
     format::{Block, Stage},
     keys,
 };
@@ -78,8 +77,24 @@ impl NativeBlob {
             if !more {
                 tx.delete(&stage_key)?;
             }
+            let intent = build_release_intent_entry_with_op_id(
+                b"pool-receipt-retire",
+                &stage_key,
+                new_release_intent_op_id()?,
+                &released_ptrs,
+            )?;
+            if let Some((key, value)) = &intent {
+                tx.put(key, value)?;
+            }
             tx.commit()?;
-            release_extents(self.inner.slab.as_ref(), &released_ptrs);
+            if let Some((key, value)) = intent {
+                self.inner
+                    .slab
+                    .release_idempotent_batch(&decode_release_intent_items(&key, &value)?)?;
+                let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
+                tx.delete(&key)?;
+                tx.commit()?;
+            }
             if !more {
                 return Ok(());
             }

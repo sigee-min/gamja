@@ -12,7 +12,7 @@ pub use domains::{
     LifecycleSettings, StoragePlacementSettings, StorageZeroKnobOverrides,
 };
 pub use helpers::{derive_replica_id, encode_hex, parse_hex16};
-pub use replication::{ReplicationConfig, ReplicationPeer, ReplicationRole};
+pub use replication::{MembershipChange, ReplicationConfig, ReplicationPeer, ReplicationRole};
 pub use settings::{
     BlockConfig, ClusterConfig, DiskTopologyMetadata, EcSettings, GcSettings, MemoryLimits,
     MicroStoreDiskSettings, NfsRootConfig, StaticTlsPem, StorageSettings,

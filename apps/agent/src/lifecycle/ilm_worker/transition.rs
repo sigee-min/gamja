@@ -53,7 +53,7 @@ pub(super) struct TransitionIntent {
     pub(super) target_profile_id: String,
     pub(super) target_profile_revision: u64,
     pub(super) source_checksum: String,
-    pub(super) staged_slab_id: Option<u64>,
+    pub(super) staged_slab_id: Option<contracts::slab::SlabRef>,
     pub(super) stage: TransitionStage,
 }
 
@@ -66,13 +66,13 @@ pub(super) fn transition_intent_key(dataset: DatasetId, key: &str) -> Vec<u8> {
     out
 }
 
-/// Convert actual committed `(SlabId, PlacementPlan)` pairs into canonical
+/// Convert actual committed `(SlabRef, PlacementPlan)` pairs into canonical
 /// [`EffectiveObjectStorage`] metadata persisted on the admitted object version.
 ///
 /// Empty and zero-only payloads pass an empty `placements` slice and record no invented
 /// slab IDs or placement targets while preserving the resolved profile intent.
 pub(crate) fn effective_storage_from_plan(
-    placements: &[(contracts::slab::SlabId, std::sync::Arc<PlacementPlan>)],
+    placements: &[(contracts::slab::SlabRef, std::sync::Arc<PlacementPlan>)],
     profile: &StorageProfile,
     verified_checksum: Option<String>,
     transitioned_from_version: Option<String>,
@@ -83,8 +83,8 @@ pub(crate) fn effective_storage_from_plan(
     let mut shard_replicas = Vec::new();
     let mut write_quorum: Option<u8> = None;
     for (sid, plan) in placements {
-        if !slab_ids.contains(&sid.0) {
-            slab_ids.push(sid.0);
+        if !slab_ids.contains(sid) {
+            slab_ids.push(*sid);
         }
         let q = plan.write_quorum as u8;
         write_quorum = Some(write_quorum.map_or(q, |cur| cur.min(q)));
@@ -273,7 +273,7 @@ impl AgentIlmRuntime {
             .with_verify_after_write(true)
             .with_fail_after_verify(self.take_fault(TransitionFaultPoint::AfterVerification));
         let staged_slab_id = scope.initial_slab_id();
-        intent.staged_slab_id = Some(staged_slab_id.0);
+        intent.staged_slab_id = Some(staged_slab_id);
         persist_intent(&shard, ctx.target.dataset_id, &intent_key, &intent)?;
 
         // 3. Preserve ALL existing ObjectMeta fields; EffectiveObjectStorage is finalized

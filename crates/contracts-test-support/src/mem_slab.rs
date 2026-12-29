@@ -1,6 +1,7 @@
 use super::{Fault, Spy};
+use crate::test_slab;
 use bytes::Bytes;
-use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort};
+use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabPort};
 use model::{Error, Result, cdc::Sketch};
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, io::Read};
@@ -43,7 +44,7 @@ impl SlabPort for MemSlab {
             .insert(off, (Bytes::copy_from_slice(raw), 1));
         Ok(ExtentPtr {
             content_id: cid,
-            slab_id: SlabId(1),
+            slab_id: test_slab(1),
             byte_offset: off,
             stored_len: raw.len() as u32,
             raw_len: raw.len() as u32,

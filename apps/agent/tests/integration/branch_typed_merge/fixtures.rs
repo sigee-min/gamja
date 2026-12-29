@@ -81,7 +81,7 @@ pub(super) fn open_gsi_table(
     name: &str,
 ) -> Result<(
     tempfile::TempDir,
-    Arc<Owner>,
+    gamja_agent::lifecycle::ApprovalWorkers,
     Arc<TableRuntime>,
     TableSchema,
 )> {
@@ -89,7 +89,8 @@ pub(super) fn open_gsi_table(
     let path = dir.path().join(img);
     let limits = Limits::default();
     drop(pool::Pool::create_image(&path, 64 << 20, limits.clone())?);
-    let owner = Arc::new(Owner::open_for_serving(&[path], limits)?);
+    let owner = Owner::open_for_serving(&[path], limits)?;
+    let workers = gamja_agent::lifecycle::ApprovalWorkers::start(&[(&owner, 1)])?;
     let rt = TableRuntime::open(
         owner.raw_store(),
         owner.runtime().clone(),
@@ -97,7 +98,7 @@ pub(super) fn open_gsi_table(
     )?;
     let schema = table_schema_with_gsi_and_vec(id, name);
     rt.create_table(&schema)?;
-    Ok((dir, owner, rt, schema))
+    Ok((dir, workers, rt, schema))
 }
 
 pub(super) fn branch_context(id: &BranchId) -> TableBranchContext {

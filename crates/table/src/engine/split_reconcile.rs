@@ -459,7 +459,7 @@ pub(super) fn can_forward_slab_row_zero_copy(slab: &dyn SlabPort, raw: &[u8]) ->
     let ptrs = decode_slab_row_ptrs(raw)?;
     Ok(!ptrs.is_empty()
         && ptrs.iter().all(|p| {
-            p.slab_id.0 == 0
+            p.slab_id.is_zero()
                 || slab
                     .locate(p.slab_id)
                     .is_some_and(|loc| loc.shards.len() > 1)

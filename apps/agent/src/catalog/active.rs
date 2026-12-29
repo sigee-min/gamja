@@ -1,6 +1,6 @@
 use contracts::{
     ObjectService,
-    containers::{Container, Create, Kind, RetireKind},
+    containers::{Container, Kind, RetireKind},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,8 @@ impl Drop for ClosedGate {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct ContainerRecord {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(super) owner: Option<String>,
     pub(super) container: Container,
     #[serde(deserialize_with = "super::phase::ContainerPhase::decode")]
     pub(super) phase: super::phase::ContainerPhase,
@@ -88,7 +90,6 @@ pub enum RetirePhase {
 pub(super) struct RetiredRecord {
     pub(super) kind: RetireKind,
     pub(super) dataset: u64,
-    pub(super) container_key: Option<String>,
     pub(super) phase: RetirePhase,
     #[serde(deserialize_with = "Option::deserialize")]
     pub(super) owner_shard: Option<u32>,
@@ -119,6 +120,7 @@ impl FileEntry {
 
 #[derive(Clone, Default)]
 pub(super) struct DatasetEntry {
+    pub(super) claim: Option<Arc<contracts::ownership::ContainerClaim>>,
     pub(super) buckets: BTreeSet<Arc<str>>,
     pub(super) share: Option<Arc<Container>>,
     pub(super) route: Option<Arc<dyn ObjectService>>,
@@ -199,15 +201,25 @@ impl ActiveSet {
     pub(super) fn insert(
         &mut self,
         c: Container,
+        claim: contracts::ownership::ContainerClaim,
         route: Option<Arc<dyn ObjectService>>,
     ) -> Result<()> {
         self.validate_insert(&c)?;
         if c.kind == Kind::Share && c.slot != 0 && route.is_none() {
             return Err(Error::Corruption("dynamic share route missing".into()));
         }
+        if self
+            .datasets
+            .get(&c.dataset)
+            .and_then(|d| d.claim.as_deref())
+            .is_some_and(|prior| prior != &claim)
+        {
+            return Err(Error::conflict("dataset has another lifetime"));
+        }
         let c = Arc::new(c);
         self.map_mut(c.kind).insert(c.name.clone(), c.clone());
         let dataset = self.datasets.entry(c.dataset).or_default();
+        dataset.claim = Some(Arc::new(claim));
         match c.kind {
             Kind::Bucket => {
                 dataset.buckets.insert(Arc::from(c.name.as_str()));
@@ -256,27 +268,7 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> 
     serde_json::from_slice(bytes).map_err(|_| Error::Corruption("invalid container record".into()))
 }
 
-pub(super) fn validate_create(r: &Create) -> Result<()> {
-    let name = &r.name;
-    if !(3..=63).contains(&name.len())
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        || name.starts_with('-')
-        || name.ends_with('-')
-        || r.mode.is_some_and(|m| m > 0o777)
-        || r.creation_token
-            .as_deref()
-            .is_some_and(|t| t.is_empty() || t.len() > 128 || t.chars().any(char::is_control))
-        || (r.kind == Kind::Bucket
-            && (r.read_only || r.uid.is_some() || r.gid.is_some() || r.mode.is_some()))
-    {
-        return Err(Error::InvalidArgument(
-            "invalid container name or settings".into(),
-        ));
-    }
-    Ok(())
-}
+pub(super) use contracts::containers::validate_create;
 
 /// Whether `e` means the container cannot be created until capacity frees up.
 pub(super) fn capacity_error(e: &Error) -> bool {

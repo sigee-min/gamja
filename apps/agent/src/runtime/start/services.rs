@@ -15,7 +15,7 @@ use super::storage::StoragePlane;
 use crate::{
     catalog::{
         AdmittedObjects, AgentBranchRpc, Catalog, MicroStoreBranchRouter, StackBranchDeps,
-        StackBranchService, TableUploadActivity, UserObjectRouter,
+        StackBranchService, TableUploadActivity,
     },
     config::{AgentConfig, encode_hex, parse_hex16},
     lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
@@ -26,7 +26,6 @@ use contracts::{
     ObjectService,
     agent::{IoCounterEpoch, NodeState},
     containers::{Directory, UploadActivity},
-    files::FilesPort,
     replication::{ReplicaGroupId, ReplicaId},
     routing::ShardId,
     table::TablePort,
@@ -77,7 +76,7 @@ pub(super) struct ReplicationAndShield {
     pub(super) s3_event_dispatcher: Arc<S3EventDispatcherRuntime>,
 }
 
-pub(super) fn init_data_services(
+fn init_data_services(
     config: &AgentConfig,
     storage: &StoragePlane,
 ) -> Result<(DataServices, MultiplexServices)> {
@@ -91,16 +90,15 @@ pub(super) fn init_data_services(
         Arc::clone(&opened_tables.table_port),
         Arc::clone(&opened_tables.directory_port),
     ));
+    let platform_tables =
+        contracts::table::PlatformTableClient::from_unified(Arc::clone(&table_router));
     let catalog = Catalog::open(
         owner.clone(),
         Arc::clone(router),
         config,
-        storage.root_files.clone(),
+        Some(platform_tables.clone()),
         uploads.clone(),
     )?;
-
-    let platform_tables =
-        contracts::table::PlatformTableClient::from_unified(Arc::clone(&table_router));
     let autorag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&table_router)));
     let controller_enabled = storage
         .bootstrap_handle
@@ -113,11 +111,8 @@ pub(super) fn init_data_services(
         Arc::clone(&autorag_rpc),
         controller_enabled,
     ));
-    // A rejoining follower cannot read leader-only platform tables. Use
-    // the same commit-time subscription policy as a role transition.
-    let subscribers = s3_event_registry.lookup_view();
-    subscribers.refresh()?;
-    router.attach_s3_event_subscribers(subscribers)?;
+    // The elected primary loads subscriptions after installing every lane.
+    router.attach_s3_event_subscribers(s3_event_registry.lookup_view())?;
     let refresh = s3_event_registry.refresh_hook();
     table_router.attach_s3_notifications_hook(Arc::clone(&refresh));
     autorag_rpc.attach_policy_change_hook(refresh);
@@ -134,9 +129,7 @@ pub(super) fn init_data_services(
     }
     let branched_user = build_user_object_router(
         &storage.microstore_router,
-        storage.root_files.as_ref(),
         &catalog,
-        &quota,
         Some((
             Arc::clone(&storage_profiles),
             Arc::clone(&storage.slab_plane.fabric),
@@ -178,7 +171,7 @@ pub(super) fn init_data_services(
         "function",
     )?);
 
-    let files_services = build_files_services(storage, &catalog, &quota);
+    let files_services = build_files_services(&catalog);
     let catalog_services =
         CatalogServices::new(catalog.clone()).with_upload_activity(uploads.clone());
 
@@ -284,12 +277,10 @@ pub(super) fn init_data_services(
 }
 
 /// Compose the user object stack below Shield: microstore and shared-root routing, catalog
-/// admission, branch routing, then quota.
+/// admission and branch routing.
 pub(in crate::runtime) fn build_user_object_router(
     microstore_router: &Arc<pool::MicroStoreRouter>,
-    root_files: Option<&Arc<pool::Files>>,
     catalog: &Arc<Catalog>,
-    quota: &Arc<AgentQuotaRuntime>,
     profile_wiring: Option<(
         Arc<crate::lifecycle::StorageProfileRegistry>,
         Arc<replication::SlabFabric>,
@@ -300,13 +291,6 @@ pub(in crate::runtime) fn build_user_object_router(
         local = local.with_storage_profiles(catalog.clone(), profiles, fabric);
     }
     let local_objects: Arc<dyn ObjectService> = Arc::new(local);
-    let shared_root = root_files
-        .map(|files| -> Result<_> {
-            let svc: Arc<dyn ObjectService> =
-                Arc::new(filesystem::objects::FileObjects::new(files.clone())?);
-            Ok((files.dataset_id(), svc))
-        })
-        .transpose()?;
     // Object COW history encodes native Blob receipts. Filesystem-backed shares have
     // a separate namespace owner and must not enter that history path.
     let branched: Arc<dyn ObjectService> =
@@ -314,15 +298,11 @@ pub(in crate::runtime) fn build_user_object_router(
             local_objects,
             Arc::clone(microstore_router),
         ));
-    let user_router: Arc<dyn ObjectService> = Arc::new(UserObjectRouter {
-        ordinary: branched,
-        shared: shared_root,
-    });
     let admitted_user: Arc<dyn ObjectService> = Arc::new(AdmittedObjects {
         catalog: catalog.clone(),
-        inner: user_router,
+        inner: branched,
     });
-    Ok(quota.wrap_objects(admitted_user))
+    Ok(admitted_user)
 }
 
 struct OpenedTableServices {
@@ -406,25 +386,13 @@ fn open_table_services(
     })
 }
 
-fn build_files_services(
-    storage: &StoragePlane,
-    catalog: &Arc<Catalog>,
-    quota: &Arc<AgentQuotaRuntime>,
-) -> FilesServices {
+fn build_files_services(catalog: &Arc<Catalog>) -> FilesServices {
     let files_catalog = catalog.clone();
-    let files_quota = quota.clone();
     let admit_catalog = catalog.clone();
     let mut files_services = FilesServices::new()
-        .with_resolver(Arc::new(move |dataset| {
-            let port = files_catalog.files_port(dataset)?;
-            Ok(files_quota.wrap_files(dataset, port))
-        }))
+        .with_resolver(Arc::new(move |dataset| files_catalog.files_port(dataset)))
         .with_admission(Arc::new(move |dataset| admit_catalog.enter(dataset)));
-    if let Some(root) = &storage.root_files {
-        let root_port: Arc<dyn FilesPort> = root.clone();
-        files_services =
-            files_services.with_default(quota.wrap_files(root.dataset_id(), root_port));
-    }
+    files_services.default_dataset = catalog.root_nfs_dataset().map(model::DatasetId);
     files_services
 }
 
@@ -517,12 +485,10 @@ fn attach_block_services(
     Ok((Some(stripe_admin), Some(routed), services))
 }
 
-pub(super) fn init_replication_and_shield(
+pub(super) fn init_services(
     config: &AgentConfig,
     storage: &StoragePlane,
-    data: &DataServices,
-    mut services: MultiplexServices,
-) -> Result<(ReplicationAndShield, MultiplexServices)> {
+) -> Result<(DataServices, ReplicationAndShield, MultiplexServices)> {
     let tls_tuple = storage.tls_tuple();
     let rebalance_throttle_mbps = Arc::new(AtomicU32::new(0));
     let placement_policy = Arc::clone(&storage.placement_policy);
@@ -536,7 +502,6 @@ pub(super) fn init_replication_and_shield(
                 ec: &config.ec,
                 microstore_router: Arc::clone(&storage.microstore_router),
                 tls: tls_tuple,
-                bearer: None,
                 heartbeat_wake: storage.heartbeat_wake.clone(),
                 rebalance_throttle_mbps: Arc::clone(&rebalance_throttle_mbps),
                 slab_fabric: Arc::clone(&storage.slab_plane.fabric),
@@ -545,11 +510,21 @@ pub(super) fn init_replication_and_shield(
             })
         })
         .transpose()?;
+    let (data, mut services) = init_data_services(config, storage).inspect_err(|_| {
+        if let Some(repl) = &replication {
+            repl.shutdown_coordinator();
+        }
+    })?;
     if let Some(repl) = &replication {
         repl.set_maintenance_tracker(storage.maintenance.clone());
-        repl.set_quota_runtime(data.quota.clone());
-        *storage.repl_slot.lock() = Some(repl.clone());
-        services = services.with_quorum(repl.quorum_service());
+        repl.attach_services(data.catalog.clone(), data.quota.clone());
+        if config
+            .replication
+            .as_ref()
+            .is_some_and(|cfg| !cfg.peers.is_empty())
+        {
+            services = services.with_quorum(repl.quorum_service());
+        }
     }
 
     let shield = data.shield.clone();
@@ -640,6 +615,7 @@ pub(super) fn init_replication_and_shield(
         .with_agent_admin(admin.clone());
 
     Ok((
+        data,
         ReplicationAndShield {
             replication,
             shield,

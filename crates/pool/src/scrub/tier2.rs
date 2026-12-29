@@ -6,14 +6,14 @@ use super::{
 };
 use contracts::{
     replication::ReplicaId,
-    slab::{ShardLoc, SlabId},
+    slab::{ShardLoc, SlabRef},
 };
 use model::{ChunkId, Result, crypto::ct_eq};
 use replication::{ShardProbeState, SlabFabric, StripeRecord};
 
 #[derive(Default)]
 pub(super) struct Tier2Progress {
-    after: Option<(SlabId, u32)>,
+    after: Option<(SlabRef, u32)>,
     counts: Tier2Counts,
 }
 
@@ -109,7 +109,7 @@ impl BitRotScrubber {
         let reconstruction = fabric.reconstruct_probed_stripe(record, probed);
         for (loc, offset, digest) in corrupt {
             let shard = Tier2ShardIdentity {
-                segment: format!("slab-{:016x}:{}", slab_id.0, record.header.stripe_index),
+                segment: format!("slab-{slab_id}:{}", record.header.stripe_index),
                 shard_index: loc.index,
                 replica: ReplicaId(loc.replica).to_hex(),
                 node: loc.node.clone(),

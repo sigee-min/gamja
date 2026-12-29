@@ -1,18 +1,10 @@
 use super::cluster::ReplicationCluster;
 use gateway_kit::{BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor};
 use model::Result;
-use replication::{ReverseScrubReport, SweepPendingDeletesReport};
 use std::{sync::Arc, time::Duration};
 use volume::budget::{Class as BudgetClass, MemoryBudget, MemoryLease};
 
 const CLUSTER_WORKER_STATE_BYTES: usize = 4096;
-
-/// Combined summary of one orphan shard GC tick (remote `DeleteShard` sweep + local reverse-scrub).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OrphanGcTickReport {
-    pub pending_sweep: Option<SweepPendingDeletesReport>,
-    pub reverse_scrub: ReverseScrubReport,
-}
 
 #[derive(Clone, Copy)]
 struct ClusterWorkerSpec {
@@ -32,10 +24,10 @@ const HEALER_SPEC: ClusterWorkerSpec = ClusterWorkerSpec {
     skip_msg: "self-healer sweep skipped",
 };
 
-const ORPHAN_GC_SPEC: ClusterWorkerSpec = ClusterWorkerSpec {
-    name: "gamja-orphan-gc",
-    tick: |cluster| cluster.try_orphan_gc_tick().map(|_| ()),
-    skip_msg: "orphan shard GC tick skipped",
+const RECLAIM_SPEC: ClusterWorkerSpec = ClusterWorkerSpec {
+    name: "gamja-slab-reclaim",
+    tick: ReplicationCluster::try_reclaim_tick,
+    skip_msg: "slab reclaim tick skipped",
 };
 
 const AUTO_SEAL_SPEC: ClusterWorkerSpec = ClusterWorkerSpec {
@@ -151,15 +143,15 @@ impl AutoSealWorker {
     }
 }
 
-pub struct OrphanGcWorker(SupervisedWorker);
+pub struct ReclaimWorker(SupervisedWorker);
 
-impl OrphanGcWorker {
+impl ReclaimWorker {
     pub fn start(
         cluster: Arc<ReplicationCluster>,
         budget: &MemoryBudget,
         interval: Duration,
     ) -> Result<Self> {
-        spawn_cluster_worker(ORPHAN_GC_SPEC, cluster, budget, interval).map(Self)
+        spawn_cluster_worker(RECLAIM_SPEC, cluster, budget, interval).map(Self)
     }
 
     pub(crate) fn register(
@@ -168,7 +160,7 @@ impl OrphanGcWorker {
         budget: &MemoryBudget,
         interval: Duration,
     ) -> Result<()> {
-        register_cluster_worker(ORPHAN_GC_SPEC, supervisor, cluster, budget, interval)
+        register_cluster_worker(RECLAIM_SPEC, supervisor, cluster, budget, interval)
     }
 
     pub fn stop(&mut self) {

@@ -94,6 +94,7 @@ pub(crate) struct ApiState {
     pub(crate) ca_sign_lock: Mutex<()>,
     /// Bounded sharded cache of static [`NodeDescriptor`] metadata keyed by `ReplicaId` +
     /// `descriptor_hash` for steady-state binary heartbeat batches.
+    reports: ShardedCache<ReplicaId, Option<(u64, String, contracts::replication::ElectionReport)>>,
     pub(crate) descriptor_cache: ShardedCache<ReplicaId, (u64, NodeDescriptor)>,
 }
 
@@ -106,6 +107,7 @@ impl ApiState {
             ephemeral,
             k8s_enroll,
             ca_sign_lock: Mutex::new(()),
+            reports: ShardedCache::new(MAX_FULL_RESYNC_RECORDS),
             descriptor_cache: ShardedCache::new(MAX_FULL_RESYNC_RECORDS),
         })
     }

@@ -869,7 +869,8 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
     let (agent_cert, agent_key) = pki.issue(PeerRole::Agent, "agent-1");
     let (ctrl_cert, ctrl_key) = pki.issue(PeerRole::Controller, "ctrl-1");
     let (cli_cert, cli_key) = pki.issue(PeerRole::CliAdmin, "cli-admin-1");
-    let (s3_cert, s3_key) = pki.issue(PeerRole::GatewayS3, "gw-s3-1");
+    let (console_cert, console_key) = pki.issue(PeerRole::Console, "console-1");
+    let (s3_cert, s3_key) = pki.issue(PeerRole::GatewayS3, "s3-1");
     let pki_dir = dir.path().join("pki");
     write_pki_files_atomic(&pki_dir, &pki.ca_pem, &cli_cert, &cli_key).unwrap();
     let agent_pki_dir = dir.path().join("agent-pki");
@@ -910,7 +911,7 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
         &s3_key,
     )
     .unwrap();
-    let peer_pool = DirectPeerPool::new_mtls(&pki.ca_pem, &s3_cert, &s3_key).unwrap();
+    let peer_pool = DirectPeerPool::new_mtls(&pki.ca_pem, &console_cert, &console_key).unwrap();
     let platform_tables = contracts::table::PlatformTableClient::from_unified(Arc::new(
         peer_pool
             .table_client(agent_rpc, std::time::Duration::from_secs(10))
@@ -918,21 +919,26 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
             .with_platform(),
     ));
     let owners = auth::authz::AuthzStore::new(platform_tables, Default::default()).unwrap();
+    owners
+        .upsert_namespace(
+            &auth::authz::ActorAuthority::root(),
+            serde_json::from_str(r#"{"namespace":"root"}"#).unwrap(),
+        )
+        .unwrap();
     let reservation = owners
         .reserve_bucket_owner("bucket-a", "root", None)
         .unwrap();
     let token = reservation.creation_token.unwrap();
-    let bucket_container = catalog
-        .create(Create {
-            kind: Kind::Bucket,
-            name: "bucket-a".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: Some(token.clone()),
-        })
-        .unwrap();
+    let req = Create {
+        kind: Kind::Bucket,
+        name: "bucket-a".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: Some(token.clone()),
+    };
+    let bucket_container = catalog.create(req).unwrap();
     owners
         .activate_bucket_owner(
             "bucket-a",

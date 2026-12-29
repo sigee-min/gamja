@@ -40,13 +40,6 @@ impl<'a> ScopedSlabWrite<'a> {
         }
     }
 
-    /// Put a single raw chunk into `slab` and return `(ptr, guard)` armed for rollback.
-    pub fn put_staged(slab: &'a dyn SlabPort, raw: &[u8]) -> Result<(ExtentPtr, Self)> {
-        let mut guard = Self::with_capacity(slab, 1);
-        let ptr = guard.put(raw)?;
-        Ok((ptr, guard))
-    }
-
     /// Store one raw chunk in `slab` and track its [`ExtentPtr`] for automatic rollback.
     pub fn put(&mut self, raw: &[u8]) -> Result<ExtentPtr> {
         let ptr = self.slab.put(raw)?;

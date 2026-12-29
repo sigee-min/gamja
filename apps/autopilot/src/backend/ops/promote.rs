@@ -3,7 +3,7 @@
 use contracts::{
     agent::{NodeState, PromotePeer, PromoteTermRequest},
     controller::{AgentRecord, ClusterSnapshot, ReplicaGroupRecord},
-    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
+    replication::{ReplicaGroupId, ReplicaId, ReplicaRole},
 };
 use std::collections::HashMap;
 
@@ -11,14 +11,12 @@ pub(super) fn resolve_promote_term_request(
     snap: &ClusterSnapshot,
     group_id_str: &str,
     target_hint: &str,
-    force_subquorum: bool,
 ) -> Result<(String, PromoteTermRequest), String> {
     let group = find_replica_group(snap, group_id_str)?;
     let members = group_agents(group, snap.agents.iter());
     let target_agent = find_target_agent(&members, group.leader_replica, target_hint)?;
     let peers = collect_promote_peers(&members, target_agent);
 
-    let new_term = AuthorityTerm(group.term.0.max(snap.term.0).saturating_add(1).max(1));
     let min_required_order = target_agent
         .last_status
         .as_ref()
@@ -26,10 +24,8 @@ pub(super) fn resolve_promote_term_request(
 
     let request = PromoteTermRequest {
         group: group.group_id,
-        new_term,
         min_required_order,
         peers,
-        force_subquorum,
     };
     request.validate().map_err(|e| e.to_string())?;
     Ok((target_agent.node_id.clone(), request))

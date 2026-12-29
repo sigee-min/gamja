@@ -6,6 +6,7 @@ mod encoded;
 pub(crate) mod format;
 pub(crate) mod gc;
 mod identity;
+pub(crate) use identity::mint;
 pub(crate) mod journal;
 pub(crate) mod keys;
 mod oneshot;

@@ -38,10 +38,8 @@ fn release_fixture(pair: &K4ReplicatedAgentPair) -> Result<(PutItemReq, DeleteIt
     let put = payload_put(table_id, "plan", 42);
     let delete = delete_of(table_id, "plan");
     router.put_item(&put)?;
-    router
-        .engine_for_table(table_id)?
-        .pool_runtime()
-        .read_fence()?;
+    let lane = router.engine_for_table(table_id)?;
+    lane.pool_runtime().read_fence()?;
     Ok((put, delete))
 }
 
@@ -49,11 +47,8 @@ fn row_refs(
     pair: &K4ReplicatedAgentPair,
     req: &DeleteItemReq,
 ) -> Result<Vec<(Acquisition, ExtentPtr)>> {
-    let rt = pair
-        .primary()
-        .table_router()
-        .unwrap()
-        .engine_for_table(req.table_id)?;
+    let router = pair.primary().table_router().unwrap();
+    let rt = router.engine_for_table(req.table_id)?;
     let key = table::keys::row_key(req.table_id, &req.key)?;
     let raw = rt.engine().store().snapshot()?.get(&key)?.unwrap();
     row::decode(&raw)
@@ -98,23 +93,18 @@ fn delete_while_slab_owner_is_follower() -> Result<()> {
     rt.pool_runtime().read_fence()?;
     drop((rt, router));
     pair.restart(false)?;
+    let lane = pair.primary().slab_acquisition_runtime(next[0].0)?;
+    let term = lane.authority()?.1;
+    let retry = |id, ptr| lane.commit_references(term, &[], &[row::release(id, ptr)], &[]);
+    let (mut missing, ptr) = next[0];
+    missing.operation[31] ^= 1;
+    assert!(retry(missing, ptr).is_err());
+    for &(id, ptr) in old.iter().chain(&next).chain(&next) {
+        retry(id, ptr)?;
+    }
+    drop(lane);
     for node in [pair.primary(), pair.follower()] {
         let fabric = node.slab_fabric();
-        let mut missing = next.clone();
-        missing[0].0.operation[31] ^= 1;
-        assert!(
-            fabric
-                .release_acquisition(row::release(missing[0].0, missing[0].1))
-                .is_err()
-        );
-        for items in [&old, &next, &next] {
-            for &(id, ptr) in items {
-                assert_eq!(
-                    fabric.release_acquisition(row::release(id, ptr))?,
-                    PinSettlement::AlreadyReleased
-                );
-            }
-        }
         for &(_, ptr) in &old {
             assert_eq!(fabric.cas_index().refcount_of(ptr.content_id), Some(1));
             fabric.release(&ptr)?;
@@ -127,16 +117,19 @@ fn delete_while_slab_owner_is_follower() -> Result<()> {
 
 #[test]
 fn pinned_row_retires_only_after_history_pruning() -> Result<()> {
+    use contracts::agent::{AgentAdmin, SealSegmentRequest};
     use contracts::branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq};
     let mut pair = K4ReplicatedAgentPair::start("pinned-row", 91)?;
-    let (_, delete) = release_fixture(&pair)?;
+    // Dead bytes beside the row make the seal below move it.
+    let noise: Vec<_> = (0..=255u8)
+        .flat_map(|i| model::ChunkId::from_bytes(&[i]).0)
+        .collect();
+    let dead = pair.primary().slab_fabric().put(&noise)?;
+    let (put, delete) = release_fixture(&pair)?;
     let id = delete.table_id;
     let old = row_refs(&pair, &delete)?;
-    let rt = pair
-        .primary()
-        .table_router()
-        .unwrap()
-        .engine_for_table(id)?;
+    let router = pair.primary().table_router().unwrap();
+    let rt = router.engine_for_table(id)?;
     let branch_id = BranchId::parse("retain-row")?;
     rt.branch_store().create_branch(&CreateBranchReq {
         branch_id: branch_id.clone(),
@@ -146,26 +139,46 @@ fn pinned_row_retires_only_after_history_pruning() -> Result<()> {
         owner: None,
     })?;
     rt.pool_runtime().read_fence()?;
-    drop(rt);
+    drop((router, rt));
+    assert!(old.iter().all(|(_, ptr)| ptr.slab_id == dead.slab_id));
+    pair.primary().slab_fabric().release(&dead)?;
+    let admin = replicated_pair::test_pki().admin(pair.primary().rpc_addr())?;
+    let report = admin.seal_segment(SealSegmentRequest { dry_run: false })?;
+    assert!(report.compacted_slabs > 0);
+    let fresh = tempfile::tempdir()?;
+    pair.replace_follower(3, fresh.path())?;
+    // Static peers name members only; the membership names their other disks.
+    let (near, far) = (pair.primary().slab_fabric(), pair.follower().slab_fabric());
+    for disk in near.targets_snapshot() {
+        if near.transport().is_local_disk(disk.replica) {
+            far.transport().describe_slab(disk.replica, dead.slab_id)?;
+        }
+    }
+    for (_, ptr) in &old {
+        let bytes = pair.follower().slab_fabric().get_extent_bypass_cache(ptr)?;
+        assert_eq!(ContentId::from_bytes(&bytes), ptr.content_id);
+    }
     pair.restart(true)?;
-    let rt = pair
-        .primary()
-        .table_router()
-        .unwrap()
-        .engine_for_table(id)?;
+    // The newcomer's own write shares the pins it rebuilt for the moved row.
+    let router = pair.primary().table_router().unwrap();
+    router.put_item(&put)?;
+    let rt = router.engine_for_table(id)?;
     rt.engine().delete_item(&delete)?;
     rt.engine().prune_unpinned_branch_history()?;
     rt.pool_runtime().read_fence()?;
     for &(_, ptr) in &old {
-        counts(&pair, ptr.content_id, 1, 1);
+        counts(&pair, ptr.content_id, 2, 2);
     }
     rt.branch_store()
         .delete_branch(&DeleteBranchReq { branch_id })?;
     rt.branch_store().prune_history_through(None)?;
     rt.engine().prune_unpinned_branch_history()?;
     rt.pool_runtime().read_fence()?;
-    drop(rt);
+    drop((router, rt));
     pair.restart(false)?;
+    assert_released(&pair, id)?;
+    let again = tempfile::tempdir()?;
+    pair.replace_follower(4, again.path())?;
     assert_released(&pair, id)?;
     pair.shutdown()
 }
@@ -212,13 +225,13 @@ fn replaced_aborted_and_imported_rows_settle_once() -> Result<()> {
         let mut staged = rt.pool_runtime().clone().table_acquisitions()?.unwrap();
         staged.put(raw)?;
         if publish {
-            let outcome = staged.publish(id.0, TableBatch::Owner(&ops), None, &[], &mut []);
+            let outcome = staged.publish(id.0, TableBatch::Owner(&ops), None, &mut []);
             assert_eq!(outcome?, None);
         }
     }
-    // Opening the next group resolves the earlier one; the last stays held.
-    for (raw, held) in lost.iter().zip([0, 1]) {
-        counts(&pair, ContentId::from_bytes(raw), held, held);
+    // Neither local hold can be reclaimed until the floor excludes it.
+    for raw in &lost {
+        counts(&pair, ContentId::from_bytes(raw), 1, 0);
     }
     drop((rt, router));
     pair.restart(true)?;
@@ -280,4 +293,138 @@ fn single_agent_row_bytes_follow_the_row() -> Result<()> {
     agent.restart()?;
     assert_eq!(live(agent.node()), 0);
     agent.shutdown()
+}
+
+#[test]
+fn bodies_survive_takeover_collection_and_replacement() -> Result<()> {
+    use contracts::{
+        ObjectService,
+        agent::{AgentAdmin, OnlineGcRequest, SealSegmentRequest},
+        sqs::{CreateQueueReq, DeleteMessageReq, ReceiveMessageReq, SendMessageReq, SqsPort},
+    };
+    use model::{DatasetId, ObjectCondition::*};
+    let mut pair = K4ReplicatedAgentPair::start("retained", 97)?;
+    let pki = replicated_pair::test_pki();
+    let addr = |p: &K4ReplicatedAgentPair| p.primary().rpc_addr();
+    let bucket = crate::outbox_fixture::create_bucket_req("retained");
+    let ds = DatasetId(pki.create(addr(&pair), bucket)?.dataset);
+    let bytes = |seed: u32, n: u32| {
+        (0..n)
+            .flat_map(|i: u32| model::ChunkId::from_bytes(&(i + seed).to_be_bytes()).0)
+            .collect::<Vec<_>>()
+    };
+    let body = bytes(7, 256);
+    pki.objects(addr(&pair), 1, "user")?
+        .put_object_bytes(ds, "a", &body, Missing, b"")?;
+    pair.restart(true)?;
+    let objects = pki.objects(addr(&pair), 1, "user")?;
+    let cid = ContentId::from_bytes(&body);
+    let refs = |p: &K4ReplicatedAgentPair| p.primary().slab_fabric().cas_index().refcount_of(cid);
+    assert_eq!(refs(&pair), Some(1));
+    let payload = bytes(512, 3072);
+    objects.put_object_bytes(ds, "noise", &payload, Missing, b"")?;
+    objects.put_object_bytes(ds, "b", &body, Missing, b"")?;
+    assert_eq!(refs(&pair), Some(2));
+    {
+        let router = pair.primary().microstore_router();
+        let shard = router.shard_for_dataset_healthy(ds)?;
+        let gc =
+            pool::gc::OnlineGcEngine::for_runtime(shard.runtime().clone(), Default::default())?;
+        for key in ["a", "noise"] {
+            objects.delete_object(ds, key, Any)?;
+            for _ in 0..4 {
+                gc.run_once(OnlineGcRequest::default())?;
+            }
+        }
+        pki.admin(addr(&pair))?
+            .seal_segment(SealSegmentRequest { dry_run: false })?;
+        assert_eq!(refs(&pair), Some(1));
+        let info = objects.head_object(ds, "b")?;
+        let mut out = Vec::new();
+        objects.get_range(&info, 0, info.size, &mut out)?;
+        assert_eq!(out, body);
+        let worm = shard.worm_lock_store();
+        worm.seal_worm_snapshot(&pool::SealWormSnapshotReq {
+            lock_id: "lock".into(),
+            target: contracts::security_shield::WormLockTarget {
+                scope: "bucket:retained".into(),
+                snapshot_id: "snap".into(),
+                branch_id: None,
+                base_generation: worm.capture_baseline_snapshot()?,
+                principal_id: "user:test".into(),
+                reason: "hold".into(),
+            },
+            sealed_at_ms: model::time::now_ms(),
+            retain_secs: 3600,
+            sealed_by: "user".into(),
+            objects: vec![pool::WormObjectInput::inline(
+                ds.0,
+                "file",
+                1,
+                payload.clone(),
+                vec![],
+            )],
+            pinned_receipts: vec![],
+        })?;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (ca, cert, key) = pki.ctrl_tls();
+    let client = |p: &K4ReplicatedAgentPair| {
+        transport::DirectPeerPool::new_mtls(ca, cert, key)?
+            .sqs_client(addr(p), std::time::Duration::from_secs(20))
+    };
+    let mut queues = vec![];
+    for n in [1024, 16384] {
+        let queue_name = format!("retained-{n}");
+        let queue_url = rt
+            .block_on(client(&pair)?.create_queue(&CreateQueueReq {
+                namespace: "root".into(),
+                queue_name,
+                ..Default::default()
+            }))
+            .unwrap()
+            .queue_url;
+        let message_body = "q".repeat(n);
+        rt.block_on(client(&pair)?.send_message(&SendMessageReq {
+            queue_url: queue_url.clone(),
+            message_body: message_body.clone(),
+            ..Default::default()
+        }))
+        .unwrap();
+        queues.push((queue_url, message_body));
+    }
+    let (first, second) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    for (member, dir) in [(3, &first), (4, &second)] {
+        pair.replace_follower(member, dir.path())?;
+        pair.restart(true)?;
+        let router = pair.primary().microstore_router();
+        let shard = router.shard_for_dataset_healthy(ds)?;
+        let locked = shard.worm_lock_store().restore_from_worm_lock("lock")?;
+        assert_eq!(locked.objects[0].payload, payload);
+        for (url, body) in &queues {
+            let got = rt
+                .block_on(client(&pair)?.receive_message(&ReceiveMessageReq {
+                    queue_url: url.clone(),
+                    visibility_timeout: Some(if member == 3 { 0 } else { 60 }),
+                    ..Default::default()
+                }))
+                .unwrap();
+            let message = &got.messages[0];
+            assert_eq!(&message.body, body);
+            if member == 4 {
+                rt.block_on(client(&pair)?.delete_message(&DeleteMessageReq {
+                    queue_url: url.clone(),
+                    receipt_handle: message.receipt_handle.clone(),
+                }))
+                .unwrap();
+                for lane in router.shards().iter() {
+                    lane.runtime().read_fence()?;
+                }
+                counts(&pair, ContentId::from_bytes(body.as_bytes()), 0, 0);
+            }
+        }
+    }
+    pair.shutdown()
 }

@@ -36,8 +36,8 @@ use contracts::{
         ZeroKnobLimits,
     },
     replication::{
-        AuthorityTerm, AutoSealStats, BrakeReason, ErasurePolicy, OrphanShardGcStats, PeerStatus,
-        ReconcileReport, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus, resolve_scheme,
+        AuthorityTerm, AutoSealStats, BrakeReason, ErasurePolicy, PeerStatus, ReconcileReport,
+        ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus, resolve_scheme,
     },
     shield::{
         QuarantineTarget, QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply, WormLockRecord,
@@ -417,13 +417,7 @@ fn sample_agent_card() -> Result<AgentCardView> {
                 errors_total: 0,
                 last_seal_unix_ms: SAMPLE_TS_MS - 10_000,
             },
-            orphan_gc: OrphanShardGcStats {
-                pending_deletes: 0,
-                deleted_remote_shards_total: 12,
-                deleted_local_orphans_total: 4,
-                reclaimed_shard_bytes_total: 268_435_456,
-                reverse_scrub_runs_total: 9,
-            },
+            left_behind_shards: 12,
         }),
         devices: vec![sample_device()],
     })
@@ -837,8 +831,8 @@ const PREVIEWED_OPS: &str = r#"
 {"action":"node_drain","target_node_id":"node-2"}
 {"action":"node_maintenance","target_node_id":"node-2","reason":"new power supply"}
 {"action":"repl_step_down","target_node_id":"node-2","group":"01010101010101010101010101010101","expected_term":9007199254740993}
-{"action":"repl_promote","target_node_id":"node-3","group":"01010101010101010101010101010101","new_term":9007199254740995,"min_required_order":18446744073709551615}
-{"action":"repl_promote","target_node_id":"node-3","group":"01010101010101010101010101010101","new_term":8,"min_required_order":0,"peers":[{"replica":"02020202020202020202020202020202","node":"node-4","rpc_addr":"10.0.0.4:7000"}]}
+{"action":"repl_promote","target_node_id":"node-3","group":"01010101010101010101010101010101","min_required_order":18446744073709551615}
+{"action":"repl_promote","target_node_id":"node-3","group":"01010101010101010101010101010101","min_required_order":0,"peers":[{"replica":"02020202020202020202020202020202","node":"node-4","rpc_addr":"10.0.0.4:7000"}]}
 {"action":"repl_reconcile","target_node_id":"node-2"}
 {"action":"gc_trigger","target_node_id":"node-2","mark_timeout_ms":600000}
 {"action":"gc_trigger","target_node_id":"node-2","dry_run":true}

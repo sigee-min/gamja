@@ -13,8 +13,8 @@
 //! and drains only through [`CasIndex::begin_drain_slab`], which waits for these pins, so a slab
 //! with an in-flight stripe can neither become `Draining` (failing publication after the durable
 //! frame and fencing `MetaWal`) nor be retired and physically unlinked under committed extents.
-//! GC/healer retirement ([`CasIndex::try_close_unpinned_slab`]) uses the same table and closes a
-//! slab only when no pin is held, without waiting, so drain and retire share one gate.
+//! Decided retirement ([`CasIndex::claim_retirement`]) uses the same table and takes a slab only
+//! when no pin is held, without waiting, so drain and retire share one gate.
 //!
 //! Lock-ordering invariants:
 //! - `base_pins.state` may be held while taking `cas.entries[shard]` and `cas.slabs[slab_shard]`
@@ -29,7 +29,7 @@
 #![forbid(unsafe_code)]
 
 use crate::slab::cas::{CasIndex, CasState, SlabUsage, entry_shard, slab_shard};
-use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId};
+use contracts::slab::{Codec, ContentId, ExtentPtr, SlabRef};
 use model::{Error, Result};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet};
@@ -37,13 +37,13 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 struct BasePinState {
     pinned_bases: HashMap<ContentId, usize>,
-    pinned_slabs: HashMap<SlabId, usize>,
-    sealed_for_delete: HashSet<SlabId>,
-    active_deletes: HashSet<SlabId>,
+    pinned_slabs: HashMap<SlabRef, usize>,
+    sealed_for_delete: HashSet<SlabRef>,
+    active_deletes: HashSet<SlabRef>,
     active_releases: HashMap<ContentId, usize>,
 }
 
-/// Lightweight in-memory pin table holding only `(ContentId, SlabId)` dependency pins.
+/// Lightweight in-memory pin table holding only `(ContentId, SlabRef)` dependency pins.
 #[derive(Default)]
 pub(super) struct BasePinTable {
     state: Mutex<BasePinState>,
@@ -58,7 +58,7 @@ impl BasePinTable {
     /// Wait until no in-flight delta publication pins a base in `slab_id`, then execute `f`
     /// while holding `base_pins.state` so marking the slab `draining` is atomic with respect to
     /// [`CasIndex::try_pin_live_bases`].
-    pub(super) fn wait_slab_unpinned_and<R>(&self, slab_id: SlabId, f: impl FnOnce() -> R) -> R {
+    pub(super) fn wait_slab_unpinned_and<R>(&self, slab_id: SlabRef, f: impl FnOnce() -> R) -> R {
         let mut state = self.state.lock();
         while state.pinned_slabs.contains_key(&slab_id) {
             self.cv.wait(&mut state);
@@ -66,19 +66,12 @@ impl BasePinTable {
         f()
     }
 
-    /// Non-waiting form of [`Self::wait_slab_unpinned_and`]: execute `f` under
-    /// `base_pins.state` only if no in-flight stripe or delta publication pins `slab_id`.
-    pub(super) fn if_slab_unpinned<R>(&self, slab_id: SlabId, f: impl FnOnce() -> R) -> Option<R> {
-        let state = self.state.lock();
-        (!state.pinned_slabs.contains_key(&slab_id)).then(f)
-    }
-
     /// Execute `f` under `base_pins.state` with access to active slab pins and retirement sets.
     /// Callers may hold `packer -> compaction_packer -> retired_slabs`, and `f` must acquire only
     /// leaf locks (`abandoned_slabs`, `directory`, `cas.slabs`) and never `wal.state`.
     pub(super) fn with_pin_state_mut<R>(
         &self,
-        f: impl FnOnce(&HashMap<SlabId, usize>, &mut HashSet<SlabId>, &mut HashSet<SlabId>) -> R,
+        f: impl FnOnce(&HashMap<SlabRef, usize>, &mut HashSet<SlabRef>, &mut HashSet<SlabRef>) -> R,
     ) -> R {
         let mut state = self.state.lock();
         let BasePinState {
@@ -90,18 +83,18 @@ impl BasePinTable {
         f(pinned_slabs, sealed_for_delete, active_deletes)
     }
 
-    pub(super) fn seal_slab_for_delete(&self, slab_id: SlabId) {
+    pub(super) fn seal_slab_for_delete(&self, slab_id: SlabRef) {
         if !slab_id.is_zero() {
             self.state.lock().sealed_for_delete.insert(slab_id);
         }
     }
 
-    pub(super) fn is_slab_sealed_for_delete(&self, slab_id: SlabId) -> bool {
+    pub(super) fn is_slab_sealed_for_delete(&self, slab_id: SlabRef) -> bool {
         !slab_id.is_zero() && self.state.lock().sealed_for_delete.contains(&slab_id)
     }
 
     /// Whether an in-flight stripe or delta publication currently pins `slab_id`.
-    pub(super) fn slab_pinned(&self, slab_id: SlabId) -> bool {
+    pub(super) fn slab_pinned(&self, slab_id: SlabRef) -> bool {
         self.state.lock().pinned_slabs.contains_key(&slab_id)
     }
 }
@@ -109,7 +102,7 @@ impl BasePinTable {
 /// RAII guard holding in-memory base pins across physical shard append and `MetaWal` publication.
 pub(super) struct DeltaBasePinGuard<'a> {
     cas: &'a CasIndex,
-    pinned: Vec<(ContentId, SlabId)>,
+    pinned: Vec<(ContentId, SlabRef)>,
 }
 
 impl Drop for DeltaBasePinGuard<'_> {
@@ -133,14 +126,14 @@ impl Drop for DeltaBasePinGuard<'_> {
 /// [`CasIndex::begin_drain_slab`] waits for it.
 pub(super) struct SlabWritePinGuard<'a> {
     cas: &'a CasIndex,
-    slabs: Vec<SlabId>,
+    slabs: Vec<SlabRef>,
 }
 
 impl SlabWritePinGuard<'_> {
     /// Pin `slab_id` until this guard drops, failing closed if `slab_id` is already sealed for
     /// exclusive deletion/retirement. Callers pin either a packer's active slab while still holding
     /// the packer lock or a freshly minted slab before its first shard append.
-    pub(super) fn pin(&mut self, slab_id: SlabId) -> Result<()> {
+    pub(super) fn pin(&mut self, slab_id: SlabRef) -> Result<()> {
         if slab_id.is_zero() || self.slabs.contains(&slab_id) {
             return Ok(());
         }
@@ -149,7 +142,7 @@ impl SlabWritePinGuard<'_> {
             return Err(Error::Conflict(
                 format!(
                     "cannot acquire write pin on slab {} sealed for deletion",
-                    slab_id.0
+                    slab_id
                 )
                 .into(),
             ));
@@ -160,7 +153,7 @@ impl SlabWritePinGuard<'_> {
     }
 
     /// Whether this guard holds a write pin on `slab_id`.
-    pub(super) fn holds(&self, slab_id: SlabId) -> bool {
+    pub(super) fn holds(&self, slab_id: SlabRef) -> bool {
         slab_id.is_zero() || self.slabs.contains(&slab_id)
     }
 }
@@ -183,12 +176,12 @@ impl Drop for SlabWritePinGuard<'_> {
 /// so retry can run, while keeping `sealed_for_delete` set so no writer can pin or reuse the slab.
 pub(super) struct ActiveDeleteGuard<'a> {
     cas: &'a CasIndex,
-    slab_id: SlabId,
+    slab_id: SlabRef,
     completed: bool,
 }
 
 impl<'a> ActiveDeleteGuard<'a> {
-    pub(super) fn from_claimed(cas: &'a CasIndex, slab_id: SlabId) -> Self {
+    pub(super) fn from_claimed(cas: &'a CasIndex, slab_id: SlabRef) -> Self {
         Self {
             cas,
             slab_id,
@@ -249,49 +242,45 @@ impl CasIndex {
         }
     }
 
-    /// Retirement gate shared with [`CasIndex::begin_drain_slab`]: if no in-flight stripe or delta
-    /// publication pins `slab_id`, mark its usage `draining` under `base_pins.state` and return
-    /// `true`; otherwise return `false` without waiting. A closed slab can take no new pin (only
-    /// the packer's active slab or a freshly minted slab is write-pinned, and delta bases pin only
-    /// open slabs), so the caller may then retire it. Callers hold `SlabFabric::packer` and have
-    /// verified `slab_id` is not the active slab (`packer -> base_pins.state -> cas.slabs`).
-    pub(super) fn try_close_unpinned_slab(&self, slab_id: SlabId) -> bool {
-        self.base_pins
-            .if_slab_unpinned(slab_id, || {
-                if let Some(usage) = self.slabs[slab_shard(slab_id)].read().get(&slab_id) {
-                    usage
-                        .draining
-                        .store(true, std::sync::atomic::Ordering::Release);
-                }
-            })
-            .is_some()
-    }
-
     /// Execute `f` under `base_pins.state` with access to active slab pins and retirement sets.
     pub(super) fn with_pin_state_mut<R>(
         &self,
-        f: impl FnOnce(&HashMap<SlabId, usize>, &mut HashSet<SlabId>, &mut HashSet<SlabId>) -> R,
+        f: impl FnOnce(&HashMap<SlabRef, usize>, &mut HashSet<SlabRef>, &mut HashSet<SlabRef>) -> R,
     ) -> R {
         self.base_pins.with_pin_state_mut(f)
     }
 
-    pub(super) fn seal_slab_for_delete(&self, slab_id: SlabId) {
+    pub(super) fn seal_slab_for_delete(&self, slab_id: SlabRef) {
         self.base_pins.seal_slab_for_delete(slab_id);
     }
 
-    pub(super) fn is_slab_sealed_for_delete(&self, slab_id: SlabId) -> bool {
+    pub(super) fn is_slab_sealed_for_delete(&self, slab_id: SlabRef) -> bool {
         self.base_pins.is_slab_sealed_for_delete(slab_id)
     }
 
-    pub(super) fn slab_pinned(&self, slab_id: SlabId) -> bool {
+    pub(super) fn slab_pinned(&self, slab_id: SlabRef) -> bool {
         self.base_pins.slab_pinned(slab_id)
+    }
+
+    /// Claim a slab for retirement in one step under the pin table: nothing
+    /// names, pins or is deleting it, and no later pin can start.
+    pub(super) fn claim_retirement(&self, slab_id: SlabRef) -> bool {
+        let mut state = self.base_pins.state.lock();
+        if state.pinned_slabs.contains_key(&slab_id)
+            || state.active_deletes.contains(&slab_id)
+            || self.slab_live_extents(slab_id).is_some_and(|live| live > 0)
+        {
+            return false;
+        }
+        state.sealed_for_delete.insert(slab_id);
+        true
     }
 
     /// Exclusively claim a queued pending-delete slab if it has zero active write/base pins and
     /// is not already being deleted concurrently, sealing it against new write pins.
     pub(super) fn try_claim_pending_delete(
         &self,
-        slab_id: SlabId,
+        slab_id: SlabRef,
     ) -> Option<ActiveDeleteGuard<'_>> {
         let mut state = self.base_pins.state.lock();
         if state.pinned_slabs.contains_key(&slab_id) || state.active_deletes.contains(&slab_id) {
@@ -303,7 +292,7 @@ impl CasIndex {
     }
 
     /// Whether `slab_id` is `Draining` or retired (absent slabs are fresh, hence open).
-    pub(super) fn slab_is_closed(&self, slab_id: SlabId) -> bool {
+    pub(super) fn slab_is_closed(&self, slab_id: SlabRef) -> bool {
         !slab_id.is_zero()
             && self.slabs[slab_shard(slab_id)]
                 .read()

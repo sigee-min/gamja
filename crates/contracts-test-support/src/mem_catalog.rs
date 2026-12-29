@@ -50,7 +50,7 @@ impl MemCatalog {
             .iter()
             .enumerate()
             .map(|(i, n)| Container {
-                creation_token: Some(bucket_creation_token(n, 1, 1)),
+                creation_token: Some(bucket_creation_token(n, 1, 1, [1; 16])),
                 ..Self::container(Kind::Bucket, n, 10 + i as u64, i as u32)
             })
             .collect();

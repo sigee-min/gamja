@@ -22,10 +22,7 @@ pub fn release_key(id: Acquisition) -> Vec<u8> {
 /// The durable row intent names one retirement per acquisition ordinal.
 /// Its key stays stable through retries, relocation and history moves.
 pub fn release(id: Acquisition, ptr: ExtentPtr) -> super::AcquisitionRelease {
-    super::AcquisitionRelease {
-        extent: super::AcquiredExtent { id, ptr },
-        item: model::ChunkId::from_bytes(&release_key(id)).0,
-    }
+    super::AcquisitionRelease::new(super::AcquiredExtent { id, ptr }, [0; 16])
 }
 
 pub fn encode(items: &[(Acquisition, ExtentPtr)]) -> Result<Vec<u8>> {
@@ -84,4 +81,15 @@ pub fn references(raw: &[u8]) -> Result<Vec<(Acquisition, ExtentPtr)>> {
     } else {
         decode(raw)
     }
+}
+
+/// Both physical rows and stream images carry the same acquired descriptor.
+#[cfg(feature = "table")]
+pub fn descriptor_key(key: &[u8]) -> bool {
+    crate::table::is_stored_row(key)
+        || key
+            .strip_prefix(crate::storage::TABLE_KEY_PREFIX)
+            .and_then(|s| s.get(8..))
+            .and_then(|s| s.strip_prefix(b"/cdc/"))
+            .is_some_and(|seq| seq.len() == 8)
 }

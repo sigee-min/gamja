@@ -1,5 +1,4 @@
 use super::*;
-use crate::catalog::stack_branch::tests::K4Fixture;
 use contracts::stack_rpc::Operation;
 use flate2::{Compression, write::GzEncoder};
 use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
@@ -46,7 +45,7 @@ impl Handler for Agent {
     }
 }
 
-pub(super) fn serve(f: &K4Fixture) -> (ServerHandle, AgentPool, Arc<Probe>) {
+pub(super) fn serve(tables: Arc<MicroStoreTableRouter>) -> (ServerHandle, AgentPool, Arc<Probe>) {
     let (ca_cert, ca) = CaAuthority::generate("registry-test", model::time::now_secs()).unwrap();
     let issue = |serial, role| {
         let kp = generate_keypair_and_pop(|_| b"registry".to_vec()).unwrap();
@@ -67,7 +66,7 @@ pub(super) fn serve(f: &K4Fixture) -> (ServerHandle, AgentPool, Arc<Probe>) {
     let (cert, key) = issue(1, PeerRole::Agent);
     let p = Arc::new(Probe::default());
     p.stop.store(u64::MAX, Ordering::Relaxed);
-    let ext = Extension(Arc::new(Agent(Service::new(f.tables()), p.clone())));
+    let ext = Extension(Arc::new(Agent(Service::new(tables), p.clone())));
     let services = MultiplexServices::builder()
         .with_extension(&ext)
         .unwrap()

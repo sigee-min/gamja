@@ -3,6 +3,7 @@ use super::stage::{StagedContent, new_file_node};
 use crate::{FileSystem, directory::common::*, format::*, model::*};
 use ::model::{ChunkId, ObjectMutation};
 use contracts::files::{EntryCondition, FileKind, FileTime};
+use contracts::storage::Transaction as _;
 use contracts::{BlobPort, NamespacePort};
 
 pub(crate) fn check_condition(condition: EntryCondition, current: Option<&Node>) -> Result<()> {
@@ -59,10 +60,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 {
                     return Err(corrupt("missing staged preparation intent"));
                 }
-                tx.open_table(DECISIONS)
-                    .map_err(backend)?
-                    .insert(intent.as_slice(), encode_receipt(receipt).as_slice())
-                    .map_err(backend)?;
+                self.blob.publish(tx, receipt)?;
                 let inode = self.allocate_stage_inode(tx)?;
                 Ok((
                     new_file_node(inode, Some(receipt.clone()), FileTime::now()),
@@ -82,7 +80,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub(super) fn publish_stage(
         &self,
         staged: &StagedContent,
-        target: (u64, &str),
+        target: (u64, &str, Option<u64>),
         condition: EntryCondition,
         metadata: &[u8],
         extra: (
@@ -91,10 +89,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         ),
     ) -> Result<super::StageOutcome> {
         let (publication, properties) = extra;
-        let (parent, name) = target;
+        let (parent, name, prior) = target;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
-            let (old_id, result) = {
+            {
                 let _dir = self.locks.lock_directory_exclusive(parent)?;
                 let tx = self.begin_write()?;
                 if let Some(request) = publication
@@ -116,6 +114,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 let existing = entry(&tx, parent, name)?
                     .map(|(id, cookie)| node_in(&tx, id).map(|node| (id, cookie, node)))
                     .transpose()?;
+                if prior.is_some() && prior != existing.as_ref().map(|(inode, _, _)| *inode) {
+                    return Err(Error::Stale);
+                }
                 check_condition(condition, existing.as_ref().map(|(_, _, n)| n))?;
                 if existing
                     .as_ref()
@@ -137,9 +138,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 } else if let Some((old_id, _, _)) = &existing {
                     crate::properties::copy_in(&tx, *old_id, inode)?;
                 }
-                let old_id = existing.as_ref().map(|(id, _, _)| *id);
                 // Decided under the directory lock inside the publishing transaction.
-                let mutation = if old_id.is_some() {
+                let mutation = if existing.is_some() {
                     ObjectMutation::Replaced
                 } else {
                     ObjectMutation::Created
@@ -187,10 +187,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     0
                 };
                 // Private copy stages become visible (and accounted) only at their root swap.
-                self.stage_dataset_bytes_delta(
-                    &tx,
-                    contracts::ops::signed_usage_delta(added_bytes, freed_bytes),
-                )?;
+                tx.replace_usage(self.dataset, freed_bytes, added_bytes)?;
                 let attributes = node.attrs;
                 let result = if let Some(request) = publication {
                     super::StageOutcome::Published {
@@ -209,15 +206,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     super::StageOutcome::New(attributes, hash, mutation, staged.stored_bytes())
                 };
                 tx.commit().map_err(uncertain)?;
-                (old_id, result)
-            };
-            if let Some(id) = old_id {
-                let _inode = self.locks.inodes[id as usize % 64]
-                    .write()
-                    .map_err(|_| Error::Resource)?;
-                self.reclaim_unlinked(id)?;
+                Ok(result)
             }
-            Ok(result)
         })
     }
 }

@@ -2,7 +2,7 @@
 
 use super::{ClientConfig, Connection, impl_peer_client};
 pub use contracts::slab::SlabAppendItem;
-use contracts::{replication::ReplicaId, slab::SlabId};
+use contracts::{replication::ReplicaId, slab::SlabRef};
 use model::{
     Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian},
@@ -17,7 +17,6 @@ pub(crate) const PATH_SLAB_APPEND_STRIPE: &str = "/v1/slab/append_stripe";
 pub(crate) const PATH_SLAB_APPEND_BATCH: &str = "/v1/slab/append_batch";
 pub(crate) const PATH_SLAB_READ_RANGE: &str = "/v1/slab/read_range";
 pub(crate) const PATH_SLAB_REPAIR_RANGE: &str = "/v1/slab/repair_range";
-pub(crate) const PATH_SLAB_DELETE_SHARD: &str = "/v1/slab/delete_shard";
 pub(crate) const PATH_SLAB_DESCRIBE_SLAB: &str = "/v1/slab/describe_slab";
 const MAX_DESCRIBE_REPLY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -44,7 +43,7 @@ impl SlabClient {
     pub fn append_stripe(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         segment_header: &[u8],
         stripe_header: &[u8],
@@ -135,7 +134,7 @@ impl SlabClient {
     pub fn read_range(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         len: usize,
@@ -159,7 +158,7 @@ impl SlabClient {
     pub fn repair_range(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         data: &[u8],
@@ -183,16 +182,8 @@ impl SlabClient {
         Ok(())
     }
 
-    pub fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
-        let w = slab_prefix(25, replica, slab_id, Some(shard_index));
-        let _ = self
-            .connection
-            .raw_binary(PATH_SLAB_DELETE_SHARD, w.into_bytes(), 16)?;
-        Ok(())
-    }
-
     /// Cold `StripeDir` discovery: read encoded `SlabDescribePayload` for `(replica, slab_id)`.
-    pub fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>> {
+    pub fn describe_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Vec<u8>> {
         let w = slab_prefix(24, replica, slab_id, None);
         self.connection.raw_binary(
             PATH_SLAB_DESCRIBE_SLAB,
@@ -205,12 +196,12 @@ impl SlabClient {
 fn slab_prefix(
     capacity: usize,
     replica: ReplicaId,
-    slab_id: SlabId,
+    slab_id: SlabRef,
     shard_index: Option<u8>,
 ) -> BinaryWriter {
     let mut w = BinaryWriter::with_capacity(capacity);
     w.write_bytes(&replica.0);
-    w.write_u64_be(slab_id.0);
+    w.write_bytes(&slab_id.to_bytes());
     if let Some(idx) = shard_index {
         w.write_u8(idx);
     }
@@ -219,7 +210,7 @@ fn slab_prefix(
 
 fn encode_append_item(w: &mut BinaryWriter, item: &SlabAppendItem<'_>) -> Result<()> {
     w.write_bytes(&item.replica.0);
-    w.write_u64_be(item.slab_id.0);
+    w.write_bytes(&item.slab_id.to_bytes());
     w.write_u8(item.shard_index);
     w.write_bytes_u16(
         item.segment_header,

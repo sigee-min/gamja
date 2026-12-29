@@ -155,6 +155,7 @@ impl<'a> Buckets<'a> {
             catalog,
             services: None,
             plan: Some(Plan {
+                claim: None,
                 descriptor,
                 record,
                 epoch,

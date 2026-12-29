@@ -13,9 +13,7 @@ pub mod rpc;
 mod rpc_authz;
 
 pub use cell::{
-    store::{
-        SingleSqsStoreRouter, SqsExtentRootVisitor, SqsStoreRouter, visit_sqs_snapshot_extents,
-    },
+    store::{SingleSqsStoreRouter, SqsStoreRouter},
     wheel::TimerMetricsSnapshot,
 };
 pub use engine::{SqsConfig, SqsEngine};

@@ -15,7 +15,6 @@ use contracts::{
         CreateAutoRagPolicyReq,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
-    containers::Directory,
     s3_events::{
         S3_EVENT_RETENTION_MS, S3_EVENT_SUBSCRIBER_FUNCTION, S3EventOwner,
         decode_s3_event_cursor_value, encode_s3_event_cursor_key, with_publication_owner,
@@ -79,12 +78,6 @@ struct BurstInvoker {
     first_mismatch: Mutex<Option<usize>>,
 }
 
-impl BurstInvoker {
-    fn count(&self) -> usize {
-        self.count.load(Ordering::Acquire)
-    }
-}
-
 impl FunctionEventInvoker for BurstInvoker {
     fn invoke(&self, invocation: FunctionInvocation) -> Result<()> {
         // One ordered bucket lets us check every identity in constant space.
@@ -110,19 +103,9 @@ fn platform(node: &AgentNode) -> Result<PlatformTableClient> {
     )))
 }
 
-fn seed_outbox_owner(node: &AgentNode, name: &str) -> Result<()> {
-    let contracts::containers::BucketLifecycle::Active(bucket) = test_pki()
-        .catalog(node.rpc_addr())?
-        .bucket_lifecycle(name)?
-    else {
-        return Err(Error::NotFound);
-    };
-    super::runtime_features::seed_rag_owner(node, &bucket, "tenant-from-record")
-}
-
 fn event_owner(dataset: DatasetId, revision: u64) -> S3EventOwner {
     S3EventOwner::Verified {
-        namespace: "tenant-from-record".to_owned(),
+        namespace: "catalog-tenant".to_owned(),
         bucket_generation: format!("{}:{revision}:1", dataset.0),
     }
 }
@@ -182,8 +165,8 @@ fn k4_multishard_outbox_delivers_function_and_autorag_and_prunes_to_zero_residua
     assert_eq!(shard_buckets.len(), 4);
 
     // Create one unsubscribed bucket to verify zero outbox keys are written for it.
-    let catalog = test_pki().catalog(node.rpc_addr())?;
-    let unsub = catalog.create(create_bucket_req("unsub-zero-keys"))?;
+
+    let unsub = test_pki().create(node.rpc_addr(), create_bucket_req("unsub-zero-keys"))?;
 
     // Configure Function triggers on all 4 subscribed buckets (one per shard).
     for (shard_id, (bucket, dataset, rev)) in &shard_buckets {
@@ -199,7 +182,6 @@ fn k4_multishard_outbox_delivers_function_and_autorag_and_prunes_to_zero_residua
 
     // Configure an enabled Auto-RAG policy on shard 0's bucket.
     let (shard0_bucket, shard0_dataset, _) = &shard_buckets[&0];
-    seed_outbox_owner(node, shard0_bucket)?;
     let target_table_name = "rag_chunks_s3evt";
     let autorag_client = test_pki()
         .console_peer_pool()
@@ -314,8 +296,8 @@ fn dispatcher_crash_mid_batch_and_gateway_kill_redeliver_from_durable_cursor() -
     let mut k4 = K4AgentNode::start("s3evt-crash")?;
     let (bucket, dataset, rev) = {
         let node = k4.node();
-        let catalog = test_pki().catalog(node.rpc_addr())?;
-        let created = catalog.create(create_bucket_req("crash-redeliver"))?;
+
+        let created = test_pki().create(node.rpc_addr(), create_bucket_req("crash-redeliver"))?;
         put_function_notification(
             node,
             &created.name,
@@ -437,8 +419,7 @@ fn outbox_24h_retention_expires_undelivered_events_and_exposes_openmetrics() -> 
     // Permanently failing invoker holds the function-trigger cursor at 0.
     dispatcher.set_function_invoker(Some(Arc::new(FailAfterNInvoker::new(0))));
 
-    let catalog = test_pki().catalog(node.rpc_addr())?;
-    let created = catalog.create(create_bucket_req("expire-bucket"))?;
+    let created = test_pki().create(node.rpc_addr(), create_bucket_req("expire-bucket"))?;
     put_function_notification(
         &node,
         &created.name,
@@ -469,7 +450,7 @@ fn outbox_24h_retention_expires_undelivered_events_and_exposes_openmetrics() -> 
     assert_eq!(dispatcher.metrics().snapshot().expired_function, 0);
 
     // Advance clock past the 24-hour retention window and drain.
-    clock.advance_ms(S3_EVENT_RETENTION_MS + 1_000);
+    clock.set_ms(now_ms() + S3_EVENT_RETENTION_MS);
     assert!(
         wait_until(Duration::from_secs(10), || {
             let _ = dispatcher.drain_all_shards_once();
@@ -524,10 +505,9 @@ fn assert_outbox_burst<const TOTAL_PUTS: usize>() -> Result<()> {
     let node = AgentNode::start(cfg)?;
     let dispatcher = node.s3_event_dispatcher().unwrap();
     let counter = Arc::new(BurstInvoker::default());
-    dispatcher.set_function_invoker(Some(counter.clone()));
+    dispatcher.set_function_invoker(None);
 
-    let catalog = test_pki().catalog(node.rpc_addr())?;
-    let created = catalog.create(create_bucket_req("burst-50k"))?;
+    let created = test_pki().create(node.rpc_addr(), create_bucket_req("burst-50k"))?;
     let dataset = DatasetId(created.dataset);
     put_function_notification(
         &node,
@@ -564,16 +544,14 @@ fn assert_outbox_burst<const TOTAL_PUTS: usize>() -> Result<()> {
         })?;
     }
 
-    assert!(
-        wait_until(Duration::from_secs(60), || {
-            let _ = dispatcher.drain_all_shards_once();
-            counter.count() == TOTAL_PUTS && count_s3_event_keys_all_shards(&node).unwrap_or(1) == 0
-        }),
-        "expected {TOTAL_PUTS} delivered events with 0 residual keys, got delivered={} keys={}",
-        counter.count(),
-        count_s3_event_keys_all_shards(&node)?,
-    );
-    assert_eq!(counter.count(), TOTAL_PUTS);
+    wait_checkpoints_idle(&node, Duration::from_secs(60));
+    assert_eq!(count_s3_event_keys_all_shards(&node)?, TOTAL_PUTS);
+    dispatcher.set_function_invoker(Some(counter.clone()));
+    dispatcher.drain_all_shards_once()?;
+    assert_eq!(counter.count.load(Ordering::Acquire), TOTAL_PUTS);
+    let cursor = encode_s3_event_cursor_key(S3_EVENT_SUBSCRIBER_FUNCTION);
+    let value = shard.read_snapshot().snapshot()?.get(&cursor)?.unwrap();
+    assert_eq!(decode_s3_event_cursor_value(&value)?, TOTAL_PUTS as u64);
     assert_eq!(*counter.first_mismatch.lock(), None);
     assert_eq!(count_s3_event_keys_all_shards(&node)?, 0);
 

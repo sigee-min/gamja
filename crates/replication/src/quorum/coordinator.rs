@@ -27,10 +27,16 @@ use std::{
 /// Tier 1 Quorum coordinator attached to a Primary approval runtime (`pool::approval::Runtime`).
 pub struct QuorumCoordinator {
     pub(super) shared: Arc<SharedState>,
-    #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
-    pub(super) network: Option<(Arc<dyn super::Network>, Vec<QuorumPeer>)>,
+    pub(super) config: QuorumConfig,
+    pub(super) peers: Vec<QuorumPeer>,
     /// Serializes global Raft order assignment + quorum replication across all `MicroStoreShard`s.
     batch_order: parking_lot::Mutex<()>,
+    pub(super) pending:
+        parking_lot::Mutex<Option<(ReplicatedBatch, contracts::replication::Configuration)>>,
+    pub(super) last_quorum: AtomicU64,
+    pub(crate) presence: Option<Arc<crate::LeaderPresence>>,
+    started: Instant,
+    pub(crate) transfer: parking_lot::Mutex<Option<crate::applier::Transfer>>,
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for quorum worker handles.
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -39,17 +45,14 @@ pub struct QuorumCoordinator {
 impl QuorumCoordinator {
     /// Start a Tier 1 Primary coordinator and spawn `peers.len()` persistent peer-sender threads.
     ///
-    /// The coordinator starts from the committed floor of its log, never from the held log end:
-    /// a leader only commits by counting replicas of an entry of its own term (Raft section
-    /// 5.4.2). When it holds an uncommitted tail it appends a leadership barrier in `config.term`
-    /// and replicates it; quorum on the barrier commits the tail before any new write. If that
-    /// quorum is not reached yet the tail stays uncommitted and invisible until the first write
-    /// of this term reaches quorum.
-    pub fn new(
+    /// The candidate must replicate and project the barrier before exposing this coordinator.
+    pub(crate) fn new(
         config: QuorumConfig,
         peers: Vec<QuorumPeer>,
         state: Arc<ReplState>,
         log: Arc<ReplicatedLog>,
+        configuration: contracts::replication::Configuration,
+        presence: Option<Arc<crate::LeaderPresence>>,
     ) -> Result<Arc<Self>> {
         let initial = log.last_log()?;
         let (initial_order, initial_term) = (initial.order, initial.term);
@@ -60,24 +63,22 @@ impl QuorumCoordinator {
             ));
         }
 
-        // Persist and check monotonic authority term fail-closed BEFORE accepting leadership.
-        let meta = state.ensure_meta(config.group, config.replica, config.term)?;
-        if meta.current_term > config.term {
-            return Err(Error::Conflict(
-                format!(
-                    "configured primary term {} precedes durable term {}",
-                    config.term, meta.current_term
-                )
-                .into(),
-            ));
+        let meta = state
+            .load_meta()?
+            .ok_or_else(|| Error::conflict("uninitialized replica"))?;
+        if meta.group != config.group
+            || meta.replica != config.replica
+            || meta.current_term != config.term
+            || meta.leader != Some(config.replica)
+            || meta.voted_for != Some(config.replica)
+        {
+            return Err(Error::conflict("leadership no longer matches the election"));
         }
-
         let committed = log.committed_floor()?.min(initial_order);
         if committed > 0 {
             log.commit_through(committed)?;
         }
 
-        let quorum = quorum_size(1 + peers.len());
         let peer_tracks: Vec<Arc<PeerTrack>> = peers
             .iter()
             .map(|peer| {
@@ -99,7 +100,9 @@ impl QuorumCoordinator {
                 group: config.group,
                 replica: config.replica,
                 term: config.term,
-                quorum,
+                configuration: arc_swap::ArcSwap::from_pointee(crate::state::Installed::new(
+                    configuration,
+                )?),
                 rpc_timeout: config.rpc_timeout,
             },
             storage: QuorumStorage { state, log },
@@ -112,6 +115,7 @@ impl QuorumCoordinator {
             lifecycle: QuorumLifecycle {
                 state: OrderedMutex::new(LifecycleState {
                     draining: false,
+                    changing: false,
                     in_flight: 0,
                 }),
                 changed: Condvar::new(),
@@ -120,41 +124,38 @@ impl QuorumCoordinator {
             peers: peer_tracks,
         });
 
+        let workers = peers.as_slice();
         #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
-        let (peers, network) = match config.network {
-            Some(net) => (Vec::new(), Some((net, peers))),
-            None => (peers, None),
+        let workers = if config.network.is_some() {
+            &[]
+        } else {
+            workers
         };
-        let handles = spawn_peer_workers(&shared, peers)?;
-
+        let handles = spawn_peer_workers(&shared, workers)?;
         let coordinator = Arc::new(Self {
-            #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
-            network,
+            config,
+            peers,
             shared,
             batch_order: parking_lot::Mutex::new(()),
+            pending: parking_lot::Mutex::new(None),
+            last_quorum: AtomicU64::new(0),
+            presence,
+            started: Instant::now(),
+            transfer: parking_lot::Mutex::new(None),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for quorum worker handles.
             workers: Mutex::new(handles),
         });
-        if committed < initial_order {
-            coordinator.commit_held_tail()?;
-        }
         Ok(coordinator)
     }
 
-    /// Append and replicate a leadership barrier so that quorum on it commits the held tail.
-    ///
-    /// Fails only when the barrier cannot be appended or committed locally, or a higher term
-    /// deposed this leader; a barrier still short of quorum is left for the next write.
-    fn commit_held_tail(&self) -> Result<()> {
+    pub(crate) fn append_control(
+        &self,
+        config: Option<&contracts::replication::Configuration>,
+    ) -> Result<ReplicatedBatch> {
         let identity = &self.shared.identity;
         let log = &self.shared.storage.log;
-        let (prev, barrier) = log.append_barrier(identity.term)?;
-        let order = barrier.order;
-        *self.shared.lifecycle.last_cursor.lock().map_err(|_| {
-            self.shared.fence_poisoned();
-            Error::OutcomeUnknown("quorum cursor lock poisoned".into())
-        })? = (order, identity.term);
-        let batch = ReplicatedBatch {
+        let (prev, barrier) = log.append_control(identity.term, config)?;
+        Ok(ReplicatedBatch {
             group: identity.group,
             term: identity.term,
             leader: identity.replica,
@@ -163,21 +164,32 @@ impl QuorumCoordinator {
             entry_term: identity.term,
             leader_commit: self.committed_order(),
             entries: vec![barrier],
-        };
-        match self.replicate_batch(batch) {
-            Ok(()) => log.commit_through(order).map(|_| ()),
-            Err(error) if self.shared.is_deposed() => Err(error),
-            Err(_) => Ok(()),
+        })
+    }
+
+    pub(crate) fn checkpoint_time(&self) -> std::time::Duration {
+        #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+        if let Some(network) = &self.config.network {
+            return std::time::Duration::from_millis(network.now());
         }
+        self.started.elapsed()
+    }
+    pub(crate) fn checkpoint_deadline(&self) -> std::time::Duration {
+        self.checkpoint_time()
+            .saturating_add(self.config.rpc_timeout.saturating_mul(2))
+    }
+
+    /// Run from the agent's RPC interval tick, including when no client is active.
+    pub fn expire_checkpoint(&self) -> bool {
+        self.transfer.try_lock().is_some_and(|mut active| {
+            active
+                .take_if(|cut| cut.expires <= self.checkpoint_time())
+                .is_some()
+        })
     }
 
     pub fn group(&self) -> ReplicaGroupId {
         self.shared.identity.group
-    }
-
-    #[cfg(test)]
-    pub(super) fn shared_for_test(&self) -> &Arc<SharedState> {
-        &self.shared
     }
 
     pub fn replica(&self) -> ReplicaId {
@@ -196,18 +208,19 @@ impl QuorumCoordinator {
         self.shared.progress.committed_order.load(Ordering::Acquire)
     }
 
+    pub fn configuration(&self) -> Arc<contracts::replication::Configuration> {
+        self.shared.identity.configuration.load().config.clone()
+    }
+    pub(super) fn configuration_id(&self) -> [u8; 32] {
+        self.shared.identity.configuration.load().id()
+    }
+
     pub fn quorum_size(&self) -> usize {
-        self.shared.identity.quorum
+        quorum_size(self.configuration().voters.len())
     }
 
     pub fn is_stepped_down(&self) -> bool {
         self.shared.is_deposed()
-    }
-
-    /// Whether this coordinator was deposed specifically by observing a strictly higher term
-    /// (as opposed to a same-term `planned_step_down`).
-    pub fn is_deposed_by_higher_term(&self) -> bool {
-        self.current_term() > self.shared.identity.term
     }
 
     /// Acquire the node-wide Raft batch-order serialization lock so Shard 0 and secondary
@@ -290,10 +303,10 @@ fn validate_coordinator_config(
 
 fn spawn_peer_workers(
     shared: &Arc<SharedState>,
-    peers: Vec<QuorumPeer>,
+    peers: &[QuorumPeer],
 ) -> Result<Vec<JoinHandle<()>>> {
     let mut handles = Vec::with_capacity(peers.len());
-    for (idx, peer) in peers.into_iter().enumerate() {
+    for (idx, peer) in peers.iter().enumerate() {
         for (kind, fence) in [("append", false), ("fence", true)] {
             let shared_ref = shared.clone();
             let track = shared.peers[idx].clone();

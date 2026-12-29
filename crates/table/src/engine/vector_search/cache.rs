@@ -202,7 +202,9 @@ impl CachedSpfreshIndex {
                         slab_ptrs.push(ExtentPtr::decode(&raw_list_val[1..])?);
                         PendingListPayload::Slab(idx)
                     }
-                    Some(ROW_TAG_SLAB_MULTI) => PendingListPayload::Multi(raw_list_val.to_vec()),
+                    Some(ROW_TAG_SLAB_MULTI | contracts::slab::acquisition::row::TAG) => {
+                        PendingListPayload::Multi(raw_list_val.to_vec())
+                    }
                     _ => PendingListPayload::Inline(raw_list_val.to_vec()),
                 })
             })?

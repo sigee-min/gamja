@@ -178,9 +178,14 @@ fn take_slab_multi_ptr(rest: &[u8]) -> Result<(ExtentPtr, &[u8])> {
     Ok((ExtentPtr::decode(ptr)?, tail))
 }
 
-/// Schedules post-commit [`SlabPort::release_batch`] calls for `ROW_TAG_SLAB` / `ROW_TAG_SLAB_MULTI`.
+/// Preserve the acquisition identity until the edit is published.
 pub(crate) fn release_slab_blob_tx(tx: &mut TableWriteTx, old_raw: Option<&[u8]>) -> Result<()> {
-    if let Some((&tag, rest)) = old_raw.and_then(<[u8]>::split_first) {
+    if let Some(raw) = old_raw
+        && let Some((&tag, rest)) = raw.split_first()
+    {
+        if tag == row::TAG {
+            return tx.retire_descriptor(raw);
+        }
         release_tagged_slab_tx(tx, tag, rest)?;
     }
     Ok(())
@@ -294,7 +299,7 @@ fn encode_slab_payload_tx(
         let mut out = Vec::with_capacity(1 + ptr.encoded_len());
         out.push(ROW_TAG_SLAB);
         ptr.encode_into(&mut out)?;
-        return Ok(out);
+        return tx.bind_row(out);
     }
     let slices: Vec<&[u8]> = payload.chunks(chunk_cap).collect();
     let ptrs = tx.slab_put_chunks(&slices)?;
@@ -308,7 +313,7 @@ fn encode_slab_payload_tx(
     for ptr in &ptrs {
         ptr.encode_into(&mut out)?;
     }
-    Ok(out)
+    tx.bind_row(out)
 }
 
 pub(super) fn encode_inline_or_slab_tx(
@@ -381,10 +386,9 @@ pub fn encode_row_for_write_tx_with_limit(
     } else {
         old_raw
     };
-    let raw = encode_inline_or_slab_tx(tx, old_raw, |out| {
+    encode_inline_or_slab_tx(tx, old_raw.filter(|v| !row::owned(v)), |out| {
         encode_item_into_with_limit(item, max_item_bytes, out)
-    })?;
-    tx.bind_row(raw)
+    })
 }
 
 /// Reads and decodes a stored row value from a read-only `volume::Snapshot` + `SlabPort`.
@@ -461,6 +465,12 @@ pub(crate) fn decode_tagged_or_slab<'a>(
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty tagged payload"))?;
+    if tag == row::TAG {
+        return Ok(RawOrSlab::Owned(read_slab_sequence(
+            slab,
+            &decode_slab_row_ptrs(raw)?,
+        )?));
+    }
     decode_tagged_payload(slab, tag, rest)
 }
 
@@ -505,7 +515,7 @@ pub fn stored_row_logical_bytes(raw: &[u8]) -> Result<usize> {
 /// Returns the logical payload byte size for metadata written by [`encode_raw_or_slab_owned_tx`].
 pub(crate) fn stored_raw_or_slab_bytes(raw: &[u8]) -> Result<usize> {
     match raw.first().copied() {
-        Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI) => stored_row_logical_bytes(raw),
+        Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI | row::TAG) => stored_row_logical_bytes(raw),
         _ => Ok(raw.len()),
     }
 }
@@ -544,7 +554,7 @@ pub(crate) fn encode_raw_or_slab_tx(
     if bytes.len() < SLAB_SPILL_THRESHOLD_BYTES
         && !matches!(
             bytes.first().copied(),
-            Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI)
+            Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI | row::TAG)
         )
     {
         release_slab_blob_tx(tx, old_raw)?;
@@ -564,6 +574,7 @@ pub(crate) fn encode_raw_or_slab_owned_tx(
 /// Decodes raw metadata or `ROW_TAG_SLAB*`-spilled bytes via [`SlabPort`], zero-copy for inline & single chunks.
 pub fn decode_raw_or_slab<'a>(slab: &dyn SlabPort, raw: &'a [u8]) -> Result<RawOrSlab<'a>> {
     match raw.first().copied() {
+        Some(row::TAG) => decode_tagged_or_slab(slab, raw),
         Some(tag @ (ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI)) => {
             decode_slab_payload(slab, tag, &raw[1..])
         }

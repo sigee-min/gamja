@@ -13,7 +13,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         self.validate_commit(inode, offset, count)
     }
 
-    /// Validate a COMMIT request directly against the projected inode state without
+    /// Validate a COMMIT request directly against the committed inode state without
     /// re-entering `FilesApproval::commit_approved`.
     pub fn validate_commit(&self, inode: u64, offset: u64, count: u32) -> Result<()> {
         offset.checked_add(count as u64).ok_or(Error::Invalid)?;

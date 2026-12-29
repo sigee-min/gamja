@@ -42,7 +42,7 @@ impl Buckets<'_> {
     ) -> Result<Self> {
         let id = c.dependencies.get("bucket").ok_or(Error::Unauthorized)?;
         let (epoch, record) = self.catalog.bound_parent(scope, intent, id)?;
-        let instance = record.container.bucket_instance();
+        let instance = record.container.bucket_instance()?;
         c.check_bucket_binding(instance)?;
         let tables = self.services.as_ref().ok_or_else(changed)?.tables.clone();
         let table_id = PlatformTableClient::new(tables.clone(), tables.clone())
@@ -78,6 +78,7 @@ impl Buckets<'_> {
             owner_digest: ChunkId::from_bytes(&encode(&(epoch, &record, &actions))?).0,
         };
         self.plan = Some(Plan {
+            claim: None,
             descriptor,
             record,
             epoch,

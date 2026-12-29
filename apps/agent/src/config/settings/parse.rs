@@ -27,17 +27,14 @@ const fn default_scrub_interval_secs() -> u64 {
 const fn default_ec_auto_seal_interval_secs() -> u64 {
     60
 }
-const fn default_ec_orphan_grace_secs() -> u64 {
-    replication::DEFAULT_ORPHAN_GRACE_WINDOW_MS / 1000
-}
-const fn default_ec_orphan_scrub_interval_secs() -> u64 {
+const fn default_ec_reclaim_interval_secs() -> u64 {
     60
 }
 const fn default_renew_before() -> u64 {
     DEFAULT_RENEW_BEFORE_SECS
 }
 
-/// Tier 2 asynchronous erasure auto-sealing & orphan shard GC configuration (`[ec]`).
+/// Tier 2 asynchronous erasure auto-sealing & reclaim configuration (`[ec]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EcSettings {
@@ -48,12 +45,9 @@ pub struct EcSettings {
     /// Periodic background auto-sealing sweep interval in seconds (`0` disables timer).
     #[serde(default = "default_ec_auto_seal_interval_secs")]
     pub auto_seal_interval_secs: u64,
-    /// Grace window in seconds before deleting queued shards.
-    #[serde(default = "default_ec_orphan_grace_secs")]
-    pub orphan_grace_secs: u64,
-    /// Periodic background orphan shard sweep & local reverse-scrub interval in seconds (`0` disables timer).
-    #[serde(default = "default_ec_orphan_scrub_interval_secs")]
-    pub orphan_scrub_interval_secs: u64,
+    /// Periodic reclaim of retired and abandoned slabs, in seconds.
+    #[serde(default = "default_ec_reclaim_interval_secs")]
+    pub reclaim_interval_secs: u64,
 }
 
 impl Default for EcSettings {
@@ -61,15 +55,8 @@ impl Default for EcSettings {
         Self {
             auto_seal_enabled: true,
             auto_seal_interval_secs: default_ec_auto_seal_interval_secs(),
-            orphan_grace_secs: default_ec_orphan_grace_secs(),
-            orphan_scrub_interval_secs: default_ec_orphan_scrub_interval_secs(),
+            reclaim_interval_secs: default_ec_reclaim_interval_secs(),
         }
-    }
-}
-
-impl EcSettings {
-    pub const fn orphan_grace_ms(&self) -> u64 {
-        self.orphan_grace_secs.saturating_mul(1000)
     }
 }
 
@@ -180,6 +167,8 @@ pub struct ClusterConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NfsRootConfig {
+    /// Existing namespace that owns this root, set with GAMJA_NFS_ROOT_TENANT.
+    pub tenant: String,
     pub dataset: u64,
     #[serde(default)]
     pub create: bool,

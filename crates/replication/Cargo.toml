@@ -11,6 +11,7 @@ default = ["tier2-slab"]
 tier2-slab = ["dep:erasure", "dep:zstd"]
 
 [dependencies]
+tempfile.workspace = true
 model = { path = "../model" }
 contracts = { path = "../contracts", features = ["control"] }
 erasure = { path = "../erasure", optional = true }
@@ -27,7 +28,6 @@ zstd = { workspace = true, features = ["rust-backend"], optional = true }
 [dev-dependencies]
 model = { path = "../model", features = ["test-support"] }
 serde_json.workspace = true
-tempfile.workspace = true
 volume = { path = "../volume", features = ["test-fast-sync"] }
 
 [lints]

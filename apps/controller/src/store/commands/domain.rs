@@ -2,8 +2,8 @@
 //! and its transactional apply dispatch, plus durable table lifecycle records.
 
 use super::types::{
-    AdvanceClusterEpochCmd, AgentRoleUpdate, CreateGenerationTableCmd, DeduplicatedCommand,
-    RaftMeta, RecordPromotionAuditCmd, RejectedKind, RenewSourceCert, RestoreGroupQuorumCmd,
+    AdvanceClusterEpochCmd, CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta,
+    RecordPromotionAuditCmd, RejectedKind, RenewSourceCert, RestoreGroupQuorumCmd,
     RestoreWormSnapshotCmd, RevokeCertCmd, RotateScimTokenCmd,
 };
 use crate::{
@@ -84,46 +84,33 @@ define_controller_commands! {
             => |tx, meta, _ctx| pki::apply_renew_cert(tx, meta, *cert_record, source_cert.map(|s| *s), *audit),
 
         // --- Cluster, Agents & Autopilot ---
+        leaf ObserveElection("observe_election") {
+            record: Box<contracts::controller::AgentRecord>,
+            report: Box<contracts::replication::ElectionReport>,
+            votes: std::collections::BTreeSet<contracts::replication::ReplicaId>,
+        } => |tx, meta, _ctx| agents::observe_election(tx,meta,record,*report,votes),
         /// Upsert an agent's heartbeat/topology record and bump discovery revision.
         leaf UpsertAgent("upsert_agent") {
             record: Box<contracts::controller::AgentRecord>,
-        } => |tx, meta, _ctx| agents::apply_upsert_agent(tx, meta, record, false),
+        } => |tx, meta, _ctx| agents::apply_upsert_agent(tx, meta, record, agents::Release::No),
         /// A compatible heartbeat requests release of a fence, never an operator restriction.
         leaf ClearAgentFence("clear_agent_fence") {
             record: Box<contracts::controller::AgentRecord>,
-        } => |tx, meta, _ctx| agents::apply_upsert_agent(tx, meta, record, true),
+        } => |tx, meta, _ctx| agents::apply_upsert_agent(tx, meta, record, agents::Release::Compatible),
         /// Upsert a Tier 1 replica group record and bump discovery revision.
         leaf UpsertReplicaGroup("upsert_replica_group") {
             record: Box<ReplicaGroupRecord>,
         } => |tx, meta, _ctx| cluster::apply_upsert_replica_group(tx, meta, *record),
-        /// Record an audited administrative action plus optional agent state / group updates.
+        /// Record an audited administrative action plus optional agent state updates.
         leaf AdminAuditAndState("admin_audit_and_state") {
             audit: Box<AuditInput>,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             agent_state_update: Option<(contracts::replication::ReplicaId, NodeState)>,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            group_update: Option<Box<ReplicaGroupRecord>>,
         } => |tx, meta, _ctx| autopilot::apply_admin_audit_and_state(
                 tx,
                 meta,
                 *audit,
                 agent_state_update,
-                group_update.map(|g| *g),
-            ),
-        /// Atomically commit Tier 1 failover/recovery group metadata, agent role/state flips,
-        /// and an optional immutable BLAKE3 audit entry, bumping discovery revision.
-        leaf CommitFailoverUpdate("commit_failover_update") {
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            group_update: Option<Box<ReplicaGroupRecord>>,
-            agent_updates: Vec<AgentRoleUpdate>,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            audit: Option<Box<AuditInput>>,
-        } => |tx, meta, _ctx| agents::apply_commit_failover_update(
-                tx,
-                meta,
-                group_update.map(|g| *g),
-                agent_updates,
-                audit.map(|a| *a),
             ),
         /// Persist or update a cluster placement and erasure policy record.
         leaf UpsertPlacementPolicy("upsert_placement_policy") {

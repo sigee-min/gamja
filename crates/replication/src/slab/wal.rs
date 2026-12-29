@@ -9,8 +9,8 @@ use super::{
         OP_CHECKPOINT_STRIPE, OP_RELEASE, OP_RELOCATED, OP_RETIRE_SLAB, OP_STRIPE,
         WAL_HEADER_BYTES, checked_op_count, encode_acquisition, encode_bind_slab_profile,
         encode_commit_live, encode_frame_with, encode_idempotent_releases_frame, encode_len_ptr,
-        encode_pending_delete_slab, encode_pin, encode_pin_profile_extent, encode_ptr_op,
-        encode_stripe_record,
+        encode_origin, encode_pending_delete_slab, encode_pin, encode_pin_profile_extent,
+        encode_ptr_op, encode_stripe_record,
     },
     wal_replay::{
         AllocationFence, build_ring_snapshot, persist_store_checkpoint, replay_ring_and_checkpoint,
@@ -19,7 +19,7 @@ use super::{
 };
 use contracts::{
     ops::StorageProfile,
-    slab::{Codec, ContentId, ExtentPtr, SlabId, SlabLoc},
+    slab::{Codec, ContentId, ExtentPtr, Generation, SlabLoc, SlabRef, StoreId},
 };
 use model::{
     Error, ErrorKind, Result,
@@ -40,14 +40,16 @@ pub(super) type PinHitsOutcome = (Vec<(usize, ExtentPtr, u64)>, Vec<usize>);
 struct MetaWalState {
     ring: Arc<RingWal>,
     last_seq: u64,
-    logged_slabs: HashSet<SlabId>,
+    logged_slabs: HashSet<SlabRef>,
     ckpt_chunks: u32,
     /// Durable `OP_RESERVE_SLAB` layouts not yet resolved by publication or a deletion record.
-    reserved: HashMap<SlabId, Arc<SlabLoc>>,
+    reserved: HashMap<SlabRef, Arc<SlabLoc>>,
     /// Durable `OP_BIND_SLAB_PROFILE` bindings surviving reopen/restart.
-    slab_profiles: HashMap<SlabId, StorageProfile>,
+    slab_profiles: HashMap<SlabRef, StorageProfile>,
     /// High-water IDs survive resolution/retirement independently of physical layout state.
     allocation_fence: AllocationFence,
+    /// This store and the generation of this open.
+    origin: (StoreId, Generation),
 }
 
 pub(super) struct MetaWal {
@@ -56,16 +58,26 @@ pub(super) struct MetaWal {
 }
 
 impl MetaWal {
+    /// Replay the log of `store` and record the generation of this open
+    /// before the caller can publish anything.
     pub(super) fn open_and_replay_ring(
         ring: Arc<RingWal>,
+        store: StoreId,
         volume_store: Option<&Store>,
         directory: &StripeDir,
         cas: &CasIndex,
-        pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
+        pending_deletes: &Mutex<HashMap<SlabRef, Arc<SlabLoc>>>,
     ) -> Result<Self> {
         let outcome =
             replay_ring_and_checkpoint(&ring, volume_store, directory, cas, pending_deletes)?;
-        Ok(Self {
+        let generation = match outcome.origin {
+            Some((held, _)) if held != store => {
+                return Err(Error::corruption("MetaWal written by another store"));
+            }
+            Some((_, last)) => last.next()?,
+            None => Generation::FIRST,
+        };
+        let wal = Self {
             state: Mutex::new(MetaWalState {
                 ring,
                 last_seq: outcome.last_seq,
@@ -74,12 +86,43 @@ impl MetaWal {
                 reserved: outcome.reserved_slabs,
                 slab_profiles: outcome.slab_profiles,
                 allocation_fence: outcome.allocation_fence,
+                origin: (store, generation),
             }),
             fenced: AtomicBool::new(false),
-        })
+        };
+        wal.record_origin(directory, cas, pending_deletes, volume_store)?;
+        Ok(wal)
     }
 
-    pub(super) fn slab_profiles_snapshot(&self) -> HashMap<SlabId, StorageProfile> {
+    pub(super) fn origin(&self) -> (StoreId, Generation) {
+        self.state.lock().origin
+    }
+
+    fn record_origin(
+        &self,
+        directory: &StripeDir,
+        cas: &CasIndex,
+        pending_deletes: &Mutex<HashMap<SlabRef, Arc<SlabLoc>>>,
+        volume_store: Option<&Store>,
+    ) -> Result<()> {
+        let mut st = self.state.lock();
+        let (store, generation) = st.origin;
+        let mut w = BinaryWriter::with_capacity(128);
+        encode_frame_with(&mut w, &mut HashSet::new(), |w, _| {
+            w.write_u32_be(1);
+            encode_origin(w, store, generation);
+            Ok(())
+        })?;
+        match self.write_and_sync(&mut st, w.as_bytes()) {
+            // A full ring takes the generation with its snapshot instead.
+            Err(err) if err.kind() == ErrorKind::ResourceExhausted => {
+                self.checkpoint_locked(&mut st, directory, cas, pending_deletes, volume_store)
+            }
+            result => result,
+        }
+    }
+
+    pub(super) fn slab_profiles_snapshot(&self) -> HashMap<SlabRef, StorageProfile> {
         self.state.lock().slab_profiles.clone()
     }
 
@@ -158,7 +201,7 @@ impl MetaWal {
 
     pub(super) fn apply_committed_stripes_for_profile<T, S, P>(
         &self,
-        profile_binding: Option<(SlabId, &StorageProfile)>,
+        profile_binding: Option<(SlabRef, &StorageProfile)>,
         stage: S,
         publish: P,
     ) -> Result<()>
@@ -261,8 +304,7 @@ impl MetaWal {
                         if !multi_target {
                             return Err(Error::NotFound);
                         }
-                        if marker.is_some()
-                            && let Some(base) = ptr.delta_base
+                        if let Some(base) = ptr.delta_base
                             && cas.lookup_live_ptr(base.content_id).is_none()
                         {
                             let base = cas.insert_live(base.into_ptr(), None, 1)?;
@@ -274,6 +316,11 @@ impl MetaWal {
                     }
                 };
                 rollback.push(pinned);
+                if marker.is_some()
+                    && (pinned.slab_id, pinned.byte_offset) != (ptr.slab_id, ptr.byte_offset)
+                {
+                    return Err(Error::conflict("acquisition names another placed extent"));
+                }
                 if pinned.raw_len != ptr.raw_len {
                     return Err(Error::Corruption(
                         "CAS pinned extent raw_len disagrees with request".into(),
@@ -324,7 +371,7 @@ impl MetaWal {
                     cas.acquisitions.lock().insert(token, ptr);
                 }
                 for (ptr, _) in &wal_commits {
-                    st.allocation_fence.observe(ptr.slab_id);
+                    st.allocation_fence.observe(ptr.slab_id.slot);
                 }
             }
             Ok(())
@@ -395,13 +442,22 @@ impl MetaWal {
         for ptr in ptrs {
             ptr.validate()?;
         }
-        let live_ptrs: Vec<&ExtentPtr> = ptrs
+        // Replay runs before the move ledger loads. Log the resolved place.
+        let mut st = self.state.lock();
+        let live_ptrs: Vec<ExtentPtr> = ptrs
             .iter()
             .filter(|p| p.codec != Codec::Zero && p.raw_len != 0 && p.content_id != ContentId::ZERO)
+            .map(|p| cas.forwards.read().resolve(*p))
             .collect();
         if live_ptrs.is_empty() {
             return Ok(());
         }
+        release::check_unbound(
+            cas,
+            &cas.acquisitions.lock(),
+            &cas.release_tokens.lock(),
+            live_ptrs.iter().copied(),
+        )?;
         let mut w = BinaryWriter::with_capacity(WAL_HEADER_BYTES + 4 + live_ptrs.len() * 68 + 32);
         let mut dummy_seen = HashSet::new();
         encode_frame_with(&mut w, &mut dummy_seen, |w, _| {
@@ -411,75 +467,100 @@ impl MetaWal {
             }
             Ok(())
         })?;
-        let mut st = self.state.lock();
-        // Sync WAL before mutating CAS so a WAL error leaves CAS untouched for retry.
         self.write_and_sync(&mut st, w.as_bytes())?;
-        cas.release_batch(ptrs)
+        cas.release_batch(&live_ptrs)
     }
 
-    /// Atomically persist compacted replacement stripes, CAS relocations, slab retirement, and
-    /// pending physical shard deletion in MetaWal **before** updating in-memory state or issuing
-    /// any physical shard delete.
-    pub(super) fn apply_compaction_commit(
+    /// Log and install stripes a move has written, before the move is decided:
+    /// a refused one leaves stripes no pointer names, which compaction retires.
+    pub(super) fn apply_moved_stripes(
         &self,
         directory: &StripeDir,
         cas: &CasIndex,
-        pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
         new_stripes: &[Arc<StripeRecord>],
-        relocations: &[(ExtentPtr, ExtentPtr)],
-        retired_slab: SlabId,
-    ) -> Result<Option<Arc<SlabLoc>>> {
+    ) -> Result<()> {
+        if new_stripes.is_empty() {
+            return Ok(());
+        }
         let mut st = self.state.lock();
         self.ensure_not_fenced()?;
-        let old_loc = directory.locate(retired_slab).map(Arc::new);
-        let count = new_stripes.len() + relocations.len() + 1 + usize::from(old_loc.is_some());
-        let mut w = BinaryWriter::with_capacity(
-            256 + new_stripes.len() * 320 + relocations.len() * 140 + 128,
-        );
+        let mut w = BinaryWriter::with_capacity(256 + new_stripes.len() * 320);
         let mut newly_seen = HashSet::new();
         encode_frame_with(&mut w, &mut newly_seen, |w, newly_seen| {
-            w.write_u32_be(checked_op_count(count)?);
+            w.write_u32_be(checked_op_count(new_stripes.len())?);
             for rec in new_stripes {
                 let slab_id = rec.header.slab_id;
                 let include_loc = !st.logged_slabs.contains(&slab_id) && newly_seen.insert(slab_id);
                 w.write_u8(OP_STRIPE);
                 encode_stripe_record(w, rec, include_loc)?;
             }
+            Ok(())
+        })?;
+        self.write_and_sync(&mut st, w.as_bytes())?;
+        st.resolve_reservations(newly_seen.iter().copied());
+        st.logged_slabs.extend(newly_seen);
+        for rec in new_stripes {
+            directory.insert_arc(Arc::clone(rec));
+            cas.register_slab_bytes(rec.header.slab_id, u64::from(rec.header.payload_bytes));
+        }
+        Ok(())
+    }
+
+    /// Log a decided move on this member: the entries that follow it and the
+    /// local fragments of the slabs it retires, in one frame.
+    pub(super) fn apply_moves(
+        &self,
+        directory: &StripeDir,
+        cas: &CasIndex,
+        pending_deletes: &Mutex<HashMap<SlabRef, Arc<SlabLoc>>>,
+        relocations: &[(ExtentPtr, ExtentPtr)],
+        retired: &[(SlabRef, Option<Arc<SlabLoc>>)],
+    ) -> Result<()> {
+        let count = relocations.len()
+            + retired.len()
+            + retired.iter().filter(|(_, loc)| loc.is_some()).count();
+        if count == 0 {
+            return Ok(());
+        }
+        let mut st = self.state.lock();
+        self.ensure_not_fenced()?;
+        let mut w = BinaryWriter::with_capacity(256 + relocations.len() * 140);
+        let mut unused = HashSet::new();
+        encode_frame_with(&mut w, &mut unused, |w, _| {
+            w.write_u32_be(checked_op_count(count)?);
             for (old_ptr, new_ptr) in relocations {
                 w.write_u8(OP_RELOCATED);
                 encode_len_ptr(w, old_ptr)?;
                 encode_len_ptr(w, new_ptr)?;
             }
-            w.write_u8(OP_RETIRE_SLAB);
-            w.write_u64_be(retired_slab.0);
-            if let Some(loc) = &old_loc {
-                encode_pending_delete_slab(w, loc)?;
+            for (slab, loc) in retired {
+                w.write_u8(OP_RETIRE_SLAB);
+                w.write_bytes(&slab.to_bytes());
+                if let Some(loc) = loc {
+                    encode_pending_delete_slab(w, loc)?;
+                }
             }
             Ok(())
         })?;
         // Durable MetaWal commit happens BEFORE any in-memory publication, retirement, or shard delete.
         self.write_and_sync(&mut st, w.as_bytes())?;
-        st.resolve_reservations(newly_seen.iter().copied().chain([retired_slab]));
         for (_, ptr) in relocations {
-            st.allocation_fence.observe(ptr.slab_id);
-        }
-        st.logged_slabs.extend(newly_seen);
-        st.logged_slabs.remove(&retired_slab);
-        st.slab_profiles.remove(&retired_slab);
-
-        for rec in new_stripes {
-            directory.insert_arc(Arc::clone(rec));
-            cas.register_slab_bytes(rec.header.slab_id, u64::from(rec.header.payload_bytes));
+            st.allocation_fence.observe(ptr.slab_id.slot);
         }
         for (old_ptr, new_ptr) in relocations {
             cas.commit_relocated(old_ptr, *new_ptr)?;
         }
-        let removed_loc = directory.remove_slab(retired_slab).or(old_loc);
-        cas.mark_slab_retired(retired_slab);
-        if let Some(loc) = &removed_loc {
-            pending_deletes.lock().insert(retired_slab, Arc::clone(loc));
+        for (slab, loc) in retired {
+            st.resolve_reservations([*slab]);
+            st.logged_slabs.remove(slab);
+            st.slab_profiles.remove(slab);
+            directory.remove_slab(*slab);
+            cas.mark_slab_retired(*slab);
+            if let Some(loc) = loc {
+                pending_deletes.lock().insert(*slab, Arc::clone(loc));
+            }
         }
-        Ok(removed_loc)
+        Ok(())
     }
 
     /// Atomically persist healed slab locations/digests/offsets to MetaWal **before** replacing
@@ -487,7 +568,7 @@ impl MetaWal {
     pub(super) fn apply_healed_slab(
         &self,
         directory: &StripeDir,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         new_location: Arc<SlabLoc>,
         records: Vec<Arc<StripeRecord>>,
     ) -> Result<bool> {
@@ -522,7 +603,7 @@ impl MetaWal {
         &self,
         directory: &StripeDir,
         cas: &CasIndex,
-        pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
+        pending_deletes: &Mutex<HashMap<SlabRef, Arc<SlabLoc>>>,
         volume_store: Option<&Store>,
     ) -> Result<()> {
         let mut st = self.state.lock();
@@ -539,7 +620,7 @@ impl MetaWal {
         &self,
         directory: &StripeDir,
         cas: &CasIndex,
-        pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
+        pending_deletes: &Mutex<HashMap<SlabRef, Arc<SlabLoc>>>,
         volume_store: Option<&Store>,
     ) -> Result<()> {
         let mut st = self.state.lock();
@@ -551,7 +632,7 @@ impl MetaWal {
         st: &mut MetaWalState,
         directory: &StripeDir,
         cas: &CasIndex,
-        pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
+        pending_deletes: &Mutex<HashMap<SlabRef, Arc<SlabLoc>>>,
         volume_store: Option<&Store>,
     ) -> Result<()> {
         self.ensure_not_fenced()?;
@@ -562,9 +643,10 @@ impl MetaWal {
             &st.reserved,
             &st.allocation_fence,
             &st.slab_profiles,
+            st.origin,
         )?;
         if let Some(store) = volume_store {
-            match persist_store_checkpoint(store, st.last_seq, snap.as_deref(), st.ckpt_chunks) {
+            match persist_store_checkpoint(store, st.last_seq, Some(&snap), st.ckpt_chunks) {
                 Ok(new_chunks) => {
                     st.ring.checkpoint(st.last_seq, None)?;
                     st.last_seq = st.ring.last_seq();
@@ -579,7 +661,7 @@ impl MetaWal {
                 Err(err) => return Err(err),
             }
         }
-        st.ring.checkpoint(st.last_seq, snap.as_deref())?;
+        st.ring.checkpoint(st.last_seq, Some(&snap))?;
         st.last_seq = st.ring.last_seq();
         st.logged_slabs = new_logged_slabs;
         Ok(())
@@ -587,7 +669,7 @@ impl MetaWal {
     fn encode_and_sync_stripes(
         &self,
         st: &mut MetaWalState,
-        profile_binding: Option<(SlabId, &StorageProfile)>,
+        profile_binding: Option<(SlabRef, &StorageProfile)>,
         records: &[Arc<StripeRecord>],
         committed: &[(ExtentPtr, u64)],
         pins: &[(ContentId, u64)],
@@ -624,7 +706,7 @@ impl MetaWal {
         self.write_and_sync(st, w.as_bytes())?;
         st.resolve_reservations(newly_seen.iter().copied());
         for (ptr, _) in committed {
-            st.allocation_fence.observe(ptr.slab_id);
+            st.allocation_fence.observe(ptr.slab_id.slot);
         }
         st.logged_slabs.extend(newly_seen);
         Ok(())

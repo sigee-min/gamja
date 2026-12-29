@@ -124,7 +124,7 @@ pub struct TxState {
     pub read_prefixes: BTreeSet<Vec<u8>>,
     /// RAII guard owning newly allocated TOAST pointers (released automatically on drop).
     pub allocated_toast: StagedExtents,
-    pub(super) pending: Vec<tuple::toast::Pending>,
+    pending: Arc<parking_lot::Mutex<tuple::toast::Pending>>,
     /// Staged `aws_sqs.send_message(...)` outbox entries (persisted atomically on commit, dropped on rollback).
     pub outbox: Vec<RdbOutboxMessage>,
     /// Staged `pgvector` index mutations (applied atomically on commit, discarded on rollback).
@@ -160,7 +160,7 @@ impl TxState {
             read_keys: BTreeSet::new(),
             read_prefixes: BTreeSet::new(),
             allocated_toast: StagedExtents::new(params.slab),
-            pending: Vec::new(),
+            pending: Default::default(),
             outbox: Vec::new(),
             staged_vector_ops: Vec::new(),
             unique_reservations: BTreeMap::new(),
@@ -210,7 +210,7 @@ impl TxState {
 
 impl super::TxManager {
     /// Encode outside the transaction map lock. A disappearing transaction
-    /// leaves the staged acquisitions armed for cancellation.
+    /// drops its reservation once the last encoder exits.
     pub fn stage_row(
         &self,
         tx_id: RdbTxId,
@@ -221,15 +221,21 @@ impl super::TxManager {
         values: &[contracts::rdb::RdbValue],
     ) -> RdbResult<()> {
         let tkey = crate::storage::keys::parse_row_key_table(&key).map(|t| (t, schema_version));
-        self.stage_encoded(tx_id, key, old_key, tkey, |slab, d, owner| {
-            tuple::encode_row(schema_version, types, values, slab, Some((d, owner)))
+        self.stage_encoded(tx_id, key, old_key, tkey, |slab, d, owner, pending| {
+            tuple::encode_row(
+                schema_version,
+                types,
+                values,
+                slab,
+                Some((d, owner, pending)),
+            )
         })
     }
 
     /// Stage an independent copy of an encoded row with fresh TOAST pins.
     pub fn stage_row_copy(&self, tx_id: RdbTxId, key: Vec<u8>, source: &[u8]) -> RdbResult<()> {
-        self.stage_encoded(tx_id, key, None, None, |_, d, owner| {
-            tuple::toast::copy_row(source, d, owner)
+        self.stage_encoded(tx_id, key, None, None, |_, d, owner, pending| {
+            tuple::toast::copy_row(source, d, pending, owner)
         })
     }
 
@@ -241,21 +247,26 @@ impl super::TxManager {
         staged_schema: Option<((u32, u32), u64)>,
         encode: impl FnOnce(
             &dyn SlabPort,
-            Arc<dyn KvDurabilityPort>,
+            &dyn KvDurabilityPort,
             &[u8],
-        )
-            -> model::Result<(tuple::EncodedTuple, Option<tuple::toast::Pending>)>,
+            &mut tuple::toast::Pending,
+        ) -> model::Result<tuple::EncodedTuple>,
     ) -> RdbResult<()> {
         if !crate::storage::keys::is_rdb_row_key(&key) {
             return Err(RdbError::from_model_error(model::Error::InvalidArgument(
                 "invalid TOAST row key".into(),
             )));
         }
-        let (slab, durability, branch) = self.with_tx_mut(tx_id, |tx| {
+        let (slab, durability, branch, pending) = self.with_tx_mut(tx_id, |tx| {
             let slab = Arc::clone(tx.allocated_toast.slab());
-            Ok((slab, Arc::clone(&tx.durability), tx.branch.clone()))
+            Ok((
+                slab,
+                Arc::clone(&tx.durability),
+                tx.branch.clone(),
+                Arc::clone(&tx.pending),
+            ))
         })?;
-        let (enc, pending) = (|| {
+        let enc = (|| {
             let owner = match branch {
                 Some(name) => {
                     let id = contracts::branch::BranchId::parse(&name)?;
@@ -263,7 +274,12 @@ impl super::TxManager {
                 }
                 None => key.clone(),
             };
-            encode(slab.as_ref(), durability, &owner)
+            encode(
+                slab.as_ref(),
+                durability.as_ref(),
+                &owner,
+                &mut pending.lock(),
+            )
         })()
         .map_err(RdbError::from_model_error)?;
         let mut local = StagedExtents::from_extents(slab, enc.allocated_toast_ptrs);
@@ -277,7 +293,7 @@ impl super::TxManager {
             }
             tx.allocated_toast
                 .track_batch(&local.disarm_after_kv_commit());
-            tx.pending.extend(pending);
+
             Ok(())
         })
     }

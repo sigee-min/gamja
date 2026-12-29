@@ -1,4 +1,4 @@
-//! Manual emergency break-glass sub-quorum recovery (`POST /v1/ctrl/admin/force-recover`).
+//! Manual emergency quorum recovery (`POST /v1/ctrl/admin/force-recover`).
 
 use crate::{
     admin_proxy::{
@@ -7,12 +7,12 @@ use crate::{
     },
     audit::AuditInput,
     consensus::{ConsensusEngine, ProposeError},
-    store::{AgentRoleUpdate, ApplyOutcome, ControllerCommand},
+    store::{ApplyOutcome, ControllerCommand},
 };
 use contracts::{
-    agent::{AgentAdmin, AgentStatus, NodeState, PromotePeer, PromoteTermRequest},
+    agent::{AgentAdmin, NodeState, PromoteTermRequest},
     controller::{AgentRecord, ForceRecoverReply, ForceRecoverRequest, ReplicaGroupRecord},
-    replication::{AuthorityTerm, ReplicaId, ReplicaRole},
+    replication::ReplicaId,
 };
 use model::{ChunkId, Error};
 use pki::{PeerPrincipal, now_ms};
@@ -24,11 +24,9 @@ const PROMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct ProbedMember {
     replica_id: ReplicaId,
-    agent: Arc<AgentRecord>,
-    status: AgentStatus,
 }
 
-/// Execute explicit operator break-glass sub-quorum manual recovery (`POST /v1/ctrl/admin/force-recover`).
+/// Execute explicit operator quorum manual recovery (`POST /v1/ctrl/admin/force-recover`).
 pub fn execute_force_recover(
     consensus: &ConsensusEngine,
     caller: &PeerPrincipal,
@@ -49,17 +47,17 @@ pub fn execute_force_recover(
     let target_status = target_client.status()?;
 
     // Probe any other group members so surviving reachable peers join the recovered group.
-    let (probed, unreachable_or_fenced) =
-        probe_manual_recover_peers(consensus, &group, &agents, req.target_replica);
-    let (surviving_members, promote_peers) = collect_surviving_peers(req.target_replica, &probed);
-
-    let max_term = probed
+    let probed = probe_manual_recover_peers(consensus, &group, &agents, req.target_replica);
+    let surviving_members: std::collections::BTreeSet<_> = probed
         .iter()
-        .map(|p| p.status.last_term)
-        .max()
-        .unwrap_or(AuthorityTerm::ZERO)
-        .max(target_status.last_term)
-        .max(group.term);
+        .map(|p| p.replica_id)
+        .chain([req.target_replica])
+        .collect();
+    if surviving_members.len() < contracts::replication::quorum_size(group.members.len()) {
+        return Err(Error::conflict("recovery requires a majority of the current voters").into());
+    }
+    let surviving_members = surviving_members.into_iter().collect();
+
     promote_and_commit_force_recover(
         ForceRecoverPlan {
             group: &group,
@@ -68,14 +66,9 @@ pub fn execute_force_recover(
             req: &req,
             target_last_order: target_status.last_order,
             now_ms,
-            max_term,
             surviving_members,
-            unreachable_or_fenced: &unreachable_or_fenced,
-            promote_peers,
         },
         &target_client,
-        || consensus.store().raft_meta().cluster_epoch,
-        pki::now_ms,
         |cmd| consensus.propose(cmd),
     )
 }
@@ -87,56 +80,48 @@ struct ForceRecoverPlan<'a> {
     req: &'a ForceRecoverRequest,
     target_last_order: u64,
     now_ms: u64,
-    max_term: AuthorityTerm,
     surviving_members: Vec<ReplicaId>,
-    unreachable_or_fenced: &'a [ReplicaId],
-    promote_peers: Vec<PromotePeer>,
 }
 
 fn promote_and_commit_force_recover(
     plan: ForceRecoverPlan<'_>,
     target_client: &dyn AgentAdmin,
-    read_cluster_epoch: impl FnOnce() -> u64,
-    read_heartbeat_ms: impl FnOnce() -> u64,
     propose: impl FnOnce(ControllerCommand) -> std::result::Result<ApplyOutcome, ProposeError>,
 ) -> std::result::Result<ForceRecoverReply, ProposeError> {
-    let reply = promote_target_with_term_retry(
-        read_cluster_epoch,
-        target_client,
-        plan.req,
-        plan.target_last_order,
-        plan.max_term,
-        plan.promote_peers,
-    )?;
-
+    let reply = target_client.promote_term(PromoteTermRequest {
+        group: plan.req.group_id,
+        min_required_order: plan.target_last_order,
+        peers: Vec::new(),
+    })?;
+    if reply.leader != plan.req.target_replica
+        || reply.durable_order < plan.target_last_order
+        || reply.term < plan.group.term
+        || (reply.term == plan.group.term && reply.leader != plan.group.leader_replica)
+    {
+        return Err(Error::outcome_unknown(
+            "elected member does not match confirmed recovery target",
+        )
+        .into());
+    }
     // The target agent is already promoted at `reply.term`; every subsequent
     // bookkeeping or consensus failure must surface as `OutcomeUnknown` so
     // callers never treat a 421 redirect or quorum refusal as safely replayable.
     settle_after_effect(|| {
-        let heartbeat_ms = read_heartbeat_ms();
+        // Return the outcome to the caller. Only corroborated heartbeats update topology.
         let recovered_group = ReplicaGroupRecord {
             group_id: plan.group.group_id,
             leader_replica: plan.req.target_replica,
             term: reply.term,
-            members: plan.surviving_members.clone(),
+            members: plan.group.members.clone(),
             erasure: plan.group.erasure,
             last_promotion_ms: plan.now_ms,
             sub_quorum_fail_closed: false,
         };
-        let agent_updates = build_force_recover_agent_updates(
-            plan.group,
-            plan.req.target_replica,
-            &reply,
-            &plan.surviving_members,
-            plan.unreachable_or_fenced,
-            heartbeat_ms,
-        );
-
         let actor = plan.caller.node_id().to_owned();
         let req_bytes = serde_json::to_vec(plan.req).map_err(Error::backend)?;
         let confirmation_digest = model::hex::encode(&ChunkId::from_bytes(&req_bytes).0);
         let detail = format!(
-            "manual sub-quorum force-recover promoted replica={} node={} term={} durable_order={} surviving={}/{}{}{}",
+            "manual force-recover promoted replica={} node={} term={} durable_order={} surviving={}/{}{}{}",
             plan.req.target_replica,
             plan.target_agent.node_id,
             reply.term,
@@ -158,7 +143,7 @@ fn promote_and_commit_force_recover(
             timestamp_ms: plan.now_ms,
             actor,
             actor_role: plan.caller.role,
-            action: "force_recover_subquorum".into(),
+            action: "force_recover".into(),
             target: format!("{}:{}", plan.req.group_id, plan.target_agent.node_id),
             confirmation_digest: Some(confirmation_digest),
             outcome: "ok".into(),
@@ -166,10 +151,9 @@ fn promote_and_commit_force_recover(
         };
         let entry = record_after_effect_with(
             propose,
-            ControllerCommand::CommitFailoverUpdate {
-                group_update: Some(Box::new(recovered_group.clone())),
-                agent_updates,
-                audit: Some(Box::new(audit)),
+            ControllerCommand::AdminAuditAndState {
+                agent_state_update: None,
+                audit: Box::new(audit),
             },
             "force-recover",
         )?;
@@ -222,97 +206,6 @@ fn load_force_recover_target(
     })
 }
 
-fn collect_surviving_peers(
-    target_replica: ReplicaId,
-    probed: &[ProbedMember],
-) -> (Vec<ReplicaId>, Vec<PromotePeer>) {
-    let mut surviving_members = vec![target_replica];
-    let mut promote_peers = Vec::new();
-    for p in probed {
-        if p.replica_id != target_replica && !surviving_members.contains(&p.replica_id) {
-            surviving_members.push(p.replica_id);
-            promote_peers.push(PromotePeer {
-                replica: p.replica_id,
-                node: p.agent.node_id.clone(),
-                rpc_addr: p.agent.rpc_addr.clone(),
-            });
-        }
-    }
-    surviving_members.sort();
-    (surviving_members, promote_peers)
-}
-
-fn promote_target_with_term_retry(
-    read_cluster_epoch: impl FnOnce() -> u64,
-    target_client: &dyn AgentAdmin,
-    req: &ForceRecoverRequest,
-    target_last_order: u64,
-    max_term: AuthorityTerm,
-    promote_peers: Vec<PromotePeer>,
-) -> std::result::Result<contracts::agent::PromoteTermReply, ProposeError> {
-    let new_term = max_term.next()?;
-    match target_client.promote_term(PromoteTermRequest {
-        group: req.group_id,
-        new_term,
-        min_required_order: target_last_order,
-        peers: promote_peers.clone(),
-        force_subquorum: true,
-    }) {
-        Ok(reply) => Ok(reply),
-        Err(err) if PromoteTermRequest::is_stale_term_error(&err) => {
-            let refreshed = target_client.status()?;
-            let cluster_epoch_term = AuthorityTerm(read_cluster_epoch().max(1));
-            let retry_term = max_term
-                .max(refreshed.last_term)
-                .max(cluster_epoch_term)
-                .next()?;
-            Ok(target_client.promote_term(PromoteTermRequest {
-                group: req.group_id,
-                new_term: retry_term,
-                min_required_order: refreshed.last_order,
-                peers: promote_peers,
-                force_subquorum: true,
-            })?)
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn build_force_recover_agent_updates(
-    group: &ReplicaGroupRecord,
-    target_replica: ReplicaId,
-    reply: &contracts::agent::PromoteTermReply,
-    surviving_members: &[ReplicaId],
-    unreachable_or_fenced: &[ReplicaId],
-    heartbeat_ms: u64,
-) -> Vec<AgentRoleUpdate> {
-    let mut agent_updates = Vec::with_capacity(group.members.len());
-    agent_updates.push(AgentRoleUpdate {
-        replica_id: target_replica,
-        role: ReplicaRole::Primary,
-        node_state: Some(NodeState::Active),
-        term: Some(reply.term),
-        durable_order: Some(reply.durable_order),
-        heartbeat_ms: Some(heartbeat_ms),
-    });
-    for &member_id in &group.members {
-        if member_id == target_replica {
-            continue;
-        }
-        let is_dead =
-            unreachable_or_fenced.contains(&member_id) || !surviving_members.contains(&member_id);
-        agent_updates.push(AgentRoleUpdate {
-            replica_id: member_id,
-            role: ReplicaRole::Follower,
-            node_state: is_dead.then_some(NodeState::Fenced),
-            term: None,
-            durable_order: None,
-            heartbeat_ms: None,
-        });
-    }
-    agent_updates
-}
-
 fn probe_single_recover_peer(
     member_id: ReplicaId,
     agent: Option<Arc<AgentRecord>>,
@@ -333,8 +226,6 @@ fn probe_single_recover_peer(
         {
             Some(ProbedMember {
                 replica_id: member_id,
-                agent,
-                status,
             })
         }
         _ => None,
@@ -346,7 +237,7 @@ fn probe_manual_recover_peers(
     group: &ReplicaGroupRecord,
     agents: &BTreeMap<ReplicaId, Arc<AgentRecord>>,
     target_replica: ReplicaId,
-) -> (Vec<ProbedMember>, Vec<ReplicaId>) {
+) -> Vec<ProbedMember> {
     let peers: Vec<ReplicaId> = group
         .members
         .iter()
@@ -367,10 +258,9 @@ fn probe_manual_recover_peers(
     let run_probes = || {
         model::exec::global_fanout_pool()
             .map(probe_targets, |(member_id, agent, peer_pool)| {
-                let probed = probe_single_recover_peer(member_id, agent, &peer_pool);
-                (member_id, probed)
+                probe_single_recover_peer(member_id, agent, &peer_pool)
             })
-            .unwrap_or_else(|_| peers.iter().copied().map(|id| (id, None)).collect())
+            .unwrap_or_default()
     };
     let results = match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -379,13 +269,5 @@ fn probe_manual_recover_peers(
         _ => run_probes(),
     };
 
-    let mut probed = Vec::new();
-    let mut unreachable_or_fenced = Vec::new();
-    for (id, maybe) in results {
-        match maybe {
-            Some(p) => probed.push(p),
-            None => unreachable_or_fenced.push(id),
-        }
-    }
-    (probed, unreachable_or_fenced)
+    results.into_iter().flatten().collect()
 }

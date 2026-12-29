@@ -2,15 +2,13 @@
 
 use super::{Action, Job, Outcome, Reply, Runtime};
 use crate::{
-    Files,
     approval::{Footprint, ObjectKey, Resource},
     files_approval as files, object_approval as s3,
 };
-use bytes::Bytes;
 use contracts::admission::Credit;
 use contracts::files::FileAttributes;
 use model::{
-    DatasetId, Error, ObjectCondition, ObjectInfo, Result,
+    DatasetId, Error, ObjectInfo, Result,
     io::trace::{self, Stage, Trace},
 };
 use std::sync::Arc;
@@ -69,31 +67,6 @@ impl Runtime {
         ))
     }
 
-    pub fn admit_file(
-        &self,
-        dataset: DatasetId,
-        inode: u64,
-        offset: u64,
-        bytes: usize,
-        credit: Credit,
-    ) -> Result<FileWrite<'_>> {
-        files::validate_write(dataset, inode, offset, bytes)?;
-        let pending = self.admit(
-            files::write_footprint(dataset, inode, offset, bytes),
-            Some(credit),
-            0,
-        )?;
-        let files = self.bound.pool.filesystem(dataset, false)?;
-        Ok(FileWrite {
-            pending,
-            dataset,
-            inode,
-            offset,
-            bytes,
-            files,
-        })
-    }
-
     /// Prior file writes already persisted their proofs by the time this runs.
     pub fn commit_file(
         &self,
@@ -107,34 +80,6 @@ impl Runtime {
         pending.submit(Action::FileCommit(files, inode, offset, count), 0)
     }
 
-    pub fn admit_put(
-        &self,
-        dataset: DatasetId,
-        key: String,
-        condition: ObjectCondition,
-        metadata: Vec<u8>,
-        credit: Credit,
-    ) -> Result<Put<'_>> {
-        let target =
-            s3::PutTarget::new(&self.bound.pool, dataset, key, condition, metadata, false)?;
-        let pending = self.admit(target.footprint(), Some(credit), 0)?;
-        Ok(Put { pending, target })
-    }
-
-    pub(crate) fn admit_put_internal(
-        &self,
-        dataset: DatasetId,
-        key: String,
-        condition: ObjectCondition,
-        metadata: Vec<u8>,
-        credit: Option<Credit>,
-        copied_bytes: usize,
-    ) -> Result<Put<'_>> {
-        let target = s3::PutTarget::new(&self.bound.pool, dataset, key, condition, metadata, true)?;
-        let pending = self.admit(target.footprint(), credit, copied_bytes)?;
-        Ok(Put { pending, target })
-    }
-
     pub fn read_file(
         &self,
         dataset: DatasetId,
@@ -145,14 +90,7 @@ impl Runtime {
     ) -> Result<usize> {
         self.require_healthy()?;
         let files = self.bound.pool.filesystem(dataset, false)?;
-        files::read(
-            &self.bound.shared.projection,
-            &files,
-            inode,
-            offset,
-            output,
-            check,
-        )
+        Ok(files.read_checked(inode, offset, output, check)?)
     }
 
     pub fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
@@ -214,6 +152,15 @@ pub(in crate::approval) struct Pending<'a> {
 }
 
 impl Pending<'_> {
+    pub(in crate::approval) fn publish(
+        self,
+        class: model::io::Class,
+        prepare: Box<super::Prepare>,
+    ) -> Result<Completion> {
+        let bytes = size_of_val(prepare.as_ref());
+        self.submit(Action::Storage(class, prepare), bytes)
+    }
+
     pub(in crate::approval) fn submit(
         mut self,
         action: Action,
@@ -276,7 +223,7 @@ impl Completion {
     pub(crate) fn blocking_wait(self) -> Result<()> {
         match self.blocking_wait_raw()? {
             Outcome::Complete => Ok(()),
-            Outcome::Object(_) | Outcome::FallbackCow => Err(Error::Corruption(
+            Outcome::Object(_) => Err(Error::Corruption(
                 "unexpected approval response for non-object request".into(),
             )),
         }
@@ -285,7 +232,7 @@ impl Completion {
     pub(crate) fn blocking_wait_object(self) -> Result<model::PutOutcome> {
         match self.blocking_wait_raw()? {
             Outcome::Object(object) => Ok(*object),
-            Outcome::Complete | Outcome::FallbackCow => Err(Error::Corruption(
+            Outcome::Complete => Err(Error::Corruption(
                 "unexpected non-object response for S3 request".into(),
             )),
         }
@@ -294,48 +241,4 @@ impl Completion {
 
 fn result_lost() -> Error {
     Error::OutcomeUnknown("shared approval worker did not return an outcome".into())
-}
-
-pub struct FileWrite<'a> {
-    pending: Pending<'a>,
-    dataset: DatasetId,
-    inode: u64,
-    offset: u64,
-    bytes: usize,
-    files: Arc<Files>,
-}
-
-impl FileWrite<'_> {
-    pub fn submit(
-        self,
-        body: Bytes,
-        check: impl Fn(&FileAttributes) -> filesystem::model::Result<()> + Send + 'static,
-    ) -> Result<Completion> {
-        let staged = files::stage_write(self.dataset, self.inode, self.offset, self.bytes, body)?;
-        let validator_bytes = size_of_val(&check);
-        self.pending.submit(
-            Action::Files(self.files, Box::new(staged), Box::new(check), false),
-            validator_bytes,
-        )
-    }
-}
-
-pub struct Put<'a> {
-    pending: Pending<'a>,
-    target: s3::PutTarget,
-}
-
-impl Put<'_> {
-    pub fn submit(
-        self,
-        body: &Bytes,
-        epoch: impl FnOnce() -> Result<u64> + Send + 'static,
-    ) -> Result<Completion> {
-        let staged = self.target.stage(&self.pending.runtime.bound.pool, body)?;
-        let validator_bytes = size_of_val(&epoch);
-        self.pending.submit(
-            Action::Put(Box::new(staged), Box::new(epoch)),
-            validator_bytes,
-        )
-    }
 }

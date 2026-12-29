@@ -37,7 +37,6 @@ impl TransactId {
         Self(raw)
     }
 
-    #[cfg(feature = "object")]
     pub fn random() -> Result<Self> {
         let mut raw = [0u8; 16];
         getrandom::fill(&mut raw).map_err(model::Error::backend)?;

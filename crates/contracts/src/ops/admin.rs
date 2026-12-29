@@ -72,7 +72,6 @@ pub enum ConsoleAdminOp {
     ReplPromote {
         target_node_id: String,
         group: String,
-        new_term: u64,
         min_required_order: u64,
         #[serde(default)]
         peers: Vec<PromotePeer>,
@@ -322,12 +321,10 @@ impl ConsoleAdminOp {
             Self::ReplPromote {
                 target_node_id: _,
                 group,
-                new_term,
                 min_required_order,
                 peers,
             } => AdminOpImpact::ReplPromote {
                 group: group.clone(),
-                new_term: ExactU64(*new_term),
                 min_required_order: ExactU64(*min_required_order),
                 peers: peers.iter().map(|peer| peer.node.clone()).collect(),
             },
@@ -423,7 +420,6 @@ pub enum AdminOpImpact {
     },
     ReplPromote {
         group: String,
-        new_term: ExactU64,
         min_required_order: ExactU64,
         peers: Vec<String>,
     },

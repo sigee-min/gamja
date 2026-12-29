@@ -143,45 +143,35 @@ impl PromotePeer {
     }
 }
 
-/// Request to promote a caught-up Follower to Primary at `new_term`.
+/// Request an election on a caught-up voter.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromoteTermRequest {
     pub group: ReplicaGroupId,
-    pub new_term: AuthorityTerm,
     pub min_required_order: u64,
     #[serde(default)]
     pub peers: Vec<PromotePeer>,
-    #[serde(default)]
-    pub force_subquorum: bool,
 }
 
 impl PromoteTermRequest {
-    /// Marker of the replica's stale-term rejection: the requested term does not exceed the
-    /// replica's durable term. Byte-identical cross-process sentinel produced by
-    /// `replication::ReplicaApplier::promote_to_term` and matched by controller failover to retry
-    /// with a refreshed term.
-    pub const STALE_TERM_MARKER: &'static str = "current durable term is";
-
-    /// Stale-term rejection for a promotion to `new_term` over a replica at `durable_term`.
-    pub fn stale_term_error(new_term: AuthorityTerm, durable_term: AuthorityTerm) -> Error {
-        Error::Conflict(
-            format!(
-                "cannot promote replica to term {new_term}; {} {durable_term}",
-                Self::STALE_TERM_MARKER
-            )
-            .into(),
-        )
-    }
-
-    /// Returns `true` when `error` is the replica's stale-term rejection.
-    pub fn is_stale_term_error(error: &Error) -> bool {
-        matches!(error, Error::Conflict(m) if m.contains(Self::STALE_TERM_MARKER))
+    /// The pinned node must win its own campaign before a direct caller reports success.
+    pub fn execute_on(self, agent: &dyn super::AgentAdmin) -> Result<PromoteTermReply> {
+        let target = agent.status()?.replica_id;
+        let floor = self.min_required_order;
+        let reply = agent.promote_term(self)?;
+        if reply.leader != target
+            || reply.term == AuthorityTerm::ZERO
+            || reply.durable_order < floor
+        {
+            return Err(Error::outcome_unknown(
+                "promotion result differs from the confirmed target",
+            ));
+        }
+        Ok(reply)
     }
 
     pub fn validate(&self) -> Result<()> {
         self.group.validate()?;
-        self.new_term.validate()?;
         if 1 + self.peers.len() > MAX_REPLICAS_PER_GROUP {
             return Err(Error::InvalidArgument(
                 "promote peer list exceeds MAX_REPLICAS_PER_GROUP".into(),
@@ -194,7 +184,7 @@ impl PromoteTermRequest {
     }
 }
 
-/// Confirmation returned after a replica persists `new_term` and verifies caught-up order.
+/// Confirmation returned after a replica wins its election and verifies caught-up order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromoteTermReply {

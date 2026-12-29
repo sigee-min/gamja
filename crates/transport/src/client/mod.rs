@@ -273,7 +273,11 @@ impl Connection {
         config: ClientConfig,
         tls: Option<ClientTlsConfig>,
     ) -> Result<Self> {
-        Self::checked_peer(config, tls, "non-loopback replication RPC requires TLS")
+        Self::checked_peer(
+            config,
+            Some(tls.ok_or(Error::Unauthorized)?),
+            "replication RPC requires mTLS",
+        )
     }
 
     pub(crate) fn max_stream_bytes(&self) -> u64 {
@@ -342,8 +346,12 @@ impl Connection {
         let headers = self.build_headers()?;
         let len = length.map(|n| n as u64);
         let resp = match pinned {
-            Some(p) => self.rpc.send_on_session(p, path, &headers, body, len, None)?,
-            None => self.rpc.send_with_timeout(path, &headers, body, len, None)?,
+            Some(p) => self
+                .rpc
+                .send_on_session(p, path, &headers, body, len, None)?,
+            None => self
+                .rpc
+                .send_with_timeout(path, &headers, body, len, None)?,
         };
         if resp.status == 401 || resp.status == 403 {
             return Err(Error::Unauthorized);
@@ -412,7 +420,12 @@ impl Connection {
         parse: impl FnOnce(&mut Decoder<'_>) -> Result<T>,
     ) -> Result<T> {
         let bytes = encoder.finish()?;
-        let response = self.send_on(pinned, path, RpcRequestBody::Bytes(&bytes), Some(bytes.len()))?;
+        let response = self.send_on(
+            pinned,
+            path,
+            RpcRequestBody::Bytes(&bytes),
+            Some(bytes.len()),
+        )?;
         self.decode(response, parse)
     }
 

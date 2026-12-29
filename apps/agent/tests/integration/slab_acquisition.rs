@@ -1,195 +1,191 @@
 use super::replicated_pair::K4ReplicatedAgentPair;
 use contracts::{
-    replication::AuthorityTerm,
     slab::{
         ContentId, SlabPort,
-        acquisition::{
-            AcquiredExtent, Acquisition, AcquisitionPort, AcquisitionRelease,
-            AcquisitionState as State, PinSettlement,
-        },
+        acquisition::{self, AcquiredExtent, Acquisition, AcquisitionPort, FLOOR, TableBatch, row},
+        publication::Journal,
     },
-    storage::{KvBatchOp as Op, encode_tkv1_ops},
+    storage::{KvBatchOp as Op, KvDurabilityPort, encode_tkv1_ops},
 };
 use model::Result;
 
 fn counts(pair: &K4ReplicatedAgentPair, id: ContentId, primary: u64, follower: u64) {
     for (node, want) in [(pair.primary(), primary), (pair.follower(), follower)] {
-        assert_eq!(
-            node.slab_fabric().cas_index().refcount_of(id).unwrap_or(0),
-            want,
-            "{}",
-            node.node_id()
-        );
+        let held = node.slab_fabric().cas_index().refcount_of(id).unwrap_or(0);
+        assert_eq!(held, want, "{}", node.node_id());
     }
 }
 
 #[test]
 fn replicated_slab_acquisition_crash_boundaries() -> Result<()> {
-    let mut pair = K4ReplicatedAgentPair::start("slab-receipt", 83)?;
+    const CHILD: &str = "GAMJA_RECEIPT_CHILD";
+    let rows = |s: &volume::Store| s.scan_prefix(acquisition::PREFIX, None, 66);
     let key = b"\x82rdb/slab-test";
     let raw = b"identical content before any KV publication";
     let cid = ContentId::from_bytes(raw);
-    let operation = Acquisition::operation_id(2, [7; 28]);
-    let pending = Acquisition::new(operation, 0, key, raw);
-    let prepared = Acquisition {
-        ordinal: 1,
-        ..pending
-    };
-    let committed = Acquisition {
-        ordinal: 2,
-        ..pending
-    };
-    let first = pair.primary().slab_acquisition_runtime(pending)?;
-    let old = first.quorum().unwrap().term();
-    assert!(
-        pair.follower()
-            .slab_acquisition_runtime(pending)?
-            .prepare_acquisition(old, pending)
-            .is_err()
-    );
-    assert!(
-        first
-            .prepare_acquisition(AuthorityTerm(old.0 + 1), pending)
-            .is_err()
-    );
-    let before = first.last_order();
-    let seed = pair.primary().slab_fabric().put(raw)?;
-    assert_eq!(first.last_order(), before);
-    assert_eq!(first.prepare_acquisition(old, prepared)?, State::Prepared);
-    let reject_other_lane = |pair: &K4ReplicatedAgentPair| -> Result<()> {
-        let other = pair.primary().slab_acquisition_runtime(Acquisition {
-            operation: Acquisition::operation_id(3, [7; 28]),
-            ..prepared
-        })?;
-        let term = other.quorum().unwrap().term();
-        let before = other.last_order();
-        for id in [
-            pending,
-            prepared,
-            Acquisition::new(prepared.operation, 1, b"different", b"different"),
-        ] {
-            assert!(matches!(
-                other.prepare_acquisition(term, id),
-                Err(model::Error::Conflict(_))
-            ));
-        }
-        assert_eq!(other.last_order(), before);
-        Ok(())
-    };
-    reject_other_lane(&pair)?;
-    // Drop the acquisition replies before publishing anything. Two
-    // concurrent deliveries must have the same one durable effect.
-    std::thread::scope(|scope| {
-        let a = scope.spawn(|| first.acquire_slab(old, pending, raw));
-        let b = scope.spawn(|| first.acquire_slab(old, pending, raw));
-        assert_eq!(a.join().unwrap().unwrap(), seed);
-        assert_eq!(b.join().unwrap().unwrap(), seed);
-    });
-    assert!(
-        first
-            .acquire_slab(
-                old,
-                Acquisition::new(operation, 0, key, b"conflict"),
-                b"conflict"
-            )
-            .is_err()
-    );
-    assert!(
-        first
-            .prepare_acquisition(old, Acquisition::new(operation, 0, b"wrong", raw))
-            .is_err()
-    );
-    assert_eq!(first.acquire_slab(old, committed, raw)?, seed);
-    let encoded = seed.encode()?;
-    let publication = [Op::AssertAbsent(key), Op::Put(key, &encoded)];
-    first.publish_acquisition(old, committed, &publication)?;
-    assert!(
-        first
-            .publish_acquisition(old, pending, &publication)
-            .is_err()
-    );
-    assert_eq!(
-        first.acquisition_state(old, pending)?,
-        Some(State::Acquired(seed))
-    );
-    drop(first);
-    counts(&pair, cid, 3, 2);
-
-    pair.restart(true)?;
-    reject_other_lane(&pair)?;
-    let promoted = pair.primary().slab_acquisition_runtime(pending)?;
-    let term = promoted.quorum().unwrap().term();
-    assert!(promoted.abandon_acquisition(old, pending).is_err());
-    assert_eq!(
-        promoted.acquisition_state(term, prepared)?,
-        Some(State::Prepared)
-    );
-    assert_eq!(
-        promoted.acquisition_state(term, pending)?,
-        Some(State::Acquired(seed))
-    );
-    assert_eq!(promoted.acquire_slab(term, pending, raw)?, seed);
-    assert_eq!(
-        pair.primary()
-            .slab_fabric()
-            .get_extent_bypass_cache(&seed)?
-            .as_ref(),
-        raw
-    );
-    promoted.publish_acquisition(term, committed, &publication)?;
-    assert!(promoted.abandon_acquisition(term, committed).is_err());
-    counts(&pair, cid, 2, 3);
-    promoted.abandon_acquisition(term, prepared)?;
-    promoted.abandon_acquisition(term, pending)?;
-    assert!(
-        promoted
-            .publish_acquisition(term, pending, &[Op::Put(key, &encoded)])
-            .is_err()
-    );
-    assert!(promoted.acquire_slab(term, prepared, raw).is_err());
-    drop(promoted);
-    pair.restart(true)?;
-    let runtime = pair.primary().slab_acquisition_runtime(pending)?;
-    let term = runtime.quorum().unwrap().term();
-    runtime.abandon_acquisition(term, pending)?;
-    assert_eq!(
-        runtime.acquisition_state(term, prepared)?,
-        Some(State::Abandoned(None))
-    );
-    for node in [pair.primary(), pair.follower()] {
-        assert_eq!(
-            node.slab_fabric().release_acquisition(AcquisitionRelease {
-                extent: AcquiredExtent {
-                    id: prepared,
-                    ptr: seed
-                },
-                item: [16; 32]
-            })?,
-            PinSettlement::ProvenAbsent
-        );
+    let route = Acquisition::new(Acquisition::operation_id(2, [7; 28]), 0, key, raw);
+    let other = b"\x82rdb/churn";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let pair = K4ReplicatedAgentPair::start_in(dir.as_ref(), "slab-receipt", 83, false)?;
+        let lane = pair.primary().slab_acquisition_runtime(route)?;
+        let term = lane.authority()?.1;
+        let follower = pair.follower().slab_acquisition_runtime(route)?;
+        assert!(follower.issue(term).is_err());
+        assert!(lane.issue(term + 1).is_err());
+        let issue = || lane.issue(term);
+        let group = || lane.clone().table_acquisitions().map(Option::unwrap);
+        let mut slow = group()?;
+        slow.put(raw)?;
+        let held = (0..63).map(|_| issue()).collect::<Result<Vec<_>>>()?;
+        assert!(matches!(issue(), Err(model::Error::Conflict(_))));
+        drop((held, slow));
+        let op = issue()?;
+        let id = Acquisition::new(*op, 0, key, raw);
+        let ptr = lane.acquire(term, id, raw)?;
+        assert_eq!(lane.acquire(term, id, raw)?, ptr);
+        let wrong = Acquisition::new(*op, 0, b"wrong", raw);
+        assert!(lane.acquire(term, wrong, raw).is_err());
+        let mut foreign = id;
+        foreign.operation[3] = 1;
+        assert!(lane.acquire(term, foreign, raw).is_err());
+        assert!(pair.primary().slab_fabric().release_batch(&[ptr]).is_err());
+        let encoded = ptr.encode()?;
+        let publish = [Op::AssertAbsent(key), Op::Put(key, &encoded)];
+        let live = [AcquiredExtent { id, ptr }];
+        let edits = encode_tkv1_ops([Op::Put(other, &encoded)], 0)?;
+        let batch = || TableBatch::Owner(&edits);
+        let store = lane.pool().raw_store();
+        let floor = store.get(FLOOR)?.unwrap();
         assert!(
-            node.slab_fabric()
-                .apply_acquisition(prepared.token(), seed)
+            lane.commit_table_kv_batch(0, encode_tkv1_ops([Op::Delete(FLOOR)], 0)?.into())
+                .is_err()
+        );
+        {
+            let journal = Journal {
+                store: store.as_ref(),
+                durability: lane.as_ref(),
+                slab: pair.primary().slab_fabric(),
+                scope: 0,
+            };
+            let mut manifest = journal.begin(key)?;
+            manifest.put(&journal, raw)?;
+            let mut table = group()?;
+            table.put(raw)?;
+            let stale = issue()?;
+            let extent = AcquiredExtent {
+                id: Acquisition::new(*stale, 0, key, raw),
+                ptr,
+            };
+            lane.acquire(term, extent.id, raw)?;
+            let set = |op| {
+                lane.read_fence()?;
+                for s in [&store, &follower.pool().raw_store()] {
+                    s.commit_kv_ops(&[op], volume::DEFAULT_KV_COMMIT_TIMEOUT)?;
+                }
+                Ok::<_, model::Error>(())
+            };
+            set(volume::KvOp::Delete(FLOOR))?;
+            assert!(
+                lane.commit_references(term, &[extent], &[], &publish)
+                    .is_err()
+            );
+            assert!(table.publish(0, batch(), None, &mut [])?.is_none());
+            assert!(manifest.put(&journal, raw).is_err());
+            assert!(manifest.publish(&journal, &publish).is_err());
+            set(volume::KvOp::Put(FLOOR, &floor))?;
+            manifest.abandon(&journal)?;
+        }
+        group()?.put(raw)?;
+        let mut deadline = group()?;
+        deadline.put(raw)?;
+        deadline.truncate(0);
+        deadline.put(raw)?;
+        let (fresh, p) = deadline.references()[0];
+        deadline.retire(&[(fresh.token(), p)])?;
+        let limit = model::KvCommitDeadline {
+            operation: model::OperationId(91),
+            before_ms: u64::MAX,
+        };
+        let applied = deadline.publish(0, batch(), Some(limit), &mut [])?;
+        assert!(applied.is_some());
+        lane.authority()?;
+        (0..58).try_for_each(|_| issue().map(drop))?;
+        assert!(issue().is_err());
+        lane.commit_references(term, &live, &[], &publish)?;
+        assert!(
+            lane.acquire(term, Acquisition { ordinal: 1, ..id }, raw)
+                .is_err()
+        );
+
+        for _ in 0..64 {
+            let op = issue()?;
+            let mut refs = Vec::new();
+            for n in 0..2 {
+                let id = Acquisition::new(*op, n, other, raw);
+                refs.push(AcquiredExtent {
+                    id,
+                    ptr: lane.acquire(term, id, raw)?,
+                });
+            }
+            lane.commit_references(term, &refs, &[], &[Op::Put(other, &encoded)])?;
+            let releases = refs
+                .iter()
+                .map(|e| row::release(e.id, e.ptr))
+                .collect::<Vec<_>>();
+            lane.commit_references(term, &[], &releases, &[Op::Delete(other)])?;
+        }
+        issue()?;
+        assert_eq!(rows(&store)?.entries.len(), 65);
+        std::process::exit(73);
+    }
+    let root = tempfile::tempdir()?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .arg("replicated_slab_acquisition_crash_boundaries")
+        .env(CHILD, root.path())
+        .env("TMPDIR", root.path())
+        .status()?;
+    assert_eq!(status.code(), Some(73));
+    let mut pair = K4ReplicatedAgentPair::start_in(root.path(), "slab-receipt", 83, true)?;
+    let lane = pair.primary().slab_acquisition_runtime(route)?;
+    let left = rows(&lane.pool().raw_store())?;
+    assert_eq!(left.entries.len(), 1);
+    let (k, v) = &left.entries[0];
+    let id = acquisition::Receipt::decode(k, v)?.0;
+    let term = lane.authority()?.1;
+    let ptr = lane.acquire(term, id, raw)?;
+    let encoded = ptr.encode()?;
+    let publish = [Op::AssertAbsent(key), Op::Put(key, &encoded)];
+    lane.commit_references(term, &[AcquiredExtent { id, ptr }], &[], &publish)?;
+    counts(&pair, cid, 1, 1);
+    drop((left, lane));
+    let fresh = tempfile::tempdir()?;
+    pair.replace_follower(3, fresh.path())?;
+    pair.restart(true)?;
+    let lane = pair.primary().slab_acquisition_runtime(route)?;
+    let term = lane.authority()?.1;
+    let slab = pair.primary().slab_fabric();
+    assert_eq!(slab.get_extent_bypass_cache(&ptr)?.as_ref(), raw);
+    let release = [row::release(id, ptr)];
+    let delete = [
+        Op::AssertEq(key, &encoded),
+        Op::Delete(key),
+        Op::Put(other, b"kept"),
+    ];
+    lane.commit_references(term, &[], &release, &delete)?;
+    drop(lane);
+    pair.restart(true)?;
+    let lane = pair.primary().slab_acquisition_runtime(route)?;
+    let term = lane.authority()?.1;
+    lane.commit_references(term, &[], &release, &delete)?;
+    assert!(lane.acquire(term, id, raw).is_err());
+    for edit in [Op::Put(key, b"new"), Op::Delete(other)] {
+        assert!(
+            lane.commit_references(term, &[], &release, &[edit])
                 .is_err()
         );
     }
-    counts(&pair, cid, 2, 1);
-    assert_eq!(
-        pair.primary()
-            .slab_fabric()
-            .get_extent_bypass_cache(&seed)?
-            .as_ref(),
-        raw
-    );
-    let delete = encode_tkv1_ops([Op::AssertEq(key, &encoded), Op::Delete(key)], 128)?;
-    assert!(runtime.commit_table_kv_batch_conditional(0, delete.into())?);
-    runtime.read_fence()?;
-    drop(runtime);
-    for node in [pair.primary(), pair.follower()] {
-        node.slab_fabric().release(&seed)?;
-    }
-    pair.primary().slab_fabric().release(&seed)?;
     counts(&pair, cid, 0, 0);
+    drop(lane);
     pair.shutdown()
 }
 
@@ -279,6 +275,9 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
         .unwrap();
     tx.rollback_to_savepoint(id, "first").unwrap();
     let seq = commit(id);
+    for _ in 0..64 {
+        lane.issue(lane.authority()?.1)?;
+    }
     lane.read_fence()?;
     counts(&pair, cid, 2, 2);
     let row = store.snapshot()?.get(&key)?.unwrap();
@@ -322,10 +321,16 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
     let moved = commit(id);
     lane.read_fence()?;
     counts(&pair, cid, 2, 2);
-    let pending = lane.acquire(lane.authority()?.1, route, &raw)?;
+    let term = lane.authority()?.1;
+    let pending_op = lane.issue(term)?;
+    let route = Acquisition {
+        operation: *pending_op,
+        ..route
+    };
+    let pending = lane.acquire(term, route, &raw)?;
     assert_eq!(pending, refs[0].ptr);
     lane.read_fence()?;
-    counts(&pair, cid, 3, 3);
+    counts(&pair, cid, 3, 2);
     let (hk, gk) = contracts::branch_cow::branch_hist_pair_keys(&key, moved)?;
     drop(store);
     drop(lane);
@@ -346,26 +351,10 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
         tuple::decode_tuple(bytes, &types, &[], pair.primary().slab_fabric())?,
         values
     );
-    use contracts::slab::release_intent::{
-        build_acquisition_intent, decode_acquisition_intent, decode_release_intent_items,
-    };
-    let (intent, value) = build_acquisition_intent(b"history", &hk, [9; 16], &refs)?;
-    let releases = decode_acquisition_intent(&intent, &value)?;
-    assert!(decode_release_intent_items(&intent, &value).is_err());
-    assert_ne!(releases[0].item, releases[0].extent.id.token());
-    model::binary::contract::assert_codec_contract(
-        &releases,
-        |items| {
-            Ok(build_acquisition_intent(
-                b"history",
-                &hk,
-                [9; 16],
-                &items.iter().map(|r| r.extent).collect::<Vec<_>>(),
-            )?
-            .1)
-        },
-        |bytes| decode_acquisition_intent(&intent, bytes),
-    );
+    let releases: Vec<_> = refs
+        .iter()
+        .map(|&extent| contracts::slab::acquisition::AcquisitionRelease::new(extent, [9; 16]))
+        .collect();
     let ops = [
         Op::AssertEq(&hk, &history),
         Op::Delete(&hk),
@@ -375,10 +364,6 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
     unknown[1].extent.id.ordinal = 99;
     let term = lane.authority()?.1;
     lane.read_fence()?;
-    assert_eq!(
-        lane.acquisition_state(AuthorityTerm(term), route)?,
-        Some(State::Abandoned(Some(pending)))
-    );
     assert!(lane.acquire(term, route, &raw).is_err());
     assert!(lane.commit_references(term, &[], &unknown, &ops).is_err());
     assert!(store.snapshot()?.get(&hk)?.is_some());
@@ -395,21 +380,13 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
     let lane = pair.primary().slab_acquisition_runtime(route)?;
     lane.commit_references(lane.authority()?.1, &[], &releases, &ops)?;
     counts(&pair, cid, 0, 0);
+    let mut swapped = releases.clone();
+    swapped[0].item = releases[1].item;
+    assert!(
+        lane.commit_references(lane.authority()?.1, &[], &swapped, &ops)
+            .is_err()
+    );
     for node in [pair.primary(), pair.follower()] {
-        for (original, other) in [(releases[0], releases[1]), (releases[1], releases[0])] {
-            assert!(matches!(
-                node.slab_fabric().release_acquisition(AcquisitionRelease {
-                    item: other.item,
-                    ..original
-                }),
-                Err(model::Error::Conflict(_))
-            ));
-            assert_eq!(
-                node.slab_fabric().release_acquisition(original)?,
-                PinSettlement::AlreadyReleased
-            );
-            counts(&pair, cid, 0, 0);
-        }
         let lane = node.slab_acquisition_runtime(route)?;
         let snap = lane.pool().raw_store().snapshot()?;
         for k in [&key, &copy_key, &hk, &gk] {
@@ -430,110 +407,35 @@ mod row_retirement;
 
 mod vector_takeover {
     use super::*;
-    use contracts::{
-        slab::{
-            ExtentPtr,
-            acquisition::{Receipt, ledger_key},
-            publication::{Decision, Epoch},
-        },
-        storage::{KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
-    };
-    use rdb::{RdbStoreRouter, vector_idx::VectorIndexRegistry};
-    use std::sync::{Arc, OnceLock};
-
-    struct Router {
-        store: Arc<volume::Store>,
-        lane: Arc<dyn KvDurabilityPort>,
-        lose_reply: Option<bool>,
-        acquired: OnceLock<ExtentPtr>,
-    }
-
-    impl KvDurabilityPort for Router {
-        fn acquisition_epoch(&self) -> Result<Epoch> {
-            self.lane.acquisition_epoch()
-        }
-        fn approve_acquisition(&self, d: &Decision<'_>) -> Result<u64> {
-            if d.publishing() && self.lose_reply == Some(false) {
-                return Err(model::Error::outcome_unknown("before publication"));
-            }
-            let generation = self.lane.approve_acquisition(d)?;
-            if d.publishing() && self.lose_reply == Some(true) {
-                return Err(model::Error::outcome_unknown("after publication"));
-            }
-            for op in decode_tkv1_ops(&d.encoded()?, &Tkv1Limits::default(), |_| true)? {
-                if let Op::Put(k, v) = op
-                    && ledger_key(k)
-                    && let Receipt(_, State::Acquired(ptr)) = Receipt::decode(k, v)?
-                {
-                    let _ = self.acquired.set(ptr);
-                }
-            }
-            Ok(generation)
-        }
-        fn before_write(&self, scope: u64) -> Result<()> {
-            self.lane.before_write(scope)
-        }
-        fn commit_kv_ops(&self, scope: u64, bytes: &[u8]) -> Result<bool> {
-            self.lane.commit_kv_ops(scope, bytes)
-        }
-    }
-
-    struct Route(Arc<Router>);
-    impl RdbStoreRouter for Route {
-        fn store_for_shard(&self, _: &[u8]) -> Result<Arc<volume::Store>> {
-            Ok(self.0.store.clone())
-        }
-        fn durability_for_store(&self, _: &volume::Store) -> Result<Arc<dyn KvDurabilityPort>> {
-            Ok(self.0.clone())
-        }
-    }
-
-    fn registry(
-        pair: &K4ReplicatedAgentPair,
-        fault: Option<bool>,
-    ) -> (VectorIndexRegistry, Arc<Router>) {
-        let shard = pair.primary().microstore_router().shard_by_id(2).unwrap();
-        let (store, lane) = shard.engine_composition_store();
-        let router = Arc::new(Router {
-            store,
-            lane,
-            lose_reply: fault,
-            acquired: OnceLock::new(),
-        });
-        (
-            VectorIndexRegistry::with_router(Arc::new(Route(router.clone()))),
-            router,
-        )
-    }
-
-    fn fence(pair: &K4ReplicatedAgentPair) -> Result<()> {
-        pair.primary()
-            .microstore_router()
-            .shard_by_id(2)
-            .unwrap()
-            .runtime()
-            .read_fence()
-    }
-
     #[test]
     fn changed_and_shorter_retries_fence_the_entire_pending_publication() -> Result<()> {
-        use contracts::slab::publication::Journal;
         let mut pair = K4ReplicatedAgentPair::start("vector-supersede", 87)?;
+        let lane = |p: &K4ReplicatedAgentPair| {
+            p.primary()
+                .microstore_router()
+                .shard_by_id(2)
+                .unwrap()
+                .runtime()
+                .clone()
+        };
+        let fence = |p: &K4ReplicatedAgentPair| lane(p).read_fence();
         let key = b"\x83rdb/vector-test";
         let raw = b"duplicate";
         let id = ContentId::from_bytes(raw);
         {
-            let (_, router) = registry(&pair, None);
+            let shard = pair.primary().microstore_router().shard_by_id(2).unwrap();
+            let (store, durability) = shard.engine_composition_store();
             let journal = Journal {
-                store: router.store.as_ref(),
-                durability: router.as_ref(),
+                store: store.as_ref(),
+                durability: durability.as_ref(),
                 slab: pair.primary().slab_fabric(),
                 scope: 0,
             };
             // Interrupt after a batched acquisition, before publication. A
             // retry must preserve both ordinals for the same physical extent.
             let chunks: [&[u8]; 3] = [raw, b"other", raw];
-            let batch = journal.begin(key)?.put_batch_for_owner(&journal, &chunks)?;
+            let mut writer = journal.begin(key)?;
+            let batch = writer.put_batch_for_owner(&journal, &chunks)?;
             assert_eq!(batch[0], batch[2]);
             assert_ne!(batch[0], batch[1]);
             assert_eq!(
@@ -571,17 +473,41 @@ mod vector_takeover {
         }
         pair.restart(true)?;
         {
-            let (_, router) = registry(&pair, None);
+            let shard = pair.primary().microstore_router().shard_by_id(2).unwrap();
+            let (store, durability) = shard.engine_composition_store();
             let journal = Journal {
-                store: router.store.as_ref(),
-                durability: router.as_ref(),
+                store: store.as_ref(),
+                durability: durability.as_ref(),
                 slab: pair.primary().slab_fabric(),
                 scope: 0,
             };
             fence(&pair)?;
             counts(&pair, ContentId::from_bytes(b"replacement"), 1, 1);
+            let mut resumed = journal.begin(key)?;
+            resumed.put_for_owner(&journal, b"replacement")?;
+            resumed.put_for_owner(&journal, b"suffix")?;
             journal.begin(key)?.abandon(&journal)?;
+            use contracts::slab::release_intent::{RDB_VECTOR_PREFIX, build_release_intent_entry};
+            let mut old = journal.begin(key)?;
+            let ptr = old.put_for_owner(&journal, raw)?;
+            old.publish(&journal, &[Op::Put(key, &ptr.encode()?)])?;
+            let (suffix, value) =
+                build_release_intent_entry(b"rdb-vector-directory", key, &[ptr])?.unwrap();
+            let intent = [
+                RDB_VECTOR_PREFIX,
+                &[0; 8],
+                b"r",
+                &suffix,
+                &old.first_token()?,
+            ]
+            .concat();
+            let ops = [Op::Delete(key), Op::Put(&intent, &value)];
+            lane(&pair).commit_table_kv_batch(0, encode_tkv1_ops(ops, 0)?.into())?;
+            journal.retire_intent(&intent, &value)?;
         }
+        let fresh = tempfile::tempdir()?;
+        pair.replace_follower(3, fresh.path())?;
+        counts(&pair, id, 0, 0);
         fence(&pair)?;
         for node in [pair.primary(), pair.follower()] {
             super::super::replicated_pair::assert_zero_residual_storage(

@@ -152,7 +152,7 @@ pub(super) fn execute(
             }
             let id = bucket_dep()?;
             let (_, parent) = catalog.bound_parent(scope, intent, id)?;
-            let instance = parent.container.bucket_instance();
+            let instance = parent.container.bucket_instance()?;
             c.check_bucket_binding(instance)?;
             call.check_deadline()?;
             if receipt.incarnation.as_str() != id {
@@ -196,7 +196,7 @@ pub(super) fn execute(
         return Ok(recovered(
             id.0,
             revision,
-            bound.container.bucket_instance().owner_generation,
+            bound.container.bucket_instance()?.owner_generation,
         ));
     }
     if matches!(effect, Effect::InspectBucket) {

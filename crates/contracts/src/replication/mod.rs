@@ -13,18 +13,21 @@
 
 pub mod codec;
 mod erasure;
+mod membership;
+pub use membership::{Ballot, BallotReply, Configuration, Disks, ElectionReport, Member};
 mod quorum;
 mod reconcile;
 
 pub use erasure::{AutoSchemeResolution, ErasurePolicy, ErasureScheme, resolve_scheme};
 pub use quorum::{
-    FetchLogReply, FetchLogRequest, LogCursor, QuorumReplica, ReadFenceReply, ReadFenceRequest,
-    ReplicateReply, ReplicatedBatch, ReplicatedEntry, SHARD_ROUTE_HEADER_BYTES, decode_shard_route,
-    encode_shard_route, is_shard_route,
+    CheckpointPage, CheckpointRequest, Fetch, FetchLogReply, FetchLogRequest, LogCursor,
+    QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicateReply, ReplicatedBatch,
+    ReplicatedEntry, SHARD_ROUTE_HEADER_BYTES, decode_shard_route, encode_shard_route,
+    is_shard_route,
 };
 pub use reconcile::{
-    AutoSealStats, BrakeReason, OrphanShardGcStats, PeerStatus, ReconcilePolicy, ReconcileReport,
-    ReplicaRole, ReplicationStatus, StripeHealth,
+    AutoSealStats, BrakeReason, PeerStatus, ReconcilePolicy, ReconcileReport, ReplicaRole,
+    ReplicationStatus, StripeHealth,
 };
 
 pub use crate::shared_ids::ReplicaGroupId;
@@ -51,8 +54,7 @@ pub const MAX_FETCH_LOG_ENTRIES: usize = 64;
 /// Maximum aggregate payload bytes returned in one `FetchLog` response.
 pub const MAX_FETCH_LOG_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum total shards (`data + parity`) in one Tier 2 erasure stripe.
-pub const MAX_SHARDS_PER_STRIPE: usize = 32;
+pub use crate::slab::MAX_SHARDS_PER_STRIPE;
 
 /// Maximum logical byte length of one sealed immutable Tier 2 segment (64 MiB).
 pub const MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;

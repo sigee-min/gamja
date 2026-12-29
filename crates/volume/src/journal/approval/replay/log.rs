@@ -162,6 +162,7 @@ impl ApprovalJournal {
         }
         let visible = self.visible_sequences();
         let mut projected = before;
+        let mut replay_membership = None;
         // A read cursor can also come from an archive or predecessor lookup. Only
         // skip the cut if it exactly represents both currently visible lane ends.
         let hint = positions
@@ -190,7 +191,41 @@ impl ApprovalJournal {
                 drop(scan.take());
                 let order = decision.order;
                 if !decision.is_barrier() {
-                    self.project_with_pages(lane, record, || project(payload, record, decision))?;
+                    self.project_with_pages(lane, record, || {
+                        let Some(raw) = decision.configuration()? else {
+                            return project(payload, record, decision);
+                        };
+                        use contracts::replication::Configuration;
+                        let next = Configuration::decode(raw)?;
+                        if next.order != order {
+                            return Err(Error::corruption("membership order mismatch"));
+                        }
+                        let read = || {
+                            self.store()
+                                .get(Configuration::KEY)?
+                                .ok_or_else(|| Error::corruption("missing initial membership"))
+                        };
+                        let current = Configuration::decode(&read()?)?;
+                        // A row ahead of the checkpoint must match its exact decision in this prefix.
+                        if current.order > order && current.order <= target {
+                            replay_membership = Some(current.order);
+                            return Ok(());
+                        }
+                        if current == next {
+                            replay_membership = None;
+                        }
+
+                        project(payload, record, decision)?;
+                        if read()?.as_ref() != raw {
+                            return Err(Error::corruption(
+                                "membership projection did not install the decision",
+                            ));
+                        }
+                        Ok(())
+                    })?;
+                }
+                if replay_membership.is_some_and(|at| at <= order) {
+                    return Err(Error::corruption("membership differs from its decision"));
                 }
                 // A later decision in this committed batch may depend on the
                 // preceding prefix being checkpointable (e.g. a branch cut).
@@ -201,7 +236,7 @@ impl ApprovalJournal {
             },
         );
         let (_, order, term, lanes) = result.map_err(|error| {
-            if projected == before {
+            if projected == before && !matches!(error, Error::Corruption(_)) {
                 return error;
             }
             self.fence_with("project_log", &error);

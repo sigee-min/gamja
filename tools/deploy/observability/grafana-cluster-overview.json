@@ -1017,18 +1017,9 @@
           "expr": "rate(gamja_gc_reclaimed_bytes_total{instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "gc_reclaimed {{instance}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "rate(gamja_ec_orphan_reclaimed_bytes_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "ec_orphan_reclaimed {{instance}}",
-          "refId": "B"
         }
       ],
-      "title": "GC & EC Orphan Reclamation Rate",
+      "title": "GC Reclamation Rate",
       "type": "timeseries"
     },
     {

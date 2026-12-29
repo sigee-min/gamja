@@ -145,6 +145,7 @@ pub fn is_internal_branch_key(key: &[u8]) -> bool {
         || key.starts_with(MERGE_PROGRESS)
         || HISTORY_FLOORS.contains(&key)
         || key == MAIN_LAST_GEN
+        || key == contracts::branch_cow::pins::LAST_MADE
 }
 
 /// Encode shard snapshot anchor key: `\x82branch_anchor/<stack_id>`.

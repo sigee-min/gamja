@@ -1121,7 +1121,7 @@ pub(crate) fn boot_replicated_agents(
         let role = if i == 0 { "primary" } else { "follower" };
         let p = dir.join(format!("{nid}.toml"));
         fs::write(&p, format!(
-            "node_id=\"{nid}\"\nrack=\"rack-{}\"\ndevices=[{:?}]\nrpc_bind=\"{}\"\nmetrics_bind=\"{}\"\nheartbeat_interval_ms=250\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=false\n[gc]\ninterval_secs=0\n[ec]\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\ncatchup_directory={:?}\nrpc_timeout_ms=1500\n{peers}",
+            "node_id=\"{nid}\"\nrack=\"rack-{}\"\ndevices=[{:?}]\nrpc_bind=\"{}\"\nmetrics_bind=\"{}\"\nheartbeat_interval_ms=250\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=false\n[gc]\ninterval_secs=0\n[ec]\nauto_seal_interval_secs=0\nreclaim_interval_secs=86400\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\ncatchup_directory={:?}\nrpc_timeout_ms=1500\n{peers}",
             i + 1, img.to_str().unwrap(), addrs[i], metrics[i], rids[i].to_hex(), grp.to_hex(),
             ndir.join("catchup").to_str().unwrap(),
         )).unwrap();
@@ -1137,11 +1137,14 @@ pub(crate) fn boot_replicated_agents(
         issue_token_rpc(cc, PeerRole::Agent, "agent-2"),
         issue_token_rpc(cc, PeerRole::Agent, "agent-3"),
     ];
-    let (a2, a3, a1) = (
-        spawn_repl_agent(1, &rcfg, ctrl_o, Some(&toks[1]), metrics[1], logs),
-        spawn_repl_agent(2, &rcfg, ctrl_o, Some(&toks[2]), metrics[2], logs),
-        spawn_repl_agent(0, &rcfg, ctrl_o, Some(&toks[0]), metrics[0], logs),
-    );
+    // No member is ready before the group elects a leader: start them together.
+    let [a1, a2, a3] = thread::scope(|scope| {
+        let (rcfg, toks) = (&rcfg, &toks);
+        let start = |i: usize| {
+            scope.spawn(move || spawn_repl_agent(i, rcfg, ctrl_o, Some(&toks[i]), metrics[i], logs))
+        };
+        [0, 1, 2].map(start).map(|agent| agent.join().unwrap())
+    });
     wait_until(15, "3 repl agents", || {
         let s = cc.cluster_snapshot().ok()?;
         (s.agents.len() == 3
@@ -1230,7 +1233,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let img = dir.path().join("agent1.img");
         create_pool_image(&img);
         let agent = spawn_svc(SiblingBin::Agent, "agent", &["serve"], &format!(
-            "GAMJA_NODE_ID=agent-1\nGAMJA_RACK=rack-a\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_HEARTBEAT_INTERVAL_MS=300\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_CREATE=true\nGAMJA_NFS_ROOT_MODE=777\n{}",
+            "GAMJA_NODE_ID=agent-1\nGAMJA_RACK=rack-a\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_HEARTBEAT_INTERVAL_MS=300\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_ROOT_TENANT=root\nGAMJA_NFS_CREATE=true\nGAMJA_NFS_ROOT_MODE=777\n{}",
             img.display(), a[2], a[3], cauth(&co, &t_ag, &dir.path().join("pki-ag"))
         ), a[3], &logs);
         wait_until(15, "agent-1 status", || {
@@ -1239,7 +1242,6 @@ fn msa_auto_join_token_mtls_bootstrap() {
         });
         assert!(matches!(ControllerClient::enroll_with_token(std::slice::from_ref(&co), &JoinToken::parse(&t_ag).unwrap(), "rogue", vec![], vec!["127.0.0.1".into()]), Err(model::Error::Unauthorized) | Err(model::Error::Conflict(_))));
 
-        let nfsp = spawn_nfs(a[6], a[7], &cauth(&co, &t_nfs, &dir.path().join("pki-nfs")), &logs);
         let idp = MockOidcIdp::builder()
             .ed25519([0x42; 32], "msa-e2e-kid")
             .audience("gamja-registry")
@@ -1261,6 +1263,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
             let r = http.send(HttpRequest::put(format!("{con_o}{path}")).header("origin", &con_o).unwrap().header("cookie", &cc).unwrap().header("x-csrf-token", &ccs).unwrap().header("content-type", "application/json").unwrap().body(serde_json::to_vec(&body).unwrap())).await.unwrap();
             assert_eq!(r.status, 200, "authz setup {path} failed: {}", r.text().unwrap_or_default());
         }
+        let nfsp = spawn_nfs(a[6], a[7], &cauth(&co, &t_nfs, &dir.path().join("pki-nfs")), &logs);
         // #647: SSE-KMS over the production `gw-s3 -> gamja-id` cluster mTLS hop. `gamja-id`
         // auto-unseals, the KMS principal owns `alias/gamja/s3` in its namespace, and `gw-s3`
         // wraps/unwraps every object DEK through that key with its `GatewayS3` leaf.
@@ -1608,7 +1611,7 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let (_, edge_cert, edge_key) = issue_dir(15, "tls-edge", pki::PeerRole::Edge, "direct-edge");
 
         let mut agent = spawn_svc(SiblingBin::Agent, "agent", &["serve"], &format!(
-            "GAMJA_NODE_ID=direct-agent-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TLS_DIR={}\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_CREATE=true\nGAMJA_NFS_ROOT_MODE=777",
+            "GAMJA_NODE_ID=direct-agent-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TLS_DIR={}\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_ROOT_TENANT=root\nGAMJA_NFS_CREATE=true\nGAMJA_NFS_ROOT_MODE=777",
             img.display(), a[0], a[1], agent_tls.display()
         ), a[1], &logs);
         let (pid0, ag_cli) = (
@@ -1620,7 +1623,6 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let da_s3 = dauth(a[0], &s3_tls);
         let da_nfs = dauth(a[0], &nfs_tls);
         let da_con = dauth(a[0], &con_tls);
-        let nfsp = spawn_nfs(a[4], a[5], &da_nfs, &logs);
         let mut conp = spawn_console(SiblingBin::ConsoleAdmin, "v1", a[6], a[7], &da_con, &logs);
         let mut s3p = spawn_s3("v1", a[2], a[3], &da_s3, &logs);
         let edge = EdgePeerClient::from_pem(&edge_cert, &edge_key, &ca_pem, HttpClientConfig { pool_max_idle_per_host: 0, ..Default::default() });
@@ -1628,6 +1630,12 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let con_o = EdgePeerClient::origin(a[6]);
 
         let (ck, csrf) = login_admin(&http, &con_o).await;
+        let response = http.send(HttpRequest::put(format!("{con_o}/auth/v1/authz/namespaces/root"))
+            .header("origin", &con_o).unwrap().header("cookie", &ck).unwrap()
+            .header("x-csrf-token", &csrf).unwrap().header("content-type", "application/json").unwrap()
+            .body(b"{}".to_vec())).await.unwrap();
+        assert_eq!(response.status, 200);
+        let nfsp = spawn_nfs(a[4], a[5], &da_nfs, &logs);
         let (s3_ak, s3_sk) = create_sa(&http, &con_o, &ck, &csrf, "direct-s3", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#).await;
         assert_eq!(s3(&edge, a[2], &s3_ak, &s3_sk, "PUT", "/photos", b"").await.0, 200);
         assert_eq!(s3(&edge, a[2], &s3_ak, &s3_sk, "PUT", "/photos/d.txt", b"direct-s3").await.0, 200);
@@ -1773,7 +1781,7 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         let snap: Value = http.send(HttpRequest::get(format!("{con_o}/console/api/cluster/snapshot")).header("cookie", &ck).unwrap()).await.unwrap().json().unwrap();
         assert!(snap["mode"] == "cluster" && snap["agents"].as_array().unwrap().len() == 3 && snap["replica_groups"][0]["quorum_size"] == 2);
         let a1t = snap["agents"].as_array().unwrap().iter().find(|x| x["node_id"] == "agent-1").unwrap();
-        assert!(matches!(a1t["disk"]["gc_adaptive_threshold_percent"].as_u64(), Some(50 | 70 | 85)) && a1t["replication"]["auto_seal"]["sealed_segments_total"].is_u64() && a1t["replication"]["orphan_gc"]["pending_deletes"].is_u64());
+        assert!(matches!(a1t["disk"]["gc_adaptive_threshold_percent"].as_u64(), Some(50 | 70 | 85)) && a1t["replication"]["auto_seal"]["sealed_segments_total"].is_u64() && a1t["replication"]["left_behind_shards"].is_u64());
         assert_eq!(http.send(HttpRequest::post(format!("{con_o}/console/api/admin/ops/preview")).header("origin", &con_o).unwrap().header("cookie", &ck).unwrap().header("x-csrf-token", "bad").unwrap().header("content-type", "application/json").unwrap().body(r#"{"op":{"action":"gc_trigger","target_node_id":"agent-1","dry_run":true}}"#)).await.unwrap().status, 401);
         for op in [
             json!({"action":"gc_trigger","target_node_id":"agent-1","dry_run":true}),
@@ -1837,7 +1845,8 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         assert_eq!(ost.role, ReplicaRole::Follower);
         assert!(ost.last_term >= pterm);
         assert!(ost.applied_order >= committed_before_rejoin, "follower at {}, committed before rejoin {committed_before_rejoin}", ost.applied_order);
-        let rc = ReplicationClient::with_tls(rids[nidx], ClientConfig::mtls(ag_a[nidx]), &ca, &cert, &key).unwrap();
+        let (_, node_cert, node_key) = read_pki_bundle(&rcfg.pkis[0]);
+        let rc = ReplicationClient::with_tls(rids[nidx], ClientConfig::mtls(ag_a[nidx]), &ca, &node_cert, &node_key).unwrap();
         assert_eq!(rc.read_fence(ReadFenceRequest { group: grp, term: AuthorityTerm(1), leader: rids[0], read_order: 0 }).unwrap(), ReadFenceReply::StaleTerm { current_term: pterm });
         let (sca, scert, skey) = read_pki_bundle(&dir.path().join("pki-s3"));
         assert!(ObjectClient::with_tls(ClientConfig::mtls(ag_a[0]), 1, &sca, &scert, &skey).unwrap().with_scope("user").unwrap().put_object_bytes(DatasetId(10), "stale", b"no", ObjectCondition::Any, &[]).is_err());
@@ -1862,9 +1871,9 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
             (vec!["gc", &snode], "direct agent mode requires"),
             (vec!["repl", "reconcile", &snode], "direct agent mode requires"),
             (vec!["repl", "step-down", &snode, &gh, "2"], "direct agent mode requires"),
-            (vec!["repl", "promote", &snode, &gh, "3", "9"], "direct agent mode requires"),
-            (vec!["repl", "force-recover", "--group", &gh, "--target", &sh, "--confirm-subquorum-recovery", "--agent", &saddr, "--pki-dir", ps], "command requires GAMJA_CONTROLLER"),
-            (vec!["repl", "force-recover", "--group", &gh, "--target", &sh, "--controller", &co, "--pki-dir", ps], "confirm-subquorum-recovery"),
+            (vec!["repl", "promote", &snode, &gh, "9"], "direct agent mode requires"),
+            (vec!["repl", "force-recover", "--group", &gh, "--target", &sh, "--confirm-recovery", "--agent", &saddr, "--pki-dir", ps], "command requires GAMJA_CONTROLLER"),
+            (vec!["repl", "force-recover", "--group", &gh, "--target", &sh, "--controller", &co, "--pki-dir", ps], "confirm-recovery"),
             (vec!["repl", "promote", "bad node!", "bad", "x", "y", "z", "--agent", &saddr, "--pki-dir", ps], "usage: gamja repl"),
             (vec!["repl", "step-down", &snode, &gh, "bad", "--agent", &saddr, "--pki-dir", ps], "invalid numeric argument"),
             (vec!["node", "bogus", &snode, "--agent", &saddr, "--pki-dir", ps], "node action must be"),
@@ -1876,9 +1885,9 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         }
         assert_eq!(cc.list_audit(&AuditListRequest { after_seq: 0, limit: 128 }).unwrap().head_seq, aud_before);
         let dead = format!("https://127.0.0.1:{}", reserve_loopback_addrs(1)[0].port());
-        assert!(!cli_raw(&["repl", "force-recover", "--group", &gh, "--target", &sh, "--confirm-subquorum-recovery", "--controller", &dead, "--agent", &saddr, "--pki-dir", ps]).status.success());
-        let rec: Value = serde_json::from_slice(&run_bin_ok(SiblingBin::Cli, &["repl", "force-recover", "--group", &gh, "--target", &sh, "--confirm-subquorum-recovery", "--reason", "e2e", "--controller", &co, "--pki-dir", ps], &[]).stdout).unwrap();
-        assert!(rec["ok"] == true && rec["group"]["sub_quorum_fail_closed"] == false && rec["group"]["leader_replica"] == sh);
+        assert!(!cli_raw(&["repl", "force-recover", "--group", &gh, "--target", &sh, "--confirm-recovery", "--controller", &dead, "--agent", &saddr, "--pki-dir", ps]).status.success());
+        assert!(!cli_raw(&["repl", "force-recover", "--group", &gh, "--target", &sh, "--confirm-recovery", "--reason", "e2e", "--controller", &co, "--pki-dir", ps]).status.success());
+        assert!(cc.cluster_snapshot().unwrap().replica_groups[0].sub_quorum_fail_closed);
         let dn: Value = serde_json::from_slice(&run_bin_ok(SiblingBin::Cli, &["node", "cordon", &snode, "maint", "--agent", &saddr, "--pki-dir", ps], &[]).stdout).unwrap();
         assert_eq!(dn, json!({"node_id": snode, "node_state": "cordoned"}));
         let cn: Value = serde_json::from_slice(&run_bin_ok(SiblingBin::Cli, &["node", "uncordon", &snode, "--controller", &co, "--pki-dir", ps], &[]).stdout).unwrap();
@@ -1890,7 +1899,7 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
             vec!["gc", wrong, "--dry-run"],
             vec!["repl", "reconcile", wrong],
             vec!["repl", "step-down", wrong, &bad_g, "2"],
-            vec!["repl", "promote", wrong, &bad_g, "3", "9"],
+            vec!["repl", "promote", wrong, &bad_g, "9"],
             vec!["repl", "status", wrong],
         ] {
             cmd.extend(["--agent", &saddr, "--pki-dir", ps]);
@@ -1899,13 +1908,13 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         }
         let st1 = ag_cli(ag_a[sidx]).status().unwrap();
         assert_eq!((st1.node_state, st1.disk.gc_runs_total), (st0.node_state, st0.disk.gc_runs_total));
-        for args in [vec!["repl", "status", &snode], vec!["gc", &snode, "--dry-run"], vec!["repl", "reconcile", &snode], vec!["repl", "status"]] {
+        for args in [vec!["repl", "status", &snode], vec!["gc", &snode, "--dry-run"], vec!["repl", "status"]] {
             let (mut d, mut c) = (args.clone(), args);
             d.extend(["--agent", &saddr, "--pki-dir", ps]);
             c.extend(["--controller", &co, "--pki-dir", ps]);
             assert!(run_bin_ok(SiblingBin::Cli, &d, &[]).status.success() && run_bin_ok(SiblingBin::Cli, &c, &[]).status.success());
         }
-        for args in [vec!["repl", "step-down", &snode, &bad_g, "2"], vec!["repl", "promote", &snode, &bad_g, "3", "9"]] {
+        for args in [vec!["repl", "step-down", &snode, &bad_g, "2"], vec!["repl", "promote", &snode, &bad_g, "9"]] {
             let (mut d, mut c) = (args.clone(), args);
             d.extend(["--agent", &saddr, "--pki-dir", ps]);
             c.extend(["--controller", &co, "--pki-dir", ps]);
@@ -1926,7 +1935,7 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         assert!(conc.into_iter().filter_map(|h| h.join().unwrap().then_some(())).count() >= 1);
         let af = cc.list_audit(&AuditListRequest { after_seq: 0, limit: 128 }).unwrap();
         verify_audit_chain(&af.entries, Some([0; 32])).unwrap();
-        assert!(af.entries.iter().any(|e| e.action == "force_recover_subquorum" && e.confirmation_digest.is_some()));
+        assert!(!af.entries.iter().any(|e| e.action == "force_recover"));
 
         conp.terminate_and_wait();
         s3p.terminate_and_wait();
@@ -1955,7 +1964,7 @@ fn msa_gateway_entrypoint_lifecycle() {
         "agent",
         &["serve"],
         &format!(
-            "GAMJA_NODE_ID=agent\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TLS_DIR={}\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_CREATE=true\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true",
+            "GAMJA_NODE_ID=agent\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TLS_DIR={}\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_ROOT_TENANT=root\nGAMJA_NFS_CREATE=true\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true",
             image.display(),
             ports[0],
             ports[1],

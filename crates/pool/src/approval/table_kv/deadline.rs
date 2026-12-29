@@ -52,22 +52,34 @@ pub(in crate::approval) fn has_deadline(encoded: &[u8]) -> bool {
 }
 
 pub(in crate::approval) fn decide_batch(
-    store: &Store,
-    coord: &replication::QuorumCoordinator,
+    runtime: &super::super::Runtime,
+    coord: Option<&replication::QuorumCoordinator>,
     survivors: &mut BatchItems<(usize, super::super::runtime::PreparedWrite)>,
 ) -> Result<()> {
+    let store = &runtime.bound.pool.store;
+    for (_, write) in survivors.iter() {
+        if let super::super::runtime::PreparedPayload::TableKv { checkpoint, .. } = write.payload {
+            checkpoint.materialize(runtime)?;
+        }
+    }
     let Some(last) = survivors
         .iter()
         .enumerate()
         .filter_map(|(i, (_, w))| {
-            let enc = w.encoded.as_slice();
-            (has_deadline(enc) && enc[Decision::HEADER_BYTES + STAMP] == UNDECIDED).then_some(i)
+            let mutation = descriptor(w.encoded.as_slice());
+            (mutation.starts_with(TKV1_MAGIC) && mutation[GUARD] == 0 && !is_intent(mutation))
+                .then_some(i)
         })
         .last()
     else {
         return Ok(());
     };
-    coord.read_fence(coord.committed_order())?;
+    if survivors.iter().any(|(_, w)| {
+        has_deadline(w.encoded.as_slice()) && !is_intent(descriptor(w.encoded.as_slice()))
+    }) {
+        let coord = coord.ok_or_else(|| Error::conflict("deadline without quorum"))?;
+        coord.read_fence(coord.committed_order())?;
+    }
     let snapshot = store.snapshot()?;
 
     // Admission scopes do not partition the keyspace. Simulate successful
@@ -97,6 +109,8 @@ pub(in crate::approval) fn decide_batch(
             super::approved_key
         };
         let Edits { guards, ops, .. } = decode_edits(decoder, 0, allowed)?;
+        let held = guards_hold(&snapshot, &prefix, &guards)?;
+        mutation[GUARD] = if held { 1 } else { 2 };
         let applied = if mutation.len() == GUARDED_BYTES {
             let (scope, deadline) = binding(mutation)?;
             let mut receipt = owner_receipt(scope, deadline, &guards, &ops);
@@ -106,14 +120,15 @@ pub(in crate::approval) fn decide_batch(
             if receipt.retained(&previous)?.is_some() {
                 // Projection skips this retry. Its original edits are already
                 // reflected in the snapshot and may have been overwritten.
+                mutation[GUARD] = UNDECIDED;
                 mutation[STAMP..].copy_from_slice(&previous[previous.len() - 9..]);
                 continue;
             }
-            let applied = receipt.decide(store, guards_hold(&snapshot, &prefix, &guards)?);
+            let applied = receipt.decide(store, held);
             mutation[STAMP..].copy_from_slice(receipt.stamp());
             applied
         } else {
-            guards_hold(&snapshot, &prefix, &guards)?
+            held
         };
         if applied && index < last {
             prefix.extend(ops.into_iter().map(|op| match op {
@@ -136,7 +151,7 @@ fn owner_receipt(
 ) -> DeadlineReceipt {
     let owner_guards = guards
         .iter()
-        .take_while(|g| !matches!(g,KvGuard::Equal(k,_) if acquisition::ledger_key(k) || acquisition::release_key(k)))
+        .take_while(|g| !matches!(g,KvGuard::Equal(k,_) if *k == acquisition::FLOOR || acquisition::ledger_key(k) || acquisition::release_key(k)))
         .count();
     let owner_ops = ops
         .iter()
@@ -147,6 +162,20 @@ fn owner_receipt(
 
 fn is_intent(mutation: &[u8]) -> bool {
     mutation.len() == GUARDED_BYTES && mutation[STAMP] == 0
+}
+
+/// Whether the sealed decision of an unbound mutation installs its edits. A
+/// refusal, an intent and a retry install nothing: the decision that applies
+/// the edits carries them again.
+pub(super) fn installs(mutation: &[u8]) -> Result<bool> {
+    if mutation.len() != GUARDED_BYTES {
+        return verdict(mutation);
+    }
+    if is_intent(mutation) || mutation[GUARD] == UNDECIDED {
+        return Ok(false);
+    }
+    let (scope, deadline) = binding(mutation)?;
+    DeadlineReceipt::new(scope, deadline, &[], &[]).restore(&mutation[STAMP..])
 }
 
 type Prefix<'a> = std::collections::HashMap<&'a [u8], Option<&'a [u8]>>;
@@ -187,6 +216,7 @@ pub(in crate::approval) fn commit_before(
         guards,
         ops,
         needs_cow: physical,
+        first_receipt,
         ..
     } = decode_edits(
         decoder,
@@ -203,7 +233,12 @@ pub(in crate::approval) fn commit_before(
         ));
     }
     if standalone {
-        return store.commit_kv_ops_before(scope, deadline, &guards, &ops, Duration::from_secs(10));
+        let applied =
+            store.commit_kv_ops_before(scope, deadline, &guards, &ops, Duration::from_secs(10))?;
+        if applied {
+            edits::project_receipts(store, Some(runtime.pool()), &ops, first_receipt, true)?;
+        }
+        return Ok(applied);
     }
     let receipt = owner_receipt(scope, deadline, &guards, &ops);
     drop((guards, ops, reservation));
@@ -238,6 +273,7 @@ pub(in crate::approval) fn commit_before(
 }
 
 pub(super) fn project(
+    slabs: ProjectionSlabs<'_>,
     store: &Store,
     decoder: Tkv1Decoder<'_>,
     observer: Option<&TableKvProjectObserver>,
@@ -250,14 +286,32 @@ pub(super) fn project(
         guards,
         mut ops,
         needs_cow: physical,
-        ..
+        checkpoint,
+        first_receipt,
     } = decode_edits(decoder, 2, acquisition::projection_key)?;
+    if let Some(runtime) = slabs.runtime {
+        checkpoint.materialize(runtime)?;
+    }
     if physical || ops.is_empty() {
         return Err(Error::corruption("invalid guarded edits"));
     }
     let mut receipt = owner_receipt(scope, deadline, &guards, &ops);
     let pending = receipt.clone();
     let stamp = &mutation[STAMP..];
+    if stamp != [0; 9] {
+        let value = store
+            .get(receipt.key())?
+            .ok_or_else(|| Error::corruption("missing deadline intent"))?;
+        if mutation[GUARD] == UNDECIDED {
+            if receipt.retained(&value)?.is_none() || !value.ends_with(stamp) {
+                return Err(Error::corruption("deadline retry disagrees with receipt"));
+            }
+        } else if receipt.retained(&value)?.is_some()
+            || store.snapshot()?.kv_guards_hold(&guards)? != verdict(mutation)?
+        {
+            return Err(Error::corruption("deadline guards disagree with decision"));
+        }
+    }
     let (predicate, apply) = if stamp == [0; 9] {
         (KvGuard::Absent(pending.key()), false)
     } else {
@@ -274,7 +328,16 @@ pub(super) fn project(
     ops.push(KvOp::Put(receipt.key(), receipt.value()));
     ops.push(KvOp::Put(&key, origin.value()));
     let generation =
-        store.commit_approved_projection(&[predicate], &ops, Duration::from_secs(10))?;
+        store.commit_approved_projection(&[predicate], &ops, Duration::from_secs(10), None)?;
+    if apply {
+        edits::project_receipts(
+            store,
+            slabs.pool,
+            &ops[..edits],
+            first_receipt,
+            generation.is_none(),
+        )?;
+    }
     if apply
         && generation.is_some()
         && let Some(observer) = observer

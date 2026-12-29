@@ -47,16 +47,36 @@ fn unified_retirement_fsm_reclaims_bucket_registry_and_share_to_exact_zero() -> 
     )?);
     let (owner, approval, catalog) = open_catalog(&img)?;
 
-    // 1. Bucket: create, put & delete object (leaving OP_COUNTERS/OPERATIONS/retired), delete, retire.
-    let bucket = catalog.create(Create {
-        kind: Kind::Bucket,
-        name: "alpha-bucket".into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    })?;
+    use contracts::{
+        ownership::{ClaimCatalog, Claims, Settlement},
+        table::PlatformTableClient,
+    };
+    let tables =
+        PlatformTableClient::from_unified(Arc::new(contracts_test_support::MemTable::new()));
+    let home = owner.id();
+    let issue = |kind, name: &str| {
+        let req = crate::replicated_pair::reserved(
+            &tables,
+            Create {
+                kind,
+                ..crate::test_support::outbox_fixture::create_bucket_req(name)
+            },
+        )?;
+        Claims::open(&tables)?.bind(&req, home)
+    };
+    let cancelled = issue(Kind::Bucket, "alpha-bucket")?;
+    let claims = Claims::open(&tables)?;
+    catalog.cancel_claimed(&claims, &cancelled)?;
+    claims.release(&cancelled, catalog.as_ref())?;
+    let b = issue(Kind::Bucket, "alpha-bucket")?;
+    super::super::directory::INTERRUPT_AFTER_INSERT.set(true);
+    assert!(catalog.create_claimed(&claims, &b).is_err());
+    drop((catalog, approval, owner));
+    let (owner, approval, catalog) = open_catalog(&img)?;
+    catalog.claim_tables.get_or_init(|| tables.clone());
+    let bucket = catalog.create_claimed(&claims, &b)?;
+    assert!(catalog.cancel_claimed(&claims, &b).is_err());
+    assert_eq!(catalog.verified_owner(&bucket)?, b);
     let b_ds = DatasetId(bucket.dataset);
     let objects = owner.user_objects();
     objects.put_object_bytes(
@@ -68,20 +88,19 @@ fn unified_retirement_fsm_reclaims_bucket_registry_and_share_to_exact_zero() -> 
     )?;
     objects.delete_object(b_ds, "k1", model::ObjectCondition::Any)?;
     catalog.delete(Kind::Bucket, "alpha-bucket", bucket.revision)?;
-    // Fenced while phase == "deleting": cannot recreate or enter before retirement finishes.
-    assert!(matches!(
-        catalog.create(Create {
-            kind: Kind::Bucket,
-            name: "alpha-bucket".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        }),
-        Err(Error::Conflict(_))
-    ));
+    catalog.delete(Kind::Bucket, "alpha-bucket", bucket.revision)?;
+    assert_eq!(claims.count("catalog-tenant")?, 0);
+    assert!(catalog.create_claimed(&claims, &b).is_err());
     assert!(matches!(catalog.enter(b_ds), Err(Error::NotFound)));
+    let next = issue(Kind::Bucket, "alpha-bucket")?;
+    assert_eq!(next.generation.get(), b.generation.get() + 1);
+    let recreated = catalog.create_claimed(&claims, &next)?;
+    assert_ne!(recreated.dataset, bucket.dataset);
+    assert!(
+        catalog
+            .delete(Kind::Bucket, "alpha-bucket", bucket.revision)
+            .is_err()
+    );
 
     // 2. Registry: write objects under a dedicated registry dataset and retire via unified FSM.
     let reg_ds = DatasetId(7777);
@@ -92,18 +111,17 @@ fn unified_retirement_fsm_reclaims_bucket_registry_and_share_to_exact_zero() -> 
         model::ObjectCondition::Missing,
         b"oci",
     )?;
+    assert!(matches!(
+        catalog.retire_registry_dataset(reg_ds),
+        Err(Error::Conflict(_))
+    ));
+    objects.delete_object(reg_ds, "blobs/sha256/deadbeef", model::ObjectCondition::Any)?;
     catalog.retire_registry_dataset(reg_ds)?;
 
     // 3. Share: create share, write file, unlink while open, close, delete share, retire.
-    let share = catalog.create(Create {
-        kind: Kind::Share,
-        name: "gamma-share".into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    })?;
+    let f = issue(Kind::Share, "gamma-share")?;
+    let share = catalog.create_claimed(&claims, &f)?;
+    assert_eq!(catalog.verified_owner(&share)?, f);
     let s_ds = DatasetId(share.dataset);
     let fs = catalog.filesystem_by_dataset(s_ds, false)?;
     let ino = fs.create_node(1, "doc.bin", FileKind::File, &Default::default(), None)?;
@@ -120,7 +138,9 @@ fn unified_retirement_fsm_reclaims_bucket_registry_and_share_to_exact_zero() -> 
     drop(owner);
 
     let (owner, _approval, catalog) = open_catalog(&img)?;
+    assert_eq!(claims.count("catalog-tenant")?, 1);
     let steps = catalog.retire_all_until_done(256)?;
+    assert_eq!(claims.count("catalog-tenant")?, 1);
     assert!(steps > 0);
 
     // Verify EXACT ZERO residual keys across metadata, blob, filesystem, and catalogue
@@ -149,25 +169,20 @@ fn unified_retirement_fsm_reclaims_bucket_registry_and_share_to_exact_zero() -> 
             .0
             .is_empty()
     );
-    assert!(catalog.records.load("bucket/alpha-bucket")?.is_none());
     assert!(catalog.records.load("share/gamma-share")?.is_none());
-
-    // Container name can be cleanly recreated once retirement completes.
-    let recreated = create_bucket(&catalog, "alpha-bucket")?;
-    assert_ne!(recreated.dataset, bucket.dataset);
+    assert!(catalog.settled(&cancelled)?);
+    for c in [&b, &f] {
+        assert!(catalog.deleting(c)?);
+        assert!(catalog.create_claimed(&claims, c).is_err());
+    }
+    assert!(catalog.create_claimed(&claims, &cancelled).is_err());
+    assert_eq!(catalog.verified_owner(&recreated)?, next);
+    assert_ne!(next.token(), b.token());
     Ok(())
 }
 
 fn create_bucket(catalog: &Catalog, name: &str) -> Result<contracts::containers::Container> {
-    catalog.create(Create {
-        kind: Kind::Bucket,
-        name: name.into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    })
+    catalog.create_fixture(crate::test_support::outbox_fixture::create_bucket_req(name))
 }
 
 fn enqueue_deferred_commit(

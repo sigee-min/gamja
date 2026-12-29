@@ -1,111 +1,43 @@
 //! Atomically transfer staged occurrences and retire their pre-images.
 use super::*;
-use std::collections::HashSet;
-
-// Only transaction-scoped preparations are cancellable after an epoch
-// change. Generic acquisitions can outlive the process and are never swept.
-const PENDING: &[u8] = b"\x80repl/slab/pending-row/v1/";
-
-pub(super) fn pending_key(k: &[u8]) -> bool {
-    k.starts_with(PENDING) && k.len() == PENDING.len() + 32
-}
-pub(super) fn pending(id: Acquisition) -> Vec<u8> {
-    [PENDING, &id.token()].concat()
-}
-
-impl Runtime {
-    fn prepare_row(&self, epoch: u64, id: Acquisition) -> Result<State> {
-        if self.authority()? != (id.owner_shard(), epoch) {
-            return Err(conflict());
-        }
-        let term = AuthorityTerm(epoch);
-        if let Some(state) = self.acquisition_state(term, id)? {
-            return Ok(state);
-        }
-        self.transition(
-            term,
-            id,
-            None,
-            State::Prepared,
-            &[Op::Put(&pending(id), &[1])],
-        )
-    }
-
-    fn recover_rows(&self, term: AuthorityTerm) -> Result<()> {
-        let mut recovered = self.recovered_acquisitions.lock();
-        if *recovered == Some(term.0) {
-            return Ok(());
-        }
-        self.read_fence()?;
-        let store = &self.pool().store;
-        loop {
-            let page = store.snapshot()?.scan_prefix(PENDING, None, 64)?;
-            if page.entries.is_empty() {
-                break;
-            }
-            for (k, _) in &page.entries {
-                if !pending_key(k) {
-                    return Err(Error::corruption("malformed pending row acquisition"));
-                }
-                let receipt = [PREFIX, &k[PENDING.len()..]].concat();
-                let Receipt(id, state) = store
-                    .snapshot()?
-                    .get_with(&receipt, |raw| Receipt::decode(&receipt, raw))?
-                    .ok_or_else(|| Error::corruption("missing pending row receipt"))?;
-                if !matches!(state, State::Prepared | State::Acquired(_)) {
-                    return Err(Error::corruption("pending row has a terminal receipt"));
-                }
-                self.abandon_acquisition(term, id)?;
-            }
-        }
-        *recovered = Some(term.0);
-        Ok(())
-    }
-}
+use contracts::slab::acquisition::Operation;
+use std::{collections::HashSet, sync::Arc};
 
 impl AcquisitionPort for Runtime {
     fn authority(&self) -> Result<(u32, u64)> {
         self.require_writable()?;
-        let epoch = self.quorum().map_or(0, |q| q.term().0);
-        self.recover_rows(AuthorityTerm(epoch))?;
-        Ok((self.shard_id(), epoch))
+        self.reconcile_table_acquisitions()?;
+        Ok((self.shard_id(), self.quorum().map_or(0, |q| q.term().0)))
     }
-
+    fn issue(&self, epoch: u64) -> Result<Operation> {
+        self.reserve_operation(epoch)
+    }
+    fn resume(&self, epoch: u64, operation: [u8; 32]) -> Result<Option<Operation>> {
+        self.resume_operation(epoch, operation)
+    }
+    fn finish(&self, operation: [u8; 32]) {
+        self.finish_operation(operation)
+    }
+    fn admission(&self, epoch: u64, operation: [u8; 32]) -> Result<Arc<[u8]>> {
+        self.issued_window(epoch, operation)
+    }
     fn acquire(&self, epoch: u64, id: Acquisition, raw: &[u8]) -> Result<ExtentPtr> {
         if ContentId::from_bytes(raw) != id.content {
             return Err(conflict());
         }
-        let state = self.prepare_row(epoch, id)?;
-        let term = AuthorityTerm(epoch);
-        self.acquire_prepared(self.fence_acquisition(term, id)?, term, id, state, raw)
+        self.stage(epoch, id, |fabric, approve| {
+            fabric.put_idempotent(id, raw, approve)
+        })
     }
-
     fn pin(&self, epoch: u64, id: Acquisition, source: ExtentPtr) -> Result<ExtentPtr> {
         source.validate()?;
         if source.content_id != id.content {
             return Err(conflict());
         }
-        let term = AuthorityTerm(epoch);
-        let mut state = self.prepare_row(epoch, id)?;
-        if state == State::Prepared {
-            state = self
-                .fence_acquisition(term, id)?
-                .stage_pin_acquisition(source, |ptr| {
-                    self.transition(term, id, Some(state), State::Acquired(ptr), &[])
-                })?;
-        }
-        match state {
-            State::Acquired(ptr) | State::Committed(ptr, _) if ptr.raw_len == source.raw_len => {
-                Ok(ptr)
-            }
-            _ => Err(conflict()),
-        }
+        self.stage(epoch, id, |fabric, approve| {
+            fabric.stage_pin_acquisition(source, |_| approve(source))
+        })
     }
-
-    fn cancel(&self, epoch: u64, id: Acquisition) -> Result<()> {
-        self.abandon_acquisition(AuthorityTerm(epoch), id)
-    }
-
     fn commit_references_before(
         &self,
         epoch: u64,
@@ -115,13 +47,14 @@ impl AcquisitionPort for Runtime {
         deadline: Option<model::KvCommitDeadline>,
     ) -> Result<()> {
         let term = AuthorityTerm(epoch);
-        // One quorum fence for the batch. Per-receipt conditional writes
-        // and the term check at dispatch still guard every transition.
+        // The window, receipt predicates and term at dispatch guard every transition.
         let first = publish
             .first()
             .or_else(|| retire.first().map(|r| &r.extent))
             .ok_or_else(conflict)?;
-        let fabric = self.fence_acquisition(term, first.id)?;
+        self.fence_acquisition(term, first.id)?;
+        let snapshot = self.pool().store.snapshot()?;
+        let mut window = None;
         let mut owners = HashSet::new();
         for op in ops {
             let k = match op {
@@ -139,6 +72,7 @@ impl AcquisitionPort for Runtime {
         let mut seen = HashSet::new();
         let mut changes = Vec::new();
         let mut settled = 0;
+        let mut swept = false;
         let mut items = HashSet::new();
         for (extent, item) in publish
             .iter()
@@ -150,7 +84,7 @@ impl AcquisitionPort for Runtime {
                 return Err(conflict());
             }
             let next = if let Some(item) = item {
-                if !items.insert(item) {
+                if !(AcquisitionRelease { extent, item }).valid() || !items.insert(item) {
                     return Err(conflict());
                 }
                 State::Retired(ptr, item, digest)
@@ -160,27 +94,49 @@ impl AcquisitionPort for Runtime {
                 }
                 State::Committed(ptr, digest)
             };
-            let current = self.projected_state(fabric, id)?.ok_or_else(|| {
-                Error::corruption(
-                    "missing acquisition receipt, restore the owning ledger before reclaim",
-                )
-            })?;
-            if current == next {
-                settled += 1;
-                continue;
+            ptr.validate()?;
+            if id.owner_shard() != self.shard_id() {
+                return Err(conflict());
             }
-            match (item, current) {
-                (None, State::Acquired(p)) | (Some(_), State::Committed(p, _)) if p == ptr => {}
+            let k = key(id);
+            let current = snapshot.get_with(&k, |v| Receipt::decode(&k, v))?;
+            let before = match current {
+                Some(Receipt(bound, state)) if bound == id && state == next => {
+                    settled += 1;
+                    continue;
+                }
+                Some(receipt @ Receipt(bound, State::Committed(p, _)))
+                    if item.is_some() && bound == id && p == ptr =>
+                {
+                    Some(receipt.encode()?)
+                }
+                None if item.is_none() => {
+                    self.check_stage(term, id, ptr, &mut window)?;
+                    None
+                }
+                None if Self::sealed(&snapshot, id)? => {
+                    swept = true;
+                    settled += 1;
+                    continue;
+                }
                 _ => return Err(conflict()),
-            }
-            changes.push((
-                key(id),
-                pending(id),
-                Receipt(id, current).encode()?,
-                Receipt(id, next).encode()?,
-            ));
+            };
+            changes.push((k, before, Receipt(id, next).encode()?));
         }
         if settled == seen.len() {
+            self.read_fence()?;
+            if swept {
+                let current = self.pool().store.snapshot()?;
+                for op in ops {
+                    match op {
+                        Op::Delete(k) if current.get(k)?.is_some() => return Err(conflict()),
+                        Op::Put(k, v) if current.get(k)?.as_deref() != Some(*v) => {
+                            return Err(conflict());
+                        }
+                        _ => (),
+                    }
+                }
+            }
             return Ok(());
         }
         // Never acknowledge a partially replayed operation as a completed batch.
@@ -188,25 +144,47 @@ impl AcquisitionPort for Runtime {
             return Err(conflict());
         }
         let mut batch = Vec::with_capacity(ops.len() + 3 * changes.len());
-        for (k, pending, old, new) in &changes {
-            batch.extend([Op::AssertEq(k, old), Op::Put(k, new), Op::Delete(pending)]);
+        if let Some(ref guard) = window {
+            batch.push(Op::AssertEq(FLOOR, guard));
         }
-        if let Some(deadline) = deadline {
-            // Keep owner edits first for the logical deadline receipt.
-            batch.extend_from_slice(ops);
-            batch.rotate_right(ops.len());
-            let payload = encode_tkv1_ops(batch, 512)?;
-            if !table_kv::commit_before(self, 0, payload.into(), deadline, epoch == 0, Some(term))?
-            {
-                return Err(conflict());
+        for (k, old, new) in &changes {
+            batch.extend([
+                old.as_ref()
+                    .map_or(Op::AssertAbsent(k), |v| Op::AssertEq(k, v)),
+                Op::Put(k, new),
+            ]);
+        }
+        let result = (|| {
+            if let Some(deadline) = deadline {
+                // Keep owner edits first for the logical deadline receipt.
+                batch.extend_from_slice(ops);
+                batch.rotate_right(ops.len());
+                let payload = encode_tkv1_ops(batch, 512)?;
+                if !table_kv::commit_before(
+                    self,
+                    0,
+                    payload.into(),
+                    deadline,
+                    epoch == 0,
+                    Some(term),
+                )? {
+                    return Err(conflict());
+                }
+                return Ok(());
             }
-            return Ok(());
+            batch.extend_from_slice(ops);
+            let encoded = encode_tkv1_ops(batch, 512)?;
+            let batch = table_kv::ValidatedTableKvBatch::acquisition(
+                &self.pool().store,
+                encoded.into(),
+                term,
+            )?;
+            self.submit_kv_batch(0, batch)?.ok_or_else(conflict)?;
+            Ok(())
+        })();
+        for extent in publish {
+            self.finish(extent.id.operation);
         }
-        batch.extend_from_slice(ops);
-        let encoded = encode_tkv1_ops(batch, 512)?;
-        let batch =
-            table_kv::ValidatedTableKvBatch::acquisition(&self.pool().store, encoded.into(), term)?;
-        self.submit_kv_batch(0, batch)?.ok_or_else(conflict)?;
-        Ok(())
+        result
     }
 }

@@ -798,6 +798,21 @@ impl Fixture {
         self.inner.connect_stack_with_config(config).await
     }
 
+    pub fn remove_bucket_owner(&self, name: &str, owner: &str) -> Result<()> {
+        use contracts::containers::{BucketLifecycle, Directory};
+        let BucketLifecycle::Active(c) =
+            self.s3_buckets.as_ref().unwrap().bucket_lifecycle(name)?
+        else {
+            return Err(Error::NotFound);
+        };
+        let tables = PlatformTableClient::from_unified(self.table().clone());
+        let writes =
+            contracts::ownership::Claims::open(&tables)?.bucket_removal(&c, owner, None)?;
+        tables
+            .tables()
+            .transact_write(&contracts::table::TransactWriteReq::untokenized(writes))?;
+        Ok(())
+    }
     pub fn register_bucket_owner(&self, bucket: &str, owner_namespace: &str) {
         let root = ActorAuthority::root();
         let store = self.authority().authz_store();

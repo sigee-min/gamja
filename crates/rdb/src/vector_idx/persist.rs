@@ -13,11 +13,7 @@ use codec::{
 };
 use contracts::{
     rdb::RdbResult,
-    slab::{
-        SlabPort,
-        publication::Journal,
-        release_intent::{build_release_intent_entry, directory_release_items},
-    },
+    slab::{SlabPort, publication::Journal, release_intent::build_release_intent_entry},
     storage::{KvBatchOp as Op, KvDurabilityPort},
 };
 pub(super) use hydrate::hydrate_persisted_index;
@@ -210,14 +206,13 @@ pub(super) fn drain_directory_release(
     }
     if let Some((intent_key, value)) = page.entries.first() {
         durability.before_write(0)?;
-        let items = directory_release_items(slab, &intent_key[prefix.len()..], value)?;
-        slab.release_idempotent_batch(&items)?;
-        crate::storage::commit_rdb_kv_ops_durable(
+        Journal {
             store,
             durability,
-            0,
-            &[KvOp::Delete(intent_key)],
-        )?;
+            slab,
+            scope: 0,
+        }
+        .retire_intent(intent_key, value)?;
     }
     Ok(())
 }

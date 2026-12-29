@@ -108,7 +108,7 @@ impl ActionCommand for ForceFailoverCommand<'_> {
         let ctrl = ctx.controller();
         let snap = ctrl.cluster_snapshot()?;
         let (target_node_id, request) =
-            resolve_promote_term_request(&snap, self.group_id, self.target_replica_id, true)?;
+            resolve_promote_term_request(&snap, self.group_id, self.target_replica_id)?;
         let digest = format!("tier2:force_failover:{}:{target_node_id}", request.group);
         let op = AdminOpKind::PromoteTerm {
             target_node_id: target_node_id.clone(),

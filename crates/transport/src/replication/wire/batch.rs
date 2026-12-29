@@ -219,7 +219,7 @@ pub(crate) fn read_batch_body(
     group.validate()?;
     term.validate()?;
     leader.validate()?;
-    if entry_count == 0 || entry_count > MAX_BATCH_ENTRIES {
+    if entry_count > MAX_BATCH_ENTRIES {
         return Err(Error::InvalidArgument(
             "replicated batch entry count outside bound".into(),
         ));

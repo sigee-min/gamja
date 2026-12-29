@@ -2,7 +2,7 @@
 
 use crate::{
     client::slab::{
-        PATH_SLAB_APPEND_BATCH, PATH_SLAB_APPEND_STRIPE, PATH_SLAB_DELETE_SHARD,
+        PATH_SLAB_APPEND_BATCH, PATH_SLAB_APPEND_STRIPE,
         PATH_SLAB_DESCRIBE_SLAB, PATH_SLAB_READ_RANGE, PATH_SLAB_REPAIR_RANGE,
     },
     rpc::frame::QosTier,
@@ -18,7 +18,7 @@ use crate::{
 use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
-    slab::{SlabAppendItem, SlabId, SlabShardIo},
+    slab::{SlabAppendItem, SlabRef, SlabShardIo},
 };
 use model::{
     Error, Result,
@@ -32,7 +32,7 @@ const MAX_BATCH_ITEMS: usize = 4096;
 
 /// Storage-agnostic server handler implemented by `gamja-agent` over `BlockTransport`.
 pub trait SlabRpcHandler: SlabShardIo + 'static {
-    fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>>;
+    fn describe_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Vec<u8>>;
 }
 
 /// `:7000` extension plugin mounting `/v1/slab/*` direct shard read/write routes
@@ -191,19 +191,6 @@ impl RpcServiceExtension for SlabRpcExtension {
                 },
             ),
             mount(
-                PATH_SLAB_DELETE_SHARD,
-                QosTier::P2,
-                Class::Background,
-                256,
-                |handler, body| {
-                    let mut r = BinaryReader::new(body, "slab_delete_shard");
-                    let (replica, slab_id, shard_index) = read_shard_target(&mut r)?;
-                    r.finish()?;
-                    handler.delete_shard(replica, slab_id, shard_index)?;
-                    Ok(Bytes::new())
-                },
-            ),
-            mount(
                 PATH_SLAB_DESCRIBE_SLAB,
                 QosTier::P1,
                 Class::Other,
@@ -211,7 +198,8 @@ impl RpcServiceExtension for SlabRpcExtension {
                 |handler, body| {
                     let mut r = BinaryReader::new(body, "slab_describe_slab");
                     let replica = ReplicaId(r.read_bytes::<16>()?);
-                    let slab_id = SlabId(r.read_u64_be()?);
+                    // `SlabRef::ZERO` is the liveness probe; it names no bytes.
+                    let slab_id = SlabRef::from_bytes(r.read_bytes()?)?;
                     r.finish()?;
                     Ok(Bytes::from(handler.describe_slab(replica, slab_id)?))
                 },
@@ -223,9 +211,9 @@ impl RpcServiceExtension for SlabRpcExtension {
     }
 }
 
-fn read_shard_target(r: &mut BinaryReader<'_>) -> Result<(ReplicaId, SlabId, u8)> {
+fn read_shard_target(r: &mut BinaryReader<'_>) -> Result<(ReplicaId, SlabRef, u8)> {
     let replica = ReplicaId(r.read_bytes::<16>()?);
-    let slab_id = SlabId(r.read_u64_be()?);
+    let slab_id = SlabRef::read(r)?;
     let shard_index = r.read_u8()?;
     Ok((replica, slab_id, shard_index))
 }

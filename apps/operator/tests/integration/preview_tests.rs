@@ -352,8 +352,7 @@ impl PreviewHarness {
 
         let setup_tables =
             PlatformTableClient::from_unified(agent.node.table_router().expect("table router"));
-        ensure_auth_platform_tables(&setup_tables)?;
-        drop(setup_tables);
+        ensure_auth_platform_tables(setup_tables).await?;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);

@@ -4,8 +4,8 @@ use super::helpers::{
     synthetic_peer_pool_id, valid_domain_id, valid_path, validate_backing_devices,
 };
 use contracts::replication::{
-    AuthorityTerm, MAX_REPLICAS_PER_GROUP, MAX_SEGMENT_BYTES, ReconcilePolicy, ReplicaGroupId,
-    ReplicaId, ReplicaRole,
+    MAX_REPLICAS_PER_GROUP, MAX_SEGMENT_BYTES, ReconcilePolicy, ReplicaGroupId, ReplicaId,
+    ReplicaRole,
 };
 use gateway_kit::default_true;
 use model::{Error, Result};
@@ -19,9 +19,6 @@ use std::{
 };
 use transport::{ClientConfig, ReplicationClient};
 
-const fn default_term() -> u64 {
-    1
-}
 const fn default_max_catchup_bytes() -> u64 {
     replication::DEFAULT_MAX_CATCHUP_BYTES
 }
@@ -89,20 +86,36 @@ impl ReplicationPeer {
     pub fn connect(
         &self,
         timeout: Duration,
-        tls: Option<(&[u8], &[u8], &[u8])>,
-        bearer: Option<&str>,
+        (ca, cert, key): (&[u8], &[u8], &[u8]),
     ) -> Result<ReplicationClient> {
-        let mut config = if let Some(tok) = bearer {
-            ClientConfig::new(self.address, tok)
-        } else {
-            ClientConfig::mtls(self.address)
-        };
+        let mut config = ClientConfig::mtls(self.address);
         config.timeout = timeout;
         config.max_stream_bytes = MAX_SEGMENT_BYTES;
-        if let Some((ca, cert, key)) = tls {
-            ReplicationClient::with_tls(self.replica_id, config, ca, cert, key)
-        } else {
-            ReplicationClient::with_config(self.replica_id, config)
+        ReplicationClient::with_tls(self.replica_id, config, ca, cert, key)
+    }
+}
+
+/// An operator request. Only the committed lane configuration assigns ownership.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MembershipChange {
+    Replace {
+        retiring: ReplicaId,
+        learner: ReplicaId,
+    },
+    Withdraw {
+        learner: ReplicaId,
+    },
+    AddDisk {
+        member: ReplicaId,
+        disk: ReplicaId,
+    },
+}
+impl MembershipChange {
+    pub(crate) fn learner(self) -> Option<ReplicaId> {
+        match self {
+            Self::Replace { learner, .. } | Self::Withdraw { learner } => Some(learner),
+            Self::AddDisk { .. } => None,
         }
     }
 }
@@ -114,8 +127,7 @@ pub struct ReplicationConfig {
     pub replica_id: ReplicaId,
     pub group_id: ReplicaGroupId,
     pub role: ReplicationRole,
-    #[serde(default = "default_term")]
-    pub term: u64,
+    pub membership: Option<MembershipChange>,
     pub catchup_directory: PathBuf,
     #[serde(default = "default_max_catchup_bytes")]
     pub max_catchup_bytes: u64,
@@ -130,12 +142,16 @@ pub struct ReplicationConfig {
 }
 
 impl ReplicationConfig {
-    pub(crate) fn single_member(replica_id: ReplicaId, catchup_directory: PathBuf) -> Self {
+    pub(crate) fn single_member(
+        replica_id: ReplicaId,
+        pool_id: [u8; 16],
+        catchup_directory: PathBuf,
+    ) -> Self {
         Self {
             replica_id,
-            group_id: ReplicaGroupId(replica_id.0),
+            group_id: ReplicaGroupId(pool_id),
             role: ReplicationRole::Primary,
-            term: default_term(),
+            membership: None,
             catchup_directory,
             max_catchup_bytes: default_max_catchup_bytes(),
             rpc_timeout_ms: default_rpc_timeout_ms(),
@@ -168,9 +184,6 @@ impl ReplicationConfig {
             ));
         }
         validate_backing_devices(&self.backing_devices)?;
-        if self.role == ReplicationRole::Primary {
-            AuthorityTerm(self.term).validate()?;
-        }
         if !valid_path(&self.catchup_directory) {
             return Err(Error::InvalidArgument(
                 "invalid replication catchup directory path".into(),
@@ -200,7 +213,33 @@ impl ReplicationConfig {
             ));
         }
         let quorum_peers = self.peers.iter().filter(|p| p.quorum).count();
-        if 1 + quorum_peers > MAX_REPLICAS_PER_GROUP {
+        let listed =
+            |id| id == self.replica_id || self.peers.iter().any(|p| p.quorum && p.replica_id == id);
+        if let Some(change) = self.membership {
+            if let MembershipChange::AddDisk { member, disk } = change {
+                disk.validate()?;
+                if !listed(member) {
+                    return Err(Error::conflict("unknown member for disk addition"));
+                }
+            } else if let Some(learner) = change.learner() {
+                learner.validate()?;
+                if !listed(learner)
+                    || matches!(change,MembershipChange::Replace{retiring,..} if retiring==learner || !listed(retiring))
+                {
+                    return Err(Error::conflict(
+                        "membership change requires distinct configured participants",
+                    ));
+                }
+            }
+        }
+        if 1 + quorum_peers
+            > MAX_REPLICAS_PER_GROUP
+                + usize::from(
+                    self.membership
+                        .and_then(MembershipChange::learner)
+                        .is_some(),
+                )
+        {
             return Err(Error::InvalidArgument(
                 "Tier 1 quorum group exceeds MAX_REPLICAS_PER_GROUP".into(),
             ));
@@ -228,10 +267,10 @@ impl ReplicationConfig {
             if peer.address.port() == 0
                 || peer.address.ip().is_unspecified()
                 || peer.address.ip().is_multicast()
-                || (!peer.address.ip().is_loopback() && !has_tls)
+                || !has_tls
             {
                 return Err(Error::InvalidArgument(
-                    "invalid peer address or missing mTLS for non-loopback peer".into(),
+                    "invalid peer address or missing replication mTLS".into(),
                 ));
             }
             if peer.capacity_bytes == 0

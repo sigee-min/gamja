@@ -270,13 +270,9 @@ impl QueueRuntime {
         let _write_guard = self.acquire_write_guard()?;
         let cell_idx = (cand.cell as usize) % NUM_CELLS;
         let _op_guard = self.msg_ops.lock(cell_idx, cand.seq);
-        let deleted =
-            self.durable
-                .delete_message_if_eq(&self.qhash, cand.cell, cand.seq, &cand.raw)?;
+        self.durable
+            .delete_message_if_eq(&self.qhash, cand.cell, cand.seq, &cand.raw)?;
         self.forget_deleted(queue, cell_idx, cand.seq, cand.receipt_gen);
-        if deleted {
-            self.durable.release_payload(&cand.record.payload);
-        }
         Ok(())
     }
 

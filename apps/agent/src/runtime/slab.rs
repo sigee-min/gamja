@@ -114,7 +114,10 @@ impl SlabPlane {
             Arc::clone(&primary_slab_region),
             container.disk_id(),
         );
-        let meta_ring = Some(Arc::clone(container.ring_wal(RingLane::MetaWal)));
+        let meta_ring = Some((
+            Arc::clone(container.ring_wal(RingLane::MetaWal)),
+            container.store_id(),
+        ));
         let local = Arc::new(LocalSlabBackend::from_block(block_transport));
 
         let store_stats = shard0_store.stats()?;

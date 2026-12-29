@@ -12,13 +12,13 @@ mod table_kv_cow;
 pub use bytes::Bytes;
 pub use owner::Owner;
 pub use runtime::{
-    Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, RoutedShardEntry,
+    Block, BlockWrite, Completion, DrainedShared, Outcome, PublicationCut, RoutedShardEntry,
     Runtime, ShardProjectHook, TableKvProjectObserver,
 };
 pub(crate) use table_kv::is_allowed_tkv1_kv_key;
 pub use volume::journal::approval::PendingStatus;
 
-use crate::{Files, Pool, block, files_approval, object_approval};
+use crate::{Pool, block, object_approval};
 use model::{DatasetId, Error, Result};
 use std::{cmp::Ordering, sync::Arc};
 use volume::{
@@ -36,6 +36,7 @@ pub enum Resource {
     FilesInode(u64),
     FilesData(u64, u64),
     Object(u64, ObjectKey),
+    Publication(u64, [u8; 32]),
     TableKv(u64),
     Merge(DatasetId),
 }
@@ -156,18 +157,33 @@ fn recover_reuse(store: &Store, journal: &ApprovalJournal) {
     }
 }
 
-fn record_pages(store: &Store, decision: &Decision<'_>, payload: &[u8]) -> Result<RecordPages> {
-    let native = Decision {
-        mutation: decision.descriptor()?,
-        ..*decision
+fn transaction_record<'a>(
+    decision: &Decision<'a>,
+) -> Result<(Decision<'a>, Option<contracts::storage::Replacement>)> {
+    let bytes = decision.descriptor()?;
+    let (mutation, usage) = if object_approval::matches(decision) || object_merge::matches(decision)
+    {
+        let (record, change) = contracts::storage::Replacement::split(bytes)?;
+        (record, Some(change))
+    } else {
+        (bytes, None)
     };
+    Ok((
+        Decision {
+            mutation,
+            ..*decision
+        },
+        usage,
+    ))
+}
+
+fn record_pages(store: &Store, decision: &Decision<'_>, payload: &[u8]) -> Result<RecordPages> {
+    let (native, _) = transaction_record(decision)?;
     let mut growth = volume::tree::Growth::default();
     if table_kv::matches(decision) {
         return table_kv::projection_pages(store, decision, payload);
     } else if block::approval::matches(decision) {
         block::approval::checkpoint_growth(&native, !payload.is_empty(), &mut growth)?;
-    } else if files_approval::matches(decision) {
-        files_approval::checkpoint_growth(&native, payload.len(), &mut growth)?;
     } else if object_approval::matches(decision) {
         object_approval::checkpoint_growth(store, payload, &mut growth)?;
     } else if object_merge::matches(decision) {
@@ -296,57 +312,20 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         }
     }
 
-    /// Resolve Files namespaces before COW. A blocked registry lookup must
-    /// never hold the Store writer while a namespace creator waits for it.
     fn checkpoint_batch(&self, pool: &Pool, maximum: usize) -> Result<Checkpoint> {
         self.executor.checkpoint_prepared(
             maximum,
-            |through| {
-                let datasets = files_approval::checkpoint_datasets(&self.projection, through)?;
-                let count = datasets.iter().flatten().count();
-                let memory = pool
-                    .store
-                    .reserve_memory(count * size_of::<(DatasetId, Arc<Files>)>())?;
-                let mut files = Vec::new();
-                files.try_reserve_exact(count).map_err(|_| {
-                    Error::ResourceExhausted(
-                        "approval checkpoint namespace allocation failed".into(),
-                    )
-                })?;
-                for dataset in datasets.into_iter().flatten() {
-                    if files.last().is_none_or(|(prior, _)| *prior != dataset)
-                        && !pool.metadata.is_retired(dataset)?
-                    {
-                        files.push((dataset, pool.filesystem_for_checkpoint(dataset)?));
-                    }
-                }
-                Ok((files, memory, std::cell::RefCell::new(Vec::new())))
-            },
-            |(files, _memory, event_guards), mut tx, payload, record, decision| {
+            |_| Ok(std::cell::RefCell::new(Vec::new())),
+            |event_guards, mut tx, payload, record, decision| {
                 if !payload.belongs_to(&pool.store) {
                     return Err(Error::Conflict(
                         "approval checkpoint belongs to another Pool".into(),
                     ));
                 }
-                let decision = Decision {
-                    mutation: decision.descriptor()?,
-                    ..decision
-                };
+                let (decision, image) = transaction_record(&decision)?;
+                tx.project_replacement(image);
                 if block::approval::matches(&decision) {
                     block::approval::checkpoint(tx, payload, record, decision)
-                } else if files_approval::matches(&decision) {
-                    let dataset = files_approval::dataset(&decision)?;
-                    if dataset::drop_retired(&mut tx, dataset)? {
-                        return Ok((tx, true));
-                    }
-                    let index = files
-                        .binary_search_by_key(&dataset.0, |(dataset, _)| dataset.0)
-                        .map_err(|_| {
-                            Error::Corruption(
-                                "Files decision is outside the prepared checkpoint".into(),
-                            )
-                        })?;
-                    files_approval::checkpoint(tx, pool, &files[index].1, payload, record, decision)
                 } else if object_approval::matches(&decision) {
                     object_approval::checkpoint(
                         tx,
@@ -396,6 +375,47 @@ fn project_decision(
     options: ProjectionOptions<'_>,
 ) -> Result<()> {
     let store = &pool.store;
+    if let Some(raw) = decision.configuration()? {
+        use contracts::replication::Configuration;
+        use replication::ApprovalApplyPort;
+        let next = Configuration::decode(raw)?;
+        let local = store.block_container().store_id();
+        let joining = next
+            .joint
+            .iter()
+            .any(|(id, store)| *store == local && !next.voters.contains_key(id));
+        // A crash can separate the readiness ballot from projection. Reacquire
+        // the pins before taking the writer and validate placement inside it.
+        let proof = if joining {
+            Some(
+                options
+                    .runtime
+                    .ok_or_else(|| Error::conflict("joining voter requires a body proof"))?
+                    .verify_bodies(&next, &[])?,
+            )
+        } else {
+            None
+        };
+        store.approved_cow_transaction_wait(std::time::Duration::from_secs(2), |tx| {
+            if let Some(held) = &proof {
+                held.validate()?;
+            }
+            let previous = tx
+                .get(Configuration::KEY)?
+                .ok_or_else(|| Error::corruption("missing initial membership"))?;
+            if previous.as_ref() == raw {
+                return Ok(());
+            }
+            Configuration::decode(&previous)?
+                .require_successor(&next)
+                .map_err(|_| Error::corruption("unexpected membership predecessor"))?;
+            tx.put(Configuration::KEY, raw)
+        })?;
+        if let Some(runtime) = options.runtime {
+            runtime.membership_changed()?;
+        }
+        return Ok(());
+    }
     if let Some((shard_id, inner_mutation)) =
         contracts::replication::decode_shard_route(decision.mutation)
     {
@@ -442,7 +462,7 @@ fn project_decision(
             Some(pool),
         )
     } else {
-        projection.project(pool, payload, record, decision, None)
+        projection.project(pool, payload, record, decision)
     }
 }
 

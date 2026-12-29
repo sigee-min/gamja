@@ -119,7 +119,7 @@ fn is_table_or_rag_key(key: &[u8]) -> bool {
 fn emit_tagged_slab_ptrs(raw: &[u8], sink: &mut dyn ExtentRootSink) -> Result<()> {
     if matches!(
         raw.first().copied(),
-        Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI)
+        Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI | contracts::slab::acquisition::row::TAG)
     ) && let Ok(ptrs) = decode_slab_row_ptrs(raw)
     {
         for ptr in ptrs {
