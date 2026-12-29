@@ -19,7 +19,7 @@ use contracts::{
     },
 };
 use model::{DatasetId, Error, ErrorKind, ObjectCondition, Result, io::Class};
-use nfs::remote::RemoteMountRouter;
+use nfs::remote::RemoteExports;
 use pki::{PeerRole, peer_principal, peer_writer_identity};
 use pool::Pool;
 use std::{
@@ -541,7 +541,7 @@ fn mtls_files_streaming_replace_rbac_remote_mount_router_and_durable_reopen() ->
         AgentPoolConfig::mtls(&gw_nfs.ca_pem, &gw_nfs.cert_pem, &gw_nfs.key_pem)?,
     )?;
     let nfs_ap_c = nfs_ap.clone();
-    let _routed = RemoteMountRouter::into_routed(
+    let _routed = RemoteExports::new(
         id16(0x42),
         Arc::new(nfs_ap.catalog_client()?),
         None,

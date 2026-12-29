@@ -17,7 +17,7 @@ use gateway_kit::{
     shutdown_all, start_gateway_metrics,
 };
 use model::{DatasetId, Error, Result};
-use nfs::remote::RemoteMountRouter;
+use nfs::remote::RemoteExports;
 use std::{
     net::SocketAddr,
     sync::{
@@ -105,7 +105,7 @@ impl NfsGatewayNode {
         let catalog_for_shares = Arc::clone(&catalog);
         let quarantine_for_shares = Arc::clone(&quarantine);
         let tracker_for_shares = Arc::clone(&security_sync_tracker);
-        let base_exports = RemoteMountRouter::into_routed(
+        let base_exports = RemoteExports::new(
             export_id,
             catalog,
             root_files,

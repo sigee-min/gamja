@@ -9,4 +9,4 @@ mod export;
 mod router;
 
 pub use export::RemoteExport;
-pub use router::{RemoteExports, RemoteFilesFactory, RemoteMountRouter};
+pub use router::{RemoteExports, RemoteFilesFactory};

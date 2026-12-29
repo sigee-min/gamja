@@ -41,9 +41,6 @@ pub struct RemoteExports {
     exports_write: Mutex<()>,
 }
 
-/// Alias preserved for callers constructing [`RemoteExports`] via `RemoteMountRouter::into_routed`.
-pub type RemoteMountRouter = RemoteExports;
-
 struct RemotePreparedWrite<'a> {
     prepared: Box<dyn PreparedWriteBatch + 'a>,
     address: InodeAddress,
@@ -98,7 +95,7 @@ impl RemoteExports {
     ///   mountpoints (matching native `Exports` behavior).
     /// - When `root_files` is `None`, the export root is a virtual read-only `0o555` directory
     ///   listing shares from `directory`.
-    pub fn into_routed(
+    pub fn new(
         export_id: [u8; 16],
         directory: Arc<dyn Directory>,
         root_files: Option<Arc<dyn FilesPort>>,
