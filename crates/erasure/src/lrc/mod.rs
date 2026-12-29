@@ -103,16 +103,6 @@ impl LocalReconstructionCode {
         self.data_shards
     }
 
-    /// Number of local XOR parity shards (`l`).
-    pub fn local_parities(&self) -> usize {
-        self.local_parities
-    }
-
-    /// Number of global parity shards (`r`).
-    pub fn global_parities(&self) -> usize {
-        self.global_parities
-    }
-
     /// Total parity shards (`l + r`).
     pub fn parity_shards(&self) -> usize {
         self.local_parities + self.global_parities
@@ -123,20 +113,15 @@ impl LocalReconstructionCode {
         self.data_shards + self.local_parities + self.global_parities
     }
 
-    /// Number of data shards per local parity group (`k / l`).
-    pub fn group_size(&self) -> usize {
-        self.group_size
-    }
-
     /// Returns the `data_shards`-length encoding row for global parity `global_idx`.
-    pub fn global_row(&self, global_idx: usize) -> &[u8] {
+    fn global_row(&self, global_idx: usize) -> &[u8] {
         let start = global_idx * self.data_shards;
         &self.global_matrix[start..start + self.data_shards]
     }
 
     /// Returns the local group index (`0..l`) for any data or local-parity shard,
     /// or `None` for global parities and out-of-range indices.
-    pub fn local_group(&self, shard_idx: usize) -> Option<usize> {
+    fn local_group(&self, shard_idx: usize) -> Option<usize> {
         if shard_idx < self.data_shards {
             Some(shard_idx / self.group_size)
         } else if shard_idx < self.data_shards + self.local_parities {
@@ -275,18 +260,6 @@ impl LocalReconstructionCode {
         workers: usize,
     ) -> Result<()> {
         self.reconstruct_with_plan_inner(plan, shards, Some(workers))
-    }
-
-    /// Reconstructs all missing shards (`!present[i]`) in place and returns the
-    /// sorted list of surviving shard indices read during reconstruction.
-    pub fn reconstruct<S: AsMut<[u8]>>(
-        &self,
-        shards: &mut [S],
-        present: &[bool],
-    ) -> Result<Vec<usize>> {
-        let plan = self.plan_reconstruct(present)?;
-        self.reconstruct_with_plan(&plan, shards)?;
-        Ok(plan.shards_read().to_vec())
     }
 }
 

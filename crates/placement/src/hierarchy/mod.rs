@@ -11,7 +11,7 @@ mod filter;
 mod lookup;
 mod tree;
 
-pub use tree::HierarchicalTree;
+use tree::HierarchicalTree;
 
 use crate::policy::{PlacementPolicy, SelectionState};
 use crate::replication::{ReplicaTarget, validate_targets};
@@ -24,7 +24,7 @@ use std::{
 };
 
 /// Maximum top-down tree retries per member before deterministic untouched-subtree fallback.
-pub const MAX_TREE_RETRIES: usize = 16;
+const MAX_TREE_RETRIES: usize = 16;
 
 /// Immutable, epoch-stamped cluster topology snapshot. Cloning shares the entire revision.
 #[derive(Clone, Debug)]
@@ -88,10 +88,6 @@ impl ClusterMap {
         &self.state.overrides
     }
 
-    pub fn tree(&self) -> &HierarchicalTree {
-        &self.state.tree
-    }
-
     /// Whether this map was built over exactly the replica membership of `targets`
     /// (same replica set bound to the same nodes, order-insensitive).
     pub fn covers_membership(&self, targets: &[ReplicaTarget]) -> bool {
@@ -143,18 +139,17 @@ impl ClusterMap {
             .map(|idx| &self.state.targets[idx])
     }
 
-    /// Select disjoint target indices into a caller-provided buffer (zero heap allocation).
-    pub fn select_target_indices_into(
+    /// Select disjoint target indices for a placement key without cloning `ReplicaTarget` strings.
+    pub fn select_target_indices(
         &self,
         key: ChunkId,
         count: usize,
         required_bytes: u64,
         policy: &PlacementPolicy,
         exclude_replicas: &BTreeSet<ReplicaId>,
-        out: &mut Vec<usize>,
-    ) -> Result<()> {
+    ) -> Result<Vec<usize>> {
         policy.validate()?;
-        out.clear();
+        let mut out = Vec::with_capacity(count);
         let mut state = SelectionState::new();
         for &rep in exclude_replicas {
             if let Some(l_idx) = self.state.tree.leaf_index(rep) {
@@ -171,26 +166,6 @@ impl ClusterMap {
                 enforce_primary_affinity: true,
             },
             &mut state,
-            out,
-        )
-    }
-
-    /// Select disjoint target indices for a placement key without cloning `ReplicaTarget` strings.
-    pub fn select_target_indices(
-        &self,
-        key: ChunkId,
-        count: usize,
-        required_bytes: u64,
-        policy: &PlacementPolicy,
-        exclude_replicas: &BTreeSet<ReplicaId>,
-    ) -> Result<Vec<usize>> {
-        let mut out = Vec::with_capacity(count);
-        self.select_target_indices_into(
-            key,
-            count,
-            required_bytes,
-            policy,
-            exclude_replicas,
             &mut out,
         )?;
         Ok(out)

@@ -23,7 +23,7 @@ use scalar::xor_slices_scalar;
 ///
 /// # Panics
 /// Panics if `dst.len() != src.len()`.
-pub fn xor_slices(dst: &mut [u8], src: &[u8]) {
+pub(crate) fn xor_slices(dst: &mut [u8], src: &[u8]) {
     assert_eq!(dst.len(), src.len(), "xor_slices length mismatch");
     if dst.is_empty() {
         return;
@@ -73,7 +73,7 @@ pub fn xor_slices(dst: &mut [u8], src: &[u8]) {
 ///
 /// # Panics
 /// Panics if `dst.len() != src.len()`.
-pub fn gf_mul_add(dst: &mut [u8], src: &[u8], coeff: u8) {
+pub(crate) fn gf_mul_add(dst: &mut [u8], src: &[u8], coeff: u8) {
     assert_eq!(dst.len(), src.len(), "gf_mul_add length mismatch");
     if dst.is_empty() || coeff == 0 {
         return;
@@ -129,7 +129,7 @@ pub fn gf_mul_add(dst: &mut [u8], src: &[u8], coeff: u8) {
 ///
 /// # Panics
 /// Panics if `dst.len() != src.len()`.
-pub fn gf_mul_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
+pub(crate) fn gf_mul_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
     assert_eq!(dst.len(), src.len(), "gf_mul_slice length mismatch");
     if dst.is_empty() {
         return;

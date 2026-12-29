@@ -5,10 +5,10 @@ use crate::policy::{
     FailureDomain, PlacementPolicy, SelectionState, build_tier_passes, compute_label_bloom,
     count_preferred_matches, tier_bit, tier_priority_rank,
 };
-use crate::rank::{hash64_bytes, pick_child, seed_from_chunk, splitmix64};
+use crate::rank::{hash64_bytes, pick_child, seed_from_chunk};
 use crate::replication::ReplicaTarget;
 use contracts::replication::ReplicaId;
-use model::{ChunkId, Error, Result};
+use model::{ChunkId, Error, Result, splitmix64};
 use std::cmp::Reverse;
 
 const PREFERRED_SAMPLE_PROBES: usize = 4;

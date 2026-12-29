@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use crate::{ErasureCodec, Error, ReedSolomon};
-use model::STRIPE_CHUNK_BYTES;
+use crate::{ErasureCodec, ReedSolomon};
+use model::{Error, STRIPE_CHUNK_BYTES};
 
 fn det_bytes(seed: u64, len: usize) -> Vec<u8> {
     let mut s = (seed ^ 0x9E37_79B9_7F4A_7C15).max(1);
@@ -81,7 +81,7 @@ fn rs_combinations_pure_xor_and_fail_closed() {
         let mut p_head = vec![true; total];
         p_head[..=m].fill(false);
         assert!(matches!(
-            rs.reconstruct(&mut orig.clone(), &p_head),
+            rs.plan_reconstruct(&p_head),
             Err(Error::Corruption(_))
         ));
         let mut p_tail = vec![true; total];
@@ -100,14 +100,18 @@ fn rs_combinations_pure_xor_and_fail_closed() {
     );
     let rs42 = ReedSolomon::new(4, 2).unwrap();
     let mut z = encode_all(&rs42, 0, 1);
-    rs42.reconstruct(&mut z, &[false, true, true, false, true, true])
+    let z_plan = rs42
+        .plan_reconstruct(&[false, true, true, false, true, true])
         .unwrap();
+    rs42.reconstruct_with_plan(&z_plan, &mut z).unwrap();
     assert!(z.iter().all(Vec::is_empty));
     let orig = encode_all(&rs42, STRIPE_CHUNK_BYTES + 313, 42);
     let mut big = orig.clone();
     big[1].fill(0);
     big[4].fill(0);
-    rs42.reconstruct(&mut big, &[true, false, true, true, false, true])
+    let big_plan = rs42
+        .plan_reconstruct(&[true, false, true, true, false, true])
         .unwrap();
+    rs42.reconstruct_with_plan(&big_plan, &mut big).unwrap();
     assert_eq!(big, orig);
 }

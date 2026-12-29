@@ -43,7 +43,7 @@ pub struct RsDecodePlan {
 
 impl RsDecodePlan {
     /// Returns the sorted surviving shard indices read by this plan.
-    pub fn shards_read(&self) -> &[usize] {
+    pub(crate) fn shards_read(&self) -> &[usize] {
         &self.shards_read
     }
 
@@ -305,18 +305,6 @@ impl ReedSolomon {
         workers: usize,
     ) -> Result<()> {
         self.reconstruct_with_plan_inner(plan, shards, Some(workers))
-    }
-
-    /// Reconstructs all missing shards (`!present[i]`) in place and returns the
-    /// sorted list of surviving shard indices read during reconstruction.
-    pub fn reconstruct<S: AsMut<[u8]>>(
-        &self,
-        shards: &mut [S],
-        present: &[bool],
-    ) -> Result<Vec<usize>> {
-        let plan = self.plan_reconstruct(present)?;
-        self.reconstruct_with_plan(&plan, shards)?;
-        Ok(plan.shards_read)
     }
 }
 
