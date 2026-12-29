@@ -264,7 +264,7 @@ impl Directory for CatalogClient {
             lease_id,
             released: false,
         };
-        let guard = leases.enter_with_grant(&conn, instance.dataset, Some((lease, ttl)))?;
+        let guard = leases.enter_with_grant(&conn, instance.dataset, lease, ttl)?;
         self.shared.resolution.insert(Kind::Bucket, name, instance);
         Ok(BucketAdmission {
             instance,
