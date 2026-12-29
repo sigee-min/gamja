@@ -1481,7 +1481,8 @@ name="shop-race"
             ServiceId::S3,
             http::Request::delete(path).body(Bytes::new())?,
         )
-        .await?;
+        .await
+        .map_err(|err| format!("DELETE {path}: {err}"))?;
     }
 
     let reader = DriverSet::standard(
