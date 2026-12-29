@@ -7,7 +7,7 @@ use crate::{config, protocol::PublishGrant};
 use contracts::block::VolumeId;
 use parking_lot::Mutex;
 use std::{
-    collections::BTreeMap,
+    collections::BTreeSet,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -15,42 +15,34 @@ use std::{
 use tonic::Status;
 
 struct DeviceReservation<'a> {
-    devices: &'a Mutex<BTreeMap<String, Option<kernel::Device>>>,
+    slots: &'a Mutex<BTreeSet<String>>,
     volume_id: Option<String>,
 }
 
 impl<'a> DeviceReservation<'a> {
-    fn reserve(
-        devices: &'a Mutex<BTreeMap<String, Option<kernel::Device>>>,
-        volume_id: String,
-    ) -> Result<Self, Status> {
-        let mut map = devices.lock();
-        if !map.contains_key(&volume_id) && map.len() >= MAX_VOLUMES {
+    fn reserve(slots: &'a Mutex<BTreeSet<String>>, volume_id: String) -> Result<Self, Status> {
+        let mut occupied = slots.lock();
+        if !occupied.contains(&volume_id) && occupied.len() >= MAX_VOLUMES {
             return Err(Status::resource_exhausted(
                 "worker Block device budget reached",
             ));
         }
-        map.insert(volume_id.clone(), None);
+        occupied.insert(volume_id.clone());
         Ok(Self {
-            devices,
+            slots,
             volume_id: Some(volume_id),
         })
     }
 
-    fn commit(mut self, device: kernel::Device) {
-        if let Some(volume_id) = self.volume_id.take() {
-            self.devices.lock().insert(volume_id, Some(device));
-        }
+    fn commit(mut self) {
+        self.volume_id = None;
     }
 }
 
 impl Drop for DeviceReservation<'_> {
     fn drop(&mut self) {
         if let Some(volume_id) = self.volume_id.take() {
-            let mut map = self.devices.lock();
-            if matches!(map.get(&volume_id), Some(None)) {
-                map.remove(&volume_id);
-            }
+            self.slots.lock().remove(&volume_id);
         }
     }
 }
@@ -76,7 +68,7 @@ impl State {
                     "a different generation is still staged",
                 ));
             }
-            if let Some(device) = kernel::Device::adopt(
+            if kernel::adopt(
                 &self.directory,
                 volume,
                 &grant,
@@ -84,8 +76,9 @@ impl State {
                 record.device,
             )
             .map_err(status)?
+            .is_some()
             {
-                self.devices.lock().insert(id, Some(device));
+                self.slots.lock().insert(id);
                 return Ok(());
             }
             if !record.targets.is_empty() {
@@ -94,8 +87,8 @@ impl State {
                 ));
             }
         }
-        let reservation = DeviceReservation::reserve(&self.devices, id)?;
-        let device = kernel::Device::open(
+        let reservation = DeviceReservation::reserve(&self.slots, id)?;
+        let device = kernel::open(
             &self.directory,
             volume,
             &grant,
@@ -106,14 +99,14 @@ impl State {
         Record {
             grant,
             stage,
-            device: device.rdev(),
+            device,
             kernel_writer: self.writer,
             relocation: None,
             targets: Vec::new(),
         }
         .save(&path)
         .map_err(status)?;
-        reservation.commit(device);
+        reservation.commit();
         Ok(())
     }
 
@@ -136,7 +129,7 @@ impl State {
                 "publish context differs from the staged attachment",
             ));
         }
-        let device = kernel::Device::adopt(
+        let device_path = kernel::adopt(
             &self.directory,
             volume,
             &grant,
@@ -145,8 +138,7 @@ impl State {
         )
         .map_err(status)?
         .ok_or_else(|| Status::failed_precondition("staged kernel Block device is missing"))?;
-        let device_path = device.path().to_owned();
-        self.devices.lock().insert(id.to_owned(), Some(device));
+        self.slots.lock().insert(id.to_owned());
         let owned = record.targets.contains(&target);
         match Target::inspect(&target).map_err(status)? {
             Target::Block(number) => {
@@ -253,7 +245,7 @@ impl State {
         }
         kernel::detach(&self.directory, volume, &record.grant, record.kernel_writer)
             .map_err(status)?;
-        self.devices.lock().remove(id);
+        self.slots.lock().remove(id);
         Record::remove(&path).map_err(status)
     }
 }

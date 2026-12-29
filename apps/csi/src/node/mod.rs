@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use record::Record;
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::BTreeSet,
     fs::{File, OpenOptions},
     io,
     path::PathBuf,
@@ -48,8 +48,7 @@ struct State {
     kubelet: PathBuf,
     writer: [u8; 16],
     credentials: Credentials,
-    // `None` reserves a slot while `kernel::Device::open` is in flight; `Some` is a mounted device.
-    devices: Mutex<BTreeMap<String, Option<kernel::Device>>>,
+    slots: Mutex<BTreeSet<String>>,
 }
 
 impl Node {
@@ -93,7 +92,7 @@ impl Node {
                 kubelet,
                 writer,
                 credentials: config.credentials,
-                devices: Mutex::new(BTreeMap::new()),
+                slots: Mutex::new(BTreeSet::new()),
             }),
             gate: KeyedGate::default_bounded(),
             node_id,

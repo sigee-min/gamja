@@ -139,7 +139,7 @@ impl State {
                 "relocation does not match the staged kernel writer",
             ));
         }
-        if kernel::Device::adopt(
+        if kernel::adopt(
             &self.directory,
             volume,
             &record.grant,
@@ -246,7 +246,7 @@ impl State {
                 record.save(&path).map_err(status)?;
             }
             if matches!(
-                kernel::Device::adopt(
+                kernel::adopt(
                     &self.directory,
                     volume,
                     &record.grant,
@@ -268,7 +268,7 @@ impl State {
             }
             // A previous invocation may have changed the kernel map before saving the record.
             // Confirm the exact successor on the recorded device before writing or resuming.
-            kernel::Device::adopt(&self.directory, volume, &grant, self.writer, record.device)
+            kernel::adopt(&self.directory, volume, &grant, self.writer, record.device)
                 .map_err(status)?
                 .ok_or_else(|| {
                     Status::failed_precondition(
@@ -278,7 +278,7 @@ impl State {
             record.grant = grant;
             record.save(&path).map_err(status)?;
         }
-        let device = kernel::Device::adopt(
+        kernel::adopt(
             &self.directory,
             volume,
             &record.grant,
@@ -298,9 +298,7 @@ impl State {
         .map_err(status)?;
         record.relocation = None;
         record.save(&path).map_err(status)?;
-        self.devices
-            .lock()
-            .insert(intent.change.volume, Some(device));
+        self.slots.lock().insert(intent.change.volume);
         Ok(())
     }
 }
