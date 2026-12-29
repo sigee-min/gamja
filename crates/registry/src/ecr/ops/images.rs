@@ -154,7 +154,9 @@ pub(crate) fn describe_images(
         }
         let mut unique = BTreeMap::new();
         for id in ids {
-            let rec = resolve_requested_id(state, &repo.name, &id)?;
+            let reference =
+                image_reference(&id).map_err(|(_, _, msg)| EcrError::invalid_parameter(msg))?;
+            let rec = resolve_image(state, &repo.name, reference, &id)?;
             unique.insert(rec.digest.clone(), rec);
         }
         (unique.into_values().collect(), false)

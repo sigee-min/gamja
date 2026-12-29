@@ -621,6 +621,15 @@ async fn ecr_images_batch_ops_and_oci_cross_protocol_roundtrip() {
     assert_eq!(desc["imageDetails"][0]["imageManifestMediaType"], IMAGE);
     assert!(desc["imageDetails"][0]["imagePushedAt"].as_u64().unwrap() > 0);
 
+    ecr_err(
+        &srv,
+        "DescribeImages",
+        json!({"repositoryName": "cross/app", "imageIds": [{"imageTag": "v1", "imageDigest": m2_d}]}),
+        Some("reader"),
+        "ImageNotFoundException",
+    )
+    .await;
+
     // 5. BatchGetImage returns manifests + per-item failures.
     let batch_get = ecr_ok(
         &srv,
