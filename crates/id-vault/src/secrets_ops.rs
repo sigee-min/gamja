@@ -7,7 +7,7 @@ use crate::{
         SK_META, SK_VER_PREFIX, SecretMeta, SecretRequestOpts, SecretVersionRecord, SecretsManager,
         group_version_stages, meta_to_json, normalize_branch, parse_string_list, secret_pk,
     },
-    tables::{ListRequest, decode_payload},
+    tables::{ListRequest, QueryIndex, decode_payload},
 };
 use contracts::{
     authz::MAX_PRINCIPAL_TAGS,
@@ -151,20 +151,18 @@ impl SecretsManager {
             body,
             Self::SECRET_PAGE,
         )?;
-        let (out, next) = self.store.list_page(
-            self.store.tenant_group(&gsi_pk, Some(&sk_prefix)),
-            page,
-            |item| {
-                if !matches!(item.get("sk"),Some(AttributeValue::S(sk)) if sk == SK_META) {
-                    return Ok(None);
-                }
-                let meta: SecretMeta = decode_payload(&item)?;
-                Ok((meta.tenant == tenant
-                    && meta.branch == branch
-                    && (include_planned || meta.deleted_at_ms.is_none()))
-                .then(|| meta_to_json(&meta)))
-            },
-        )?;
+        let (out, next) =
+            self.store
+                .list_page(QueryIndex::TenantGroup(Some(&sk_prefix)), page, |item| {
+                    if !matches!(item.get("sk"),Some(AttributeValue::S(sk)) if sk == SK_META) {
+                        return Ok(None);
+                    }
+                    let meta: SecretMeta = decode_payload(&item)?;
+                    Ok((meta.tenant == tenant
+                        && meta.branch == branch
+                        && (include_planned || meta.deleted_at_ms.is_none()))
+                    .then(|| meta_to_json(&meta)))
+                })?;
         self.audit
             .ok(tenant, caller.principal.arn(), sm_act::LIST_SECRETS, "*")?;
         let mut response = json!({});
@@ -201,7 +199,7 @@ impl SecretsManager {
         )?;
         let (items, next) =
             self.store
-                .list_page(self.store.versions(&pk, SK_VER_PREFIX), page, |item| {
+                .list_page(QueryIndex::Primary(Some(SK_VER_PREFIX)), page, |item| {
                     Ok(Some(item))
                 })?;
         let versions = version_summaries(items, &meta.version_stages)?;

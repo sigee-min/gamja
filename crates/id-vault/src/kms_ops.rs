@@ -6,7 +6,7 @@ use crate::{
     json_fields::{parse_tags_kv, req_str},
     kms::{KmsService, PK_ALIAS_PREFIX, SK_META, alias_pk, decode_b64_arg, key_meta_json},
     kms_crypto::verify_with_key,
-    tables::{ListRequest, decode_payload},
+    tables::{ListRequest, QueryIndex, decode_payload},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::{authz::MAX_PRINCIPAL_TAGS, iam_actions::kms as kms_act, table::AttributeValue};
@@ -68,22 +68,21 @@ impl KmsService {
                     .map(|key| key.key_id)
             })
             .transpose()?;
-        let (out, next) =
-            self.store
-                .list_page(self.store.tenant_group(&gsi_pk, None), page, |item| {
-                    let rec: crate::kms::KmsAliasRecord = decode_payload(&item)?;
-                    if rec.tenant == tenant
-                        && target.as_ref().is_none_or(|id| id == &rec.target_key_id)
-                    {
-                        return Ok(Some(json!({
-                            "AliasName": rec.alias_name,
-                            "AliasArn": rec.alias_arn,
-                            "TargetKeyId": rec.target_key_id,
-                        })));
-                    }
+        let (out, next) = self
+            .store
+            .list_page(QueryIndex::TenantGroup(None), page, |item| {
+                let rec: crate::kms::KmsAliasRecord = decode_payload(&item)?;
+                if rec.tenant == tenant && target.as_ref().is_none_or(|id| id == &rec.target_key_id)
+                {
+                    return Ok(Some(json!({
+                        "AliasName": rec.alias_name,
+                        "AliasArn": rec.alias_arn,
+                        "TargetKeyId": rec.target_key_id,
+                    })));
+                }
 
-                    Ok(None)
-                })?;
+                Ok(None)
+            })?;
         self.audit
             .ok(tenant, caller.principal.arn(), kms_act::LIST_ALIASES, "*")?;
         Ok(inventory("Aliases", out, next))
@@ -117,18 +116,18 @@ impl KmsService {
             KMS_PAGE,
         )?;
 
-        let (out, next) =
-            self.store
-                .list_page(self.store.tenant_group(&gsi_pk, None), page, |item| {
-                    if item.get("sk") == Some(&AttributeValue::S(SK_META.to_owned())) {
-                        let meta: crate::kms::KmsKeyMeta = decode_payload(&item)?;
-                        if meta.tenant == tenant {
-                            return Ok(Some(json!({ "KeyId": meta.key_id, "KeyArn": meta.arn })));
-                        }
+        let (out, next) = self
+            .store
+            .list_page(QueryIndex::TenantGroup(None), page, |item| {
+                if item.get("sk") == Some(&AttributeValue::S(SK_META.to_owned())) {
+                    let meta: crate::kms::KmsKeyMeta = decode_payload(&item)?;
+                    if meta.tenant == tenant {
+                        return Ok(Some(json!({ "KeyId": meta.key_id, "KeyArn": meta.arn })));
                     }
+                }
 
-                    Ok(None)
-                })?;
+                Ok(None)
+            })?;
         self.audit
             .ok(tenant, caller.principal.arn(), kms_act::LIST_KEYS, "*")?;
         Ok(inventory("Keys", out, next))
