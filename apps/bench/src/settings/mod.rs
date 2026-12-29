@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::{env, ffi::OsString, path::PathBuf};
 
 pub const MAX_ITERATIONS: usize = 100_000;
-pub const USAGE: &str = "Usage: gamja-bench <NEW-directory> [--iterations N] [--bytes N] [--groups N]\n  [--range-bytes N] [--seed N] [--cache-bytes N] [--capacity-bytes N] [--json] [--vector-bench] [--kv-bench] [--suite] [--filter all|vector|storage|table|s3|branch]\n\nSerial closed-loop native storage API benchmark (or ANN/Hybrid/MaxSim with --vector-bench, KV hotpath with --kv-bench, full runtime hot-path suite with --suite) over a NEW regular sparse image.\nExisting paths are always refused. Real block devices, network and production SLOs are not measured.";
+pub const USAGE: &str = "Usage: gamja-bench <NEW-directory> [--iterations N] [--bytes N] [--groups N]\n  [--range-bytes N] [--seed N] [--cache-bytes N] [--capacity-bytes N] [--json] [--vector-bench] [--kv-bench] [--suite] [--filter all|vector|s3|branch]\n\nSerial closed-loop native storage API benchmark (or ANN/Hybrid/MaxSim with --vector-bench, KV hotpath with --kv-bench, vector/S3 hot-path suite with --suite) over a NEW regular sparse image.\nExisting paths are always refused. Real block devices, network and production SLOs are not measured.";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Settings {
@@ -80,13 +80,8 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
             "--cache-bytes" => metadata_cache_bytes = number(value()?)?,
             "--filter" => {
                 let raw = value()?.to_str().ok_or("filter must be UTF-8")?;
-                if !matches!(
-                    raw,
-                    "all" | "vector" | "storage" | "table" | "s3" | "branch"
-                ) {
-                    return Err(
-                        "filter must be one of: all, vector, storage, table, s3, branch".into(),
-                    );
+                if !matches!(raw, "all" | "vector" | "s3" | "branch") {
+                    return Err("filter must be one of: all, vector, s3, branch".into());
                 }
                 suite_filter = raw.to_owned();
             }
@@ -108,6 +103,9 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
     let mode_count = usize::from(vector_bench) + usize::from(kv_bench) + usize::from(suite_bench);
     if mode_count > 1 {
         return Err("--vector-bench, --kv-bench, and --suite are mutually exclusive".into());
+    }
+    if suite_bench && suite_filter == "branch" {
+        return Err("--suite filter must be one of: all, vector, s3".into());
     }
     settings.validate()?;
     Ok(Some(Args {

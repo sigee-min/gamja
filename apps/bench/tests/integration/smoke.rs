@@ -115,6 +115,7 @@ fn rejects_unbounded_workload_capacity_and_cache_bounds_before_creating_output()
         vec!["--capacity-bytes", "1099511631872"],
         vec!["--capacity-bytes", "268435457"],
         vec!["--cache-bytes", "67108864"],
+        vec!["--suite", "--filter", "branch"],
     ]
     .iter()
     .enumerate()
