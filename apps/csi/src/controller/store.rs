@@ -5,7 +5,7 @@ use crate::config::{self, Route};
 use contracts::table::{
     AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar,
     PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableId, TableKey,
-    TransactWriteAction, TransactWriteReq, platform_specs::csi_platform_table_specs,
+    TransactWriteAction, TransactWriteReq, platform_specs::csi_volumes_spec,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -86,9 +86,9 @@ pub(super) struct PlatformTableCsiStore {
 }
 
 impl PlatformTableCsiStore {
-    /// Ensure `_gamja.csi.*` platform tables exist and verify cluster identity ownership.
+    /// Ensure `_gamja.csi.volumes` exists and verify cluster identity ownership.
     pub(super) fn open(client: PlatformTableClient, cluster: &[u8; 16]) -> Result<Self> {
-        let ids = client.ensure_tables(&csi_platform_table_specs())?;
+        let ids = client.ensure_tables(&[csi_volumes_spec()])?;
         let volumes_table = ids
             .first()
             .copied()

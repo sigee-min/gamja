@@ -248,14 +248,10 @@ macro_rules! catalog {
                     table(string("db_id"), Some(string("index_key")));
                 pub rdb_roles_spec: "roles" =>
                     table(string("cluster_id"), Some(string("role_name")));
-                pub rdb_snapshots_spec: "snapshots" =>
-                    table(string("db_id"), Some(string("snapshot_id")));
             }
-            Csi "csi" 13 Branchable [csi_platform_table_specs] {
+            Csi "csi" 13 Branchable [] {
                 pub csi_volumes_spec: "volumes" =>
                     table(string("cluster_id"), Some(string("record_key")));
-                pub csi_snapshots_spec: "snapshots" =>
-                    table(string("cluster_id"), Some(string("snapshot_id")));
             }
             Console "console" 14 Branchable [] {
                 pub console_owners_spec: "owners" =>

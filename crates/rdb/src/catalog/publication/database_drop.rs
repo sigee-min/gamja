@@ -14,7 +14,6 @@ impl RdbCatalog {
             (tables.indexes, "index_key"),
             (tables.tables, "table_key"),
             (tables.schemas, "schema_name"),
-            (tables.snapshots, "snapshot_id"),
         ] {
             let page = self.client.tables().query_settled(&Self::partition(
                 table_id,

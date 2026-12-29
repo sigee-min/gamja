@@ -1,4 +1,4 @@
-//! Wiring for the CSI controller backed by `_gamja.csi.*` platform tables, Zero-Touch mTLS
+//! Wiring for the CSI controller backed by `_gamja.csi.volumes`, Zero-Touch mTLS
 //! (`transport::BootstrapConfig`), and pooled `AgentPool` `BlockAdminClient` discovery.
 mod control;
 mod rpc;
