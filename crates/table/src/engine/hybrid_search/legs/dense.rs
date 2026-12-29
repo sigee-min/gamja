@@ -1,13 +1,14 @@
 use crate::{
     engine::{
         TableEngine,
-        branch_search::{
-            TopKEntry, delta::BranchDelta, dense::run_bounded_dense_expansion, push_top_k,
-        },
+        branch_search::{TopKEntry, delta::BranchDelta, push_top_k},
         codec::{SpfreshMapEntry, decode_vec_delta_into, snapshot_row_is_visible},
         hybrid::cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
         hybrid_search::fusion::{DenseLegHits, FilterConstraint, FilterStage, resolve_key},
-        vector_search::{CachedSpfreshIndex, DenseCandidateQuery, LoadedSearchList, cmp_table_key},
+        vector_search::{
+            CachedSpfreshIndex, DenseCandidateQuery, LoadedSearchList, cmp_table_key,
+            run_bounded_dense_expansion, score_dense_delta,
+        },
     },
     keys,
 };
@@ -157,29 +158,19 @@ pub(in crate::engine::hybrid_search) fn run_branch_dense_leg(
 
     // Set 2 + Set 3: Exact SIMD scoring of changed rows passing payload filter.
     if !delta.live_rows.is_empty() && leg_k > 0 {
-        let matrix = delta.dense_matrix(spec);
-        let metric = spec.metric;
         let mut heap: BinaryHeap<TopKEntry<false, ()>> = BinaryHeap::with_capacity(leg_k.min(1024));
         for (key, dist) in combined.drain(..) {
             push_top_k(&mut heap, leg_k, dist, || key, || ());
         }
-        for (&live_idx, vec_slice) in matrix
-            .live_indices
-            .iter()
-            .zip(matrix.vectors.chunks_exact(matrix.dim))
-        {
-            if delta_mask.is_some_and(|m| !m[live_idx]) {
-                continue;
-            }
-            let dist = metric.distance(query, vec_slice);
-            push_top_k(
-                &mut heap,
-                leg_k,
-                dist,
-                || delta.live_rows[live_idx].key.clone(),
-                || (),
-            );
-        }
+        score_dense_delta(
+            spec,
+            query,
+            delta,
+            leg_k,
+            &mut heap,
+            |idx| Ok(delta_mask.is_none_or(|m| m[idx])),
+            |_| (),
+        )?;
         return Ok(heap
             .into_sorted_vec()
             .into_iter()

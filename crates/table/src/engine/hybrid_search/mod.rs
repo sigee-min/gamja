@@ -12,16 +12,14 @@ use self::{
         materialize_multivec_items,
     },
     legs::{
-        plan_payload_filter, run_branch_dense_leg, run_dense_leg, run_multivec_leg, run_sparse_leg,
+        plan_payload_filter, run_branch_dense_leg, run_branch_sparse_leg, run_dense_leg,
+        run_multivec_leg, run_sparse_leg,
     },
 };
 use crate::{
     engine::{
         TableEngine,
-        branch_search::{
-            TopKEntry, build_delta_payload_mask, collect_branch_delta, push_top_k,
-            sparse::run_branch_sparse_leg,
-        },
+        branch_search::{TopKEntry, build_delta_payload_mask, collect_branch_delta, push_top_k},
         codec::snapshot_row_is_visible,
         hybrid::cache::resolve_doc_key_from_snap,
         vector_search::with_fallible_candidate_filter,
