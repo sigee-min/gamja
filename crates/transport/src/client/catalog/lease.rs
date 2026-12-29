@@ -36,12 +36,7 @@ impl Drop for SharedDatasetLease {
 
 fn offload_release_slot(slot: Arc<SharedLeaseSlot>) {
     if let Ok(rt) = crate::rpc::rpc_runtime() {
-        rt.spawn_blocking(move || {
-            let remote = slot.inner.lock().take();
-            if let Some(remote) = remote {
-                let _ = remote.lease.release();
-            }
-        });
+        rt.spawn_blocking(move || retire_and_release_slot(&slot));
     }
 }
 
@@ -274,40 +269,34 @@ impl SharedLeaseManager {
     }
 
     pub(super) fn invalidate_and_release(&self, dataset: DatasetId) {
-        let slot = self.shards[shard_index(dataset)].write().remove(&dataset);
+        let slot = self.shards[shard_index(dataset)]
+            .read()
+            .get(&dataset)
+            .cloned();
         if let Some(slot) = slot {
-            retire_and_release_slot(&slot);
+            self.release_slot(&slot);
         }
+    }
+
+    fn release_slot(&self, slot: &Arc<SharedLeaseSlot>) {
+        // Keep the slot discoverable until the Agent has answered the release.
+        // An exclusive operation can then join an in-flight idle eviction.
+        retire_and_release_slot(slot);
+        self.remove_if_same(slot.dataset, slot);
     }
 
     pub(super) fn release_all_idle(&self) {
         for shard in &self.shards {
-            let idle_datasets: Vec<DatasetId> = {
-                let guard = shard.read();
-                guard
-                    .iter()
-                    .filter(|(_, slot)| slot.active_refs.load(Ordering::SeqCst) == 0)
-                    .map(|(&ds, _)| ds)
-                    .collect()
-            };
-            if idle_datasets.is_empty() {
-                continue;
-            }
-            let mut to_release = Vec::with_capacity(idle_datasets.len());
-            {
-                let mut guard = shard.write();
-                for ds in idle_datasets {
-                    if guard
-                        .get(&ds)
-                        .is_some_and(|slot| slot.active_refs.load(Ordering::SeqCst) == 0)
-                        && let Some(slot) = guard.remove(&ds)
-                    {
-                        to_release.push(slot);
-                    }
+            let idle: Vec<_> = shard
+                .read()
+                .values()
+                .filter(|slot| slot.active_refs.load(Ordering::SeqCst) == 0)
+                .cloned()
+                .collect();
+            for slot in idle {
+                if slot.active_refs.load(Ordering::SeqCst) == 0 {
+                    self.release_slot(&slot);
                 }
-            }
-            for slot in to_release {
-                retire_and_release_slot(&slot);
             }
         }
     }
@@ -364,7 +353,8 @@ impl Drop for SharedLeaseManager {
     }
 }
 
-fn retire_and_release_slot(slot: &Arc<SharedLeaseSlot>) {
+fn retire_and_release_slot(slot: &SharedLeaseSlot) {
+    let _op = slot.lease_op_lock.lock();
     slot.mark_retired();
     if slot.active_refs.load(Ordering::SeqCst) == 0 {
         let remote = slot.inner.lock().take();
@@ -402,29 +392,26 @@ async fn run_maintainer(
         let Some(mgr) = weak_mgr.upgrade() else {
             break;
         };
-        let snapshot: Vec<(DatasetId, Arc<SharedLeaseSlot>)> = mgr
+        let snapshot: Vec<Arc<SharedLeaseSlot>> = mgr
             .shards
             .iter()
             .flat_map(|shard| {
                 let guard = shard.read();
-                guard
-                    .iter()
-                    .map(|(&ds, s)| (ds, Arc::clone(s)))
-                    .collect::<Vec<_>>()
+                guard.values().cloned().collect::<Vec<_>>()
             })
             .collect();
         let now = Instant::now();
         let now_ms = elapsed_ms(mgr.epoch_start);
 
-        for (dataset, slot) in snapshot {
+        for slot in snapshot {
             if slot.active_refs.load(Ordering::SeqCst) == 0 {
                 let idle_since = slot.last_idle_ms.load(Ordering::Acquire);
-                if now_ms.saturating_sub(idle_since) >= grace_ms {
-                    slot.mark_retired();
-                    mgr.remove_if_same(dataset, &slot);
-                    if slot.active_refs.load(Ordering::SeqCst) == 0 {
-                        offload_release_slot(slot);
-                    }
+                if now_ms.saturating_sub(idle_since) >= grace_ms
+                    && let Ok(rt) = crate::rpc::rpc_runtime()
+                    && !slot.retired.swap(true, Ordering::SeqCst)
+                {
+                    let mgr = Arc::clone(&mgr);
+                    rt.spawn_blocking(move || mgr.release_slot(&slot));
                 }
                 continue;
             }
