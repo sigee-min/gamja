@@ -24,41 +24,16 @@ pub async fn assert_zero_copy(
         get_range_calls: AtomicUsize,
     }
     impl contracts::ObjectService for CountingUserObjects {
-        fn cloning(&self) -> Option<&dyn contracts::ObjectCloning> {
-            self.inner.cloning()
-        }
-        fn publication(&self) -> Option<&dyn contracts::ObjectPublication> {
-            self.inner.publication()
-        }
-        fn head_object(
-            &self,
-            dataset: model::DatasetId,
-            key: &str,
-        ) -> model::Result<model::ObjectInfo> {
-            self.inner.head_object(dataset, key)
-        }
-        fn put_object(
-            &self,
-            dataset: model::DatasetId,
-            key: &str,
-            input: &mut dyn std::io::Read,
-            condition: model::ObjectCondition,
-            metadata: &[u8],
-        ) -> model::Result<model::PutOutcome> {
-            self.inner
-                .put_object(dataset, key, input, condition, metadata)
-        }
-        fn put_object_bytes(
-            &self,
-            dataset: model::DatasetId,
-            key: &str,
-            bytes: &[u8],
-            condition: model::ObjectCondition,
-            metadata: &[u8],
-        ) -> model::Result<model::PutOutcome> {
-            self.inner
-                .put_object_bytes(dataset, key, bytes, condition, metadata)
-        }
+        contracts::delegate_object_service!(self => self.inner;
+            cloning,
+            publication,
+            head_object,
+            put_object,
+            put_object_bytes,
+            delete_object,
+            list_objects,
+            rename_object,
+        );
         fn get_range(
             &self,
             object: &model::ObjectInfo,
@@ -68,31 +43,6 @@ pub async fn assert_zero_copy(
         ) -> model::Result<()> {
             self.get_range_calls.fetch_add(1, Ordering::Relaxed);
             self.inner.get_range(object, offset, length, output)
-        }
-        fn delete_object(
-            &self,
-            dataset: model::DatasetId,
-            key: &str,
-            condition: model::ObjectCondition,
-        ) -> model::Result<()> {
-            self.inner.delete_object(dataset, key, condition)
-        }
-        fn list_objects(
-            &self,
-            dataset: model::DatasetId,
-            prefix: &str,
-            after: Option<&str>,
-            limit: usize,
-        ) -> model::Result<model::ObjectPage> {
-            self.inner.list_objects(dataset, prefix, after, limit)
-        }
-        fn rename_object(
-            &self,
-            dataset: model::DatasetId,
-            source: &str,
-            target: &str,
-        ) -> model::Result<()> {
-            self.inner.rename_object(dataset, source, target)
         }
     }
 
@@ -106,7 +56,14 @@ pub async fn assert_zero_copy(
     });
     let mut cfg = Config::new(
         persistent,
-        crate::test_support::StaticBucketDirectory::new([("bucket", model::DatasetId(1))]),
+        Arc::new(contracts_test_support::MemCatalog::new(vec![
+            contracts_test_support::MemCatalog::container(
+                contracts::containers::Kind::Bucket,
+                "bucket",
+                1,
+                0,
+            ),
+        ])),
     );
     cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
         "key", "secret",

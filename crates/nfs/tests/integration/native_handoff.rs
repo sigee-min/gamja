@@ -20,11 +20,10 @@ fn bind_handoff(fs: Arc<RealNfsFs>, cfg: Config, tok: HandoffToken) -> nfs::Runn
 
 #[test]
 fn native_planned_handoff_preserves_identity_locks_verifier_and_exactly_once_reply() {
-    let store = Arc::new(MemoryTableStore::default());
     let fs = fs_with_file();
     fs.create(1, "victim", FileKind::File, &Default::default(), None)
         .unwrap();
-    let cfg = Config::with_tables(store.client());
+    let cfg = Config::with_tables(mem_tables());
     let old = start_srv(fs.clone(), cfg.clone());
     let mut a = Client::connect(old.local_addr());
     let (rh, aid) = (a.root(), a.identity(b"persistent-a"));
@@ -109,7 +108,7 @@ fn native_planned_handoff_preserves_identity_locks_verifier_and_exactly_once_rep
 #[test]
 fn crash_restart_invalidates_stateids_and_handoff_respects_expired_leases() {
     let fs = fs_with_file();
-    let cfg = Config::with_tables(Arc::new(MemoryTableStore::default()).client());
+    let cfg = Config::with_tables(mem_tables());
     let old = start_srv(fs.clone(), cfg.clone());
     let mut c = Client::connect(old.local_addr());
     let (root, id) = (c.root(), c.identity(b"crash-client"));
@@ -136,7 +135,7 @@ fn crash_restart_invalidates_stateids_and_handoff_respects_expired_leases() {
 
     // Planned restore does not extend an already expired lease.
     let fs = fs_with_file();
-    let mut cfg = Config::with_tables(Arc::new(MemoryTableStore::default()).client());
+    let mut cfg = Config::with_tables(mem_tables());
     cfg.lease = Duration::from_millis(80);
     let old = start_srv(fs.clone(), cfg.clone());
     let mut c = Client::connect(old.local_addr());

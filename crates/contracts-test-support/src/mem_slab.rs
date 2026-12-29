@@ -18,14 +18,8 @@ pub struct MemSlab {
 }
 
 impl MemSlab {
-    pub fn dead_count(&self) -> usize {
-        self.dead.lock().len()
-    }
     pub fn live_refcounts(&self) -> usize {
         self.live.lock().values().map(|(_, rc)| *rc).sum()
-    }
-    pub fn refcount(&self, ptr: &ExtentPtr) -> usize {
-        self.live.lock()[&ptr.byte_offset].1
     }
     pub fn live_extents(&self) -> usize {
         self.live.lock().len()
@@ -124,7 +118,6 @@ impl SlabPort for MemSlab {
 }
 
 /// Slab readers must never mutate their backing store.
-#[macro_export]
 macro_rules! reject_slab_writes {
     () => {
         fn put(&self, _: &[u8]) -> $crate::model::Result<$crate::contracts::slab::ExtentPtr> {
@@ -165,7 +158,7 @@ macro_rules! reject_slab_writes {
 }
 pub struct InlineOnly;
 impl SlabPort for InlineOnly {
-    crate::reject_slab_writes!();
+    reject_slab_writes!();
     fn get(&self, _: &ExtentPtr) -> Result<Bytes> {
         panic!("unexpected get")
     }

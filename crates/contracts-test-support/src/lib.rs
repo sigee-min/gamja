@@ -69,13 +69,12 @@ pub use watch_delta::watch_delta_snapshot_body;
 /// Test slabs allocate an extent when staging. Record the winning token
 /// without a second pin and roll back a losing concurrent allocation.
 #[derive(Default)]
-pub struct TestPins {
-    pub acquired:
+pub(crate) struct TestPins {
+    pub(crate) acquired:
         parking_lot::Mutex<std::collections::BTreeMap<[u8; 32], contracts::slab::ExtentPtr>>,
-    pub released: parking_lot::Mutex<std::collections::BTreeSet<[u8; 32]>>,
+    pub(crate) released: parking_lot::Mutex<std::collections::BTreeSet<[u8; 32]>>,
 }
 
-#[macro_export]
 macro_rules! test_slab_acquisitions {
     () => {
         fn stage_references(
@@ -108,3 +107,4 @@ macro_rules! test_slab_acquisitions {
         }
     };
 }
+pub(crate) use test_slab_acquisitions;

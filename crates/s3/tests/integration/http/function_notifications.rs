@@ -515,7 +515,14 @@ async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
     });
 
     use contracts::containers::Directory as _;
-    let dir = Arc::new(MutableBucketDirectory::new("allowed-bucket"));
+    let dir = Arc::new(contracts_test_support::MemCatalog::new(vec![
+        contracts_test_support::MemCatalog::container(
+            contracts::containers::Kind::Bucket,
+            "allowed-bucket",
+            1,
+            0,
+        ),
+    ]));
     let other_bucket = dir
         .create(contracts::containers::Create {
             kind: contracts::containers::Kind::Bucket,
@@ -877,88 +884,6 @@ async fn both_puts_preserve_transient_and_permanent_validation_outcomes() {
     );
     assert_eq!(*no_disp_stack.published.lock(), 0);
     srv_none.stop().await;
-}
-
-struct MutableBucketDirectory {
-    buckets: parking_lot::Mutex<Vec<contracts::containers::Container>>,
-    next_rev: std::sync::atomic::AtomicU64,
-}
-
-impl MutableBucketDirectory {
-    fn new(initial: &str) -> Self {
-        Self {
-            buckets: parking_lot::Mutex::new(vec![contracts::containers::Container {
-                id: initial.to_owned(),
-                dataset: 1,
-                kind: contracts::containers::Kind::Bucket,
-                name: initial.to_owned(),
-                revision: 1,
-                slot: 0,
-                read_only: false,
-                creation_token: None,
-            }]),
-            next_rev: std::sync::atomic::AtomicU64::new(2),
-        }
-    }
-}
-
-impl contracts::containers::Directory for MutableBucketDirectory {
-    fn containers(
-        &self,
-        kind: contracts::containers::Kind,
-    ) -> model::Result<Vec<contracts::containers::Container>> {
-        Ok(self
-            .buckets
-            .lock()
-            .iter()
-            .filter(|c| c.kind == kind)
-            .cloned()
-            .collect())
-    }
-
-    fn bucket(&self, name: &str) -> model::Result<model::DatasetId> {
-        self.buckets
-            .lock()
-            .iter()
-            .find(|c| c.name == name)
-            .map(|c| model::DatasetId(c.dataset))
-            .ok_or(model::Error::NotFound)
-    }
-
-    fn enter(&self, _dataset: model::DatasetId) -> model::Result<Box<dyn Send + Sync + 'static>> {
-        Ok(Box::new(()))
-    }
-
-    fn create(
-        &self,
-        req: contracts::containers::Create,
-    ) -> model::Result<contracts::containers::Container> {
-        let rev = self
-            .next_rev
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let c = contracts::containers::Container {
-            id: req.name.clone(),
-            dataset: 1,
-            kind: req.kind,
-            name: req.name,
-            revision: rev,
-            slot: 0,
-            read_only: req.read_only,
-            creation_token: req.creation_token,
-        };
-        self.buckets.lock().push(c.clone());
-        Ok(c)
-    }
-
-    fn delete(
-        &self,
-        _kind: contracts::containers::Kind,
-        name: &str,
-        _revision: u64,
-    ) -> model::Result<()> {
-        self.buckets.lock().retain(|c| c.name != name);
-        Ok(())
-    }
 }
 
 struct SignedGatewayVerifierDispatcher {

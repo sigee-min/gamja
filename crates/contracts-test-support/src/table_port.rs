@@ -252,8 +252,6 @@ impl TablePort for HookedTable {
     }
 }
 
-crate::reject_vector_search!(HookedTable);
-
 /// A test interceptor of data operations leaves the real directory and
 /// platform schema owner in charge of every metadata operation.
 #[macro_export]
@@ -309,11 +307,10 @@ macro_rules! delegate_platform_ensure {
 
 /// Bind the transport's mandatory search capability for tests which
 /// must complete without dispatching any search.
-#[macro_export]
 macro_rules! reject_vector_search {
     ($ty:ty) => {
         impl $crate::contracts::table::VectorSearchPort for $ty {
-            $crate::reject_vector_search!(@methods
+            reject_vector_search!(@methods
                 vector_query(VectorQueryReq) -> VectorQueryResp,
                 compact_vectors(CompactVectorsReq) -> CompactVectorsResp,
                 hybrid_query(HybridQueryReq) -> HybridQueryResp,
@@ -327,3 +324,5 @@ macro_rules! reject_vector_search {
         }
     )+};
 }
+
+reject_vector_search!(HookedTable);

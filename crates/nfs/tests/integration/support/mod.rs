@@ -2,10 +2,7 @@
 #![allow(clippy::disallowed_types, clippy::expect_used, clippy::unwrap_used)]
 use contracts::{
     files::{DirPage, FileAttributes, FileKind, FileSetAttributes, FilesPort},
-    table::{
-        PlatformTableClient, PutItemReq, PutItemResp, TablePort, TransactWriteReq,
-        TransactWriteResp,
-    },
+    table::PlatformTableClient,
 };
 use contracts_test_support::MemTable;
 use nfs::{
@@ -25,49 +22,14 @@ use std::{
     net::TcpStream,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
-#[derive(Default)]
-pub struct MemoryTableStore {
-    pub inner: MemTable,
-    pub fail_after_apply: AtomicBool,
-    pub last_put_bytes: AtomicUsize,
+pub fn mem_tables() -> PlatformTableClient {
+    PlatformTableClient::from_unified(Arc::new(MemTable::new()))
 }
-
-impl MemoryTableStore {
-    pub fn client(self: &Arc<Self>) -> PlatformTableClient {
-        PlatformTableClient::from_unified(Arc::clone(self))
-    }
-}
-
-impl contracts_test_support::TestTablePort for MemoryTableStore {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(&self.inner)
-    }
-    fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
-        if let Some(contracts::table::AttributeValue::B(val)) = req.item.get("val") {
-            self.last_put_bytes.store(val.len(), Ordering::Release);
-        }
-        let resp = self.inner.put_item(req)?;
-        if self.fail_after_apply.swap(false, Ordering::SeqCst) {
-            return Err(model::Error::OutcomeUnknown("lost reply".into()));
-        }
-        Ok(resp)
-    }
-    fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
-        let resp = self.inner.transact_write(req)?;
-        if self.fail_after_apply.swap(false, Ordering::SeqCst) {
-            return Err(model::Error::OutcomeUnknown("lost reply".into()));
-        }
-        Ok(resp)
-    }
-}
-contracts_test_support::impl_table_port!(MemoryTableStore);
-
-contracts_test_support::delegate_table_metadata!(MemoryTableStore, inner);
 
 #[derive(Default)]
 pub struct WriteGate {
