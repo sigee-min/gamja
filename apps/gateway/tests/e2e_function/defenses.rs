@@ -189,9 +189,34 @@ async fn event_sync_and_small_global_limits_apply_before_continue_and_during_str
 }
 
 #[tokio::test]
+async fn short_stream_releases_unused_capacity_and_keeps_buffer_charged() {
+    use gateway_kit::{
+        ByteBudget,
+        http::{BodyLimit, collect_budgeted_body},
+    };
+    use http_body_util::{BodyStream, Full, StreamBody};
+
+    let chunk = bytes::Bytes::from_static(b"chunk");
+    let limit = chunk.len() * 2;
+    let budget = std::sync::Arc::new(ByteBudget::new(limit));
+    let stream = || StreamBody::new(BodyStream::new(Full::new(chunk.clone())));
+    let timeout = Duration::from_secs(1);
+    let body = collect_budgeted_body(stream(), None, BodyLimit::Upfront(limit), &budget, timeout)
+        .await
+        .unwrap();
+    assert_eq!(budget.used(), chunk.len());
+    let incremental = collect_budgeted_body(stream(), None, limit, &budget, timeout)
+        .await
+        .unwrap();
+    assert_eq!(budget.used(), limit);
+    drop((body, incremental));
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
 async fn pre_body_auth_route_limit_and_shared_budget_reject_before_continue() {
     let fixture = Fixture::start(PassRole::Lambda).await;
-    let large = 70 * 1024 * 1024;
+    let large = Fixture::default_test_config().max_body_bytes;
     let mut request = fixture.prepare(Method::POST, FUNCTIONS, None);
     let unsigned = begin_body(&fixture, &request, FUNCTIONS, Some(large)).await;
     let unsigned_id = assert_early_error(unsigned, 403, "AccessDeniedException").await;
@@ -240,27 +265,30 @@ async fn pre_body_auth_route_limit_and_shared_budget_reject_before_continue() {
     assert_early_error(oversized, 413, "RequestTooLargeException").await;
 
     request.headers.insert(AUTHORIZATION, signed);
-    let mut held = begin_body(&fixture, &request, FUNCTIONS, Some(large)).await;
-    let (status, _) = read_head(&mut held).await;
-    assert!(status.starts_with("HTTP/1.1 100 "), "{status}");
-    let rejected = begin_body(&fixture, &request, FUNCTIONS, Some(large)).await;
-    assert_early_error(rejected, 429, "TooManyRequestsException").await;
-
-    // Disconnecting releases the budget even though the client never completed the body.
-    drop(held);
-    timeout(Duration::from_secs(3), async {
-        loop {
-            let mut retried = begin_body(&fixture, &request, FUNCTIONS, Some(large)).await;
-            let (status, _) = read_head(&mut retried).await;
-            if status.starts_with("HTTP/1.1 100 ") {
-                break;
+    // Each new admission requires the preceding disconnect or read failure to release its charge.
+    for (length, malformed) in [(None, false), (None, true), (Some(large), false)] {
+        let mut held = timeout(Duration::from_secs(3), async {
+            loop {
+                let mut stream = begin_body(&fixture, &request, FUNCTIONS, length).await;
+                let (status, _) = read_head(&mut stream).await;
+                if status.starts_with("HTTP/1.1 100 ") {
+                    break stream;
+                }
+                assert!(status.starts_with("HTTP/1.1 429 "), "{status}");
+                sleep(Duration::from_millis(10)).await;
             }
-            assert!(status.starts_with("HTTP/1.1 429 "), "{status}");
-            sleep(Duration::from_millis(10)).await;
+        })
+        .await
+        .unwrap();
+        for competing in [Some(large), None] {
+            let rejected = begin_body(&fixture, &request, FUNCTIONS, competing).await;
+            assert_early_error(rejected, 429, "TooManyRequestsException").await;
         }
-    })
-    .await
-    .unwrap();
+        if malformed {
+            held.get_mut().write_all(b"invalid\r\n").await.unwrap();
+            assert_early_error(held, 400, "InvalidParameterValueException").await;
+        }
+    }
     assert_status(
         &fixture.request(Method::GET, FUNCTIONS, None, &[]).await,
         OK,
