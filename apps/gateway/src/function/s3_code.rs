@@ -10,10 +10,7 @@ use contracts::{SecretString, headers::amz};
 use function::{
     FunctionError, FunctionResult, ports::S3CodeFetcher, runtime::parse_internal_endpoint,
 };
-use gateway_kit::{
-    http::{BodyBudgetGuard, BodyByteBudget},
-    sigv4::VerifiedSigV4Session,
-};
+use gateway_kit::{ByteBudget, ByteLease, sigv4::VerifiedSigV4Session};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
     header::{AUTHORIZATION, HOST},
@@ -33,7 +30,7 @@ pub(crate) struct S3CodeClient {
     endpoint: Option<ParsedUrl>,
     client: HttpClient,
     timeout: Duration,
-    body_budget: Arc<BodyByteBudget>,
+    body_budget: Arc<ByteBudget>,
 }
 
 impl S3CodeClient {
@@ -41,7 +38,7 @@ impl S3CodeClient {
         region: String,
         s3_endpoint: Option<&str>,
         timeout: Duration,
-        body_budget: Arc<BodyByteBudget>,
+        body_budget: Arc<ByteBudget>,
     ) -> Result<Self> {
         let endpoint = s3_endpoint
             .map(|url| {
@@ -86,7 +83,7 @@ struct GatewayS3CodeFetcher {
     endpoint: ParsedUrl,
     client: HttpClient,
     timeout: Duration,
-    body_budget: Arc<BodyByteBudget>,
+    body_budget: Arc<ByteBudget>,
     authz_store: Arc<AuthzStore>,
     caller_namespace: String,
     access_key: String,
@@ -94,7 +91,7 @@ struct GatewayS3CodeFetcher {
     session_token: Option<String>,
     /// Retained until this per-request fetcher drops after the downloaded bundle is persisted or
     /// discarded, keeping buffered bundle bytes accounted for in the shared gateway body budget.
-    held_guard: Mutex<Option<BodyBudgetGuard>>,
+    held_guard: Mutex<Option<ByteLease>>,
 }
 
 #[async_trait]

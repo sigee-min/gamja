@@ -22,10 +22,10 @@ use contracts::{
     },
 };
 use gateway_kit::{
+    ByteBudget,
     http::{
-        BodyByteBudget, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body,
-        parse_content_length, request_id, response_with_request_id, serve_api_http,
-        with_request_id_span,
+        ClusterTlsSlot, HttpServerConfig, collect_budgeted_body, parse_content_length, request_id,
+        response_with_request_id, serve_api_http, with_request_id_span,
     },
     plane::PlaneIsolation,
 };
@@ -52,8 +52,8 @@ pub struct SqsGatewayApp {
     backend: Arc<dyn SqsPort>,
     verifier: Arc<SigV4Verifier>,
     plane: Arc<PlaneIsolation>,
-    body_budget: Arc<BodyByteBudget>,
-    response_budget: Arc<BodyByteBudget>,
+    body_budget: Arc<ByteBudget>,
+    response_budget: Arc<ByteBudget>,
     max_body_bytes: usize,
     body_read_timeout: Duration,
     request_timeout: Duration,
@@ -71,8 +71,8 @@ impl SqsGatewayApp {
             backend,
             verifier,
             plane,
-            body_budget: Arc::new(BodyByteBudget::new(inflight_limit)),
-            response_budget: Arc::new(BodyByteBudget::new(limits.max_inflight_response_bytes)),
+            body_budget: Arc::new(ByteBudget::new(inflight_limit)),
+            response_budget: Arc::new(ByteBudget::new(limits.max_inflight_response_bytes)),
             max_body_bytes: limits.max_body_bytes,
             body_read_timeout: limits.body_read_timeout,
             request_timeout: limits.request_timeout,

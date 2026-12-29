@@ -8,11 +8,11 @@ use contracts::rdb::{
     RdbSessionContext as Rs, RdbValue as Rv, *,
 };
 use gamja_gateway::rdb::pgwire::{
-    PgWireLimits, PreAuthMemoryBudget,
+    PgWireLimits,
     codec::{DEFAULT_PG_FRAME_READ_TIMEOUT, MIN_PG_FRAME_BYTES},
     session::run_session,
 };
-use gateway_kit::http::BodyByteBudget;
+use gateway_kit::ByteBudget;
 use std::{
     collections::BTreeMap,
     sync::{Arc, atomic::Ordering},
@@ -28,7 +28,7 @@ async fn start_authenticated_session(
     limits: &PgWireLimits,
 ) -> (DuplexStream, tokio::task::JoinHandle<()>) {
     let (mut client, server) = duplex(256 * 1024);
-    let lease = Arc::new(PreAuthMemoryBudget::new(64 * 1024)).lease();
+    let lease = Arc::new(ByteBudget::new(64 * 1024)).lease();
     let params = BTreeMap::from([
         ("user".into(), "iam_user".into()),
         ("database".into(), "postgres".into()),
@@ -103,14 +103,14 @@ async fn simple_query_copy_in_oversized_frame_is_fatal_flushes_53200_and_rolls_b
         ),
         (1, 10)
     );
-    assert_eq!(limits.frame_memory_budget.in_use(), 0);
+    assert_eq!(limits.frame_memory_budget.used(), 0);
 }
 
 #[tokio::test]
 async fn extended_query_copy_in_budget_rejection_is_fatal_flushes_53200_and_rolls_back_tx() {
     let backend = Arc::new(StubRdbPort::new("pw"));
     let mut limits = PgWireLimits::new(DEFAULT_PG_FRAME_READ_TIMEOUT);
-    limits.frame_memory_budget = Arc::new(BodyByteBudget::new(160 * 1024));
+    limits.frame_memory_budget = Arc::new(ByteBudget::new(160 * 1024));
     let (mut ca, ha) = start_authenticated_session(backend.clone(), &limits).await;
     let (mut cb, hb) = start_authenticated_session(backend.clone(), &limits).await;
 
@@ -118,7 +118,7 @@ async fn extended_query_copy_in_budget_rejection_is_fatal_flushes_53200_and_roll
     ca.write_i32(4 + 128 * 1024).await.unwrap();
     ca.flush().await.unwrap();
     timeout(Duration::from_secs(1), async {
-        while limits.frame_memory_budget.in_use() < 128 * 1024 {
+        while limits.frame_memory_budget.used() < 128 * 1024 {
             tokio::task::yield_now().await;
         }
     })
@@ -161,14 +161,14 @@ async fn extended_query_copy_in_budget_rejection_is_fatal_flushes_53200_and_roll
     );
     drop(ca);
     let _ = timeout(Duration::from_secs(2), ha).await;
-    assert_eq!(limits.frame_memory_budget.in_use(), 0);
+    assert_eq!(limits.frame_memory_budget.used(), 0);
 }
 
 #[tokio::test]
 async fn stalled_post_auth_upload_times_out_releases_budget_while_idle_session_stays_usable() {
     let backend = Arc::new(StubRdbPort::new("pw"));
     let mut limits = PgWireLimits::new(Duration::from_millis(80));
-    limits.frame_memory_budget = Arc::new(BodyByteBudget::new(160 * 1024));
+    limits.frame_memory_budget = Arc::new(ByteBudget::new(160 * 1024));
     let (mut stalled, stalled_h) = start_authenticated_session(backend.clone(), &limits).await;
     let (mut idle, idle_h) = start_authenticated_session(backend.clone(), &limits).await;
 
@@ -176,7 +176,7 @@ async fn stalled_post_auth_upload_times_out_releases_budget_while_idle_session_s
     stalled.write_i32(4 + 128 * 1024).await.unwrap();
     stalled.flush().await.unwrap();
     timeout(Duration::from_secs(1), async {
-        while limits.frame_memory_budget.in_use() < 128 * 1024 {
+        while limits.frame_memory_budget.used() < 128 * 1024 {
             tokio::task::yield_now().await;
         }
     })
@@ -186,7 +186,7 @@ async fn stalled_post_auth_upload_times_out_releases_budget_while_idle_session_s
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(limits.frame_memory_budget.in_use(), 0);
+    assert_eq!(limits.frame_memory_budget.used(), 0);
 
     let (mut rec, rec_h) = start_authenticated_session(backend.clone(), &limits).await;
     write_frontend_frame(
@@ -203,7 +203,7 @@ async fn stalled_post_auth_upload_times_out_releases_budget_while_idle_session_s
     assert!(drain_until(&mut idle, b'Z').await);
     write_frontend_frame(&mut idle, b'X', &[]).await;
     idle_h.await.unwrap();
-    assert_eq!(limits.frame_memory_budget.in_use(), 0);
+    assert_eq!(limits.frame_memory_budget.used(), 0);
 }
 
 const COPY_CASES: &[(&str, &str, bool)] = &[

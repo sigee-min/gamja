@@ -7,7 +7,7 @@ use contracts::{
     rdb::{RdbErrorCode, RdbSessionContext},
 };
 use gamja_gateway::rdb::pgwire::{
-    MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PgWireLimits, PreAuthMemoryBudget,
+    MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PgWireLimits,
     STARTUP_PARAM_ENTRY_OVERHEAD_BYTES, STARTUP_PARAM_MAP_BASE_OVERHEAD_BYTES,
     codec::{
         DEFAULT_PG_FRAME_READ_TIMEOUT, PG_CANCEL_REQUEST, PG_PROTOCOL_V3, PG_SSL_REQUEST,
@@ -17,6 +17,7 @@ use gamja_gateway::rdb::pgwire::{
     sql_util::apply_startup_params,
     startup_param_entry_bytes, startup_param_map_bytes,
 };
+use gateway_kit::ByteBudget;
 use rustls::pki_types::ServerName;
 use std::{
     collections::BTreeMap,
@@ -33,7 +34,7 @@ use tokio::{
 
 #[tokio::test]
 async fn rejects_invalid_ssl_cancel_unknown_and_oversized_startup_before_allocating() {
-    let budget = Arc::new(PreAuthMemoryBudget::new(1024 * 1024));
+    let budget = Arc::new(ByteBudget::new(1024 * 1024));
 
     let bad_startups = [
         (9i32, PG_SSL_REQUEST, RdbErrorCode::SyntaxError),
@@ -140,7 +141,7 @@ async fn rejects_invalid_ssl_cancel_unknown_and_oversized_startup_before_allocat
 #[tokio::test]
 async fn aggregate_preauth_budget_and_stalled_handshake_timeouts_release_resources() {
     // 1. Concurrent aggregate pre-auth memory budget bounds in-flight startups without leaks.
-    let budget = Arc::new(PreAuthMemoryBudget::new(12 * 1024));
+    let budget = Arc::new(ByteBudget::new(12 * 1024));
     let (mut c1, mut s1) = duplex(32 * 1024);
     let (mut c2, mut s2) = duplex(32 * 1024);
     let (b1, b2) = (Arc::clone(&budget), Arc::clone(&budget));
@@ -182,7 +183,7 @@ async fn aggregate_preauth_budget_and_stalled_handshake_timeouts_release_resourc
     assert_eq!(budget.used(), 0);
 
     // 2. Stalled partial startup and stalled auth exchange time out and release max_connections.
-    let srv_budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
+    let srv_budget = Arc::new(ByteBudget::new(64 * 1024));
     let server =
         PgListener::start(2, Duration::from_millis(150), None, Arc::clone(&srv_budget)).await;
     let mut slow_hdr = TcpStream::connect(server.addr).await.unwrap();
@@ -246,7 +247,7 @@ async fn aggregate_preauth_budget_and_stalled_handshake_timeouts_release_resourc
 
 #[tokio::test]
 async fn valid_cancel_request_and_plaintext_ssl_refusal_work_cleanly() {
-    let budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
+    let budget = Arc::new(ByteBudget::new(64 * 1024));
     let server = PgListener::start(2, Duration::from_secs(1), None, budget).await;
 
     let mut cancel = TcpStream::connect(server.addr).await.unwrap();
@@ -279,7 +280,7 @@ async fn preauth_leases_account_coexisting_copies_and_persist_while_auth_is_paus
     let raw_body_len = raw_startup.len() - 8;
 
     // 1. Startup parsing accounts for coexisting raw body + owned parameter copies.
-    let tight_budget = Arc::new(PreAuthMemoryBudget::new(raw_body_len + 128));
+    let tight_budget = Arc::new(ByteBudget::new(raw_body_len + 128));
     {
         let (mut client, mut server) = duplex(16 * 1024);
         client.write_all(&raw_startup).await.unwrap();
@@ -291,7 +292,7 @@ async fn preauth_leases_account_coexisting_copies_and_persist_while_auth_is_paus
     }
 
     // 2. Password reader keeps its lease attached to the returned PreAuthBytes until drop.
-    let pw_budget = Arc::new(PreAuthMemoryBudget::new(8 * 1024));
+    let pw_budget = Arc::new(ByteBudget::new(8 * 1024));
     {
         let (mut client, mut server) = duplex(8 * 1024);
         let pw_payload = format!("{}\0", "p".repeat(1024));
@@ -320,9 +321,7 @@ async fn preauth_leases_account_coexisting_copies_and_persist_while_auth_is_paus
         ("application_name".len(), app_pad.len()),
     ]);
     // Exact peak for c1 live params + c2 raw body + c2 parsed params, so c3 exceeds the budget.
-    let shared_budget = Arc::new(PreAuthMemoryBudget::new(
-        conn_param_bytes * 2 + conn_body_len,
-    ));
+    let shared_budget = Arc::new(ByteBudget::new(conn_param_bytes * 2 + conn_body_len));
     let server = PgListener::start(4, Duration::from_secs(5), None, shared_budget).await;
 
     let mut c1 = TcpStream::connect(server.addr).await.unwrap();
@@ -393,9 +392,7 @@ async fn startup_param_map_overhead_bounds_many_short_parameters_and_duplicates(
     );
 
     // Budget sized only for raw body + string bytes (ignoring BTreeMap/String overhead) must fail closed.
-    let string_only_budget = Arc::new(PreAuthMemoryBudget::new(
-        raw_body_len + raw_string_bytes * 2,
-    ));
+    let string_only_budget = Arc::new(ByteBudget::new(raw_body_len + raw_string_bytes * 2));
     {
         let (mut client, mut server) = duplex(16 * 1024);
         client.write_all(&raw_startup).await.unwrap();
@@ -407,7 +404,7 @@ async fn startup_param_map_overhead_bounds_many_short_parameters_and_duplicates(
     }
 
     // Budget sized for raw body + full map overhead succeeds and accounts exact live storage until drop.
-    let sufficient_budget = Arc::new(PreAuthMemoryBudget::new(raw_body_len + expected_map_bytes));
+    let sufficient_budget = Arc::new(ByteBudget::new(raw_body_len + expected_map_bytes));
     {
         let (mut client, mut server) = duplex(16 * 1024);
         client.write_all(&raw_startup).await.unwrap();
@@ -428,7 +425,7 @@ async fn startup_param_map_overhead_bounds_many_short_parameters_and_duplicates(
     // Duplicate short keys release the replaced entry's map overhead and old string capacity.
     let dup_startup =
         encode_startup_packet(&[("user", "alice"), ("k", "1"), ("k", "22"), ("k", "333")]);
-    let dup_budget = Arc::new(PreAuthMemoryBudget::new(16 * 1024));
+    let dup_budget = Arc::new(ByteBudget::new(16 * 1024));
     {
         let (mut client, mut server) = duplex(1024);
         client.write_all(&dup_startup).await.unwrap();
@@ -452,7 +449,7 @@ async fn startup_param_map_overhead_bounds_many_short_parameters_and_duplicates(
 async fn sparse_startup_param_map_and_session_conversion_accounting() {
     // 1. Empty StartupMessage allocates no BTreeMap leaf node and reserves 0 bytes.
     let empty_startup = encode_startup_packet(&[]);
-    let empty_budget = Arc::new(PreAuthMemoryBudget::new(empty_startup.len()));
+    let empty_budget = Arc::new(ByteBudget::new(empty_startup.len()));
     {
         let (mut client, mut server) = duplex(128);
         client.write_all(&empty_startup).await.unwrap();
@@ -484,7 +481,7 @@ async fn sparse_startup_param_map_and_session_conversion_accounting() {
     );
 
     // Budget missing the base 11-slot LeafNode allocation must fail closed.
-    let under_budget = Arc::new(PreAuthMemoryBudget::new(sparse_body_len + entry_only));
+    let under_budget = Arc::new(ByteBudget::new(sparse_body_len + entry_only));
     {
         let (mut client, mut server) = duplex(128);
         client.write_all(&sparse_startup).await.unwrap();
@@ -496,7 +493,7 @@ async fn sparse_startup_param_map_and_session_conversion_accounting() {
     }
 
     // Exact budget including full LeafNode overhead succeeds and releases cleanly on drop.
-    let exact_sparse_budget = Arc::new(PreAuthMemoryBudget::new(sparse_body_len + expected_sparse));
+    let exact_sparse_budget = Arc::new(ByteBudget::new(sparse_body_len + expected_sparse));
     {
         let (mut client, mut server) = duplex(128);
         client.write_all(&sparse_startup).await.unwrap();
@@ -534,7 +531,7 @@ async fn sparse_startup_param_map_and_session_conversion_accounting() {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let raw_conv = encode_startup_packet(&pair_refs);
-    let conv_budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
+    let conv_budget = Arc::new(ByteBudget::new(64 * 1024));
     let (mut client, mut server) = duplex(4096);
     client.write_all(&raw_conv).await.unwrap();
     let (params, lease) = match read_startup_packet(&mut server, &conv_budget)
@@ -671,7 +668,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FlushAtDeadlineStream<S> {
 #[tokio::test(start_paused = true)]
 async fn handshake_deadline_rejects_ready_at_expiry_before_auth_after_auth_and_at_session_transition()
  {
-    let budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
+    let budget = Arc::new(ByteBudget::new(64 * 1024));
     let pipeline = async |c: &mut tokio::io::DuplexStream| {
         write_frontend_frame(c, b'p', b"test-secret\0").await;
         write_frontend_frame(c, b'Q', b"SELECT 1\0").await;

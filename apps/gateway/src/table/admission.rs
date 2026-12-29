@@ -3,7 +3,7 @@
 
 use crate::table::error::DynamoError;
 use contracts::table::{ProvisionedThroughput, TableId};
-use gateway_kit::http::BodyByteBudget;
+use gateway_kit::ByteBudget;
 use model::Error;
 use parking_lot::Mutex;
 use std::{
@@ -258,11 +258,11 @@ impl ShardedBucketStore {
     }
 }
 
-/// Admission guard combining the single authoritative process-wide [`BodyByteBudget`]
+/// Admission guard combining the single authoritative process-wide [`ByteBudget`]
 /// and a sharded per-table RCU/WCU token-bucket store that preserves depleted quota
 /// state across table churn.
 pub struct TableAdmissionController {
-    body_budget: Arc<BodyByteBudget>,
+    body_budget: Arc<ByteBudget>,
     buckets: ShardedBucketStore,
     default_rcu: u64,
     default_wcu: u64,
@@ -300,7 +300,7 @@ impl TableAdmissionController {
             ));
         }
         Ok(Self {
-            body_budget: Arc::new(BodyByteBudget::new(max_total_bytes)),
+            body_budget: Arc::new(ByteBudget::new(max_total_bytes)),
             buckets: ShardedBucketStore::new(prune_target, hard_cap),
             default_rcu,
             default_wcu,
@@ -309,7 +309,7 @@ impl TableAdmissionController {
     }
 
     /// Single authoritative aggregate buffered-body byte budget shared across concurrent requests.
-    pub fn body_budget(&self) -> &Arc<BodyByteBudget> {
+    pub fn body_budget(&self) -> &Arc<ByteBudget> {
         &self.body_budget
     }
 

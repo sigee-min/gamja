@@ -1,4 +1,4 @@
-//! `:6379` TCP/TLS RESP2/RESP3 server with bounded concurrency, `PreAuthMemoryBudget`,
+//! `:6379` TCP/TLS RESP2/RESP3 server with bounded concurrency, `ByteBudget`,
 //! pipelining caps, and graceful connection drain.
 
 mod commands;
@@ -6,11 +6,11 @@ mod pipeline;
 mod preauth;
 mod session;
 
-pub use gateway_kit::{PreAuthLease, PreAuthMemoryBudget};
 pub use preauth::{PREAUTH_MAX_REQUEST_BYTES, PREAUTH_MIN_CONN_CHARGE};
 
 use crate::kvstore::{auth::KvAuthVerifier, executor::PlaneExecutors};
 use gateway_kit::{
+    ByteBudget,
     http::{ListenerTlsAcceptor, verified_edge_peer},
     plane::PlaneIsolation,
 };
@@ -48,7 +48,7 @@ pub const DEFAULT_MAX_OUTPUT_BUFFER_BYTES: usize = 256 * 1024;
 /// Resource bounds applied to every accepted `:6379` RESP connection.
 #[derive(Clone, Debug)]
 pub struct RespServerLimits {
-    pub preauth_memory_budget: Arc<PreAuthMemoryBudget>,
+    pub preauth_memory_budget: Arc<ByteBudget>,
     pub max_pipeline_commands: usize,
     pub max_pipeline_bytes: usize,
     pub max_output_buffer_bytes: usize,
@@ -65,7 +65,7 @@ impl RespServerLimits {
         idle_timeout: Duration,
     ) -> Self {
         Self {
-            preauth_memory_budget: Arc::new(PreAuthMemoryBudget::new(preauth_budget_bytes.max(1))),
+            preauth_memory_budget: Arc::new(ByteBudget::new(preauth_budget_bytes.max(1))),
             max_pipeline_commands: max_pipeline_commands.max(1),
             max_pipeline_bytes: max_pipeline_bytes.max(1024),
             max_output_buffer_bytes: DEFAULT_MAX_OUTPUT_BUFFER_BYTES,
@@ -118,7 +118,7 @@ impl RespServer {
         self.tls.requires_tls()
     }
 
-    pub fn preauth_budget(&self) -> &Arc<PreAuthMemoryBudget> {
+    pub fn preauth_budget(&self) -> &Arc<ByteBudget> {
         &self.limits.preauth_memory_budget
     }
 

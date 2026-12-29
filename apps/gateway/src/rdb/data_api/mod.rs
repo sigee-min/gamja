@@ -27,10 +27,10 @@ use contracts::{
 };
 use error::{DataApiError, body_collect_error_response, parse_json, to_http_error, to_json_vec};
 use gateway_kit::{
+    ByteBudget,
     http::{
-        BodyByteBudget, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body,
-        parse_content_length, request_id, response_with_request_id, serve_api_http,
-        with_request_id_span,
+        ClusterTlsSlot, HttpServerConfig, collect_budgeted_body, parse_content_length, request_id,
+        response_with_request_id, serve_api_http, with_request_id_span,
     },
     plane::{PlaneIsolation, PlanePermit, PreAuthPermit},
 };
@@ -75,7 +75,7 @@ pub struct RdsDataApiApp {
     cluster: String,
     tx_token_key: Zeroizing<[u8; 32]>,
     plane: Arc<PlaneIsolation>,
-    body_budget: Arc<BodyByteBudget>,
+    body_budget: Arc<ByteBudget>,
     max_body_bytes: usize,
     body_read_timeout: Duration,
     request_timeout: Duration,
@@ -99,7 +99,7 @@ impl RdsDataApiApp {
             cluster: options.cluster,
             tx_token_key: options.tx_token_key,
             plane: options.plane,
-            body_budget: Arc::new(BodyByteBudget::new(budget_limit)),
+            body_budget: Arc::new(ByteBudget::new(budget_limit)),
             max_body_bytes: options.max_body_bytes,
             body_read_timeout: options.body_read_timeout,
             request_timeout: options.request_timeout,
@@ -111,7 +111,7 @@ impl RdsDataApiApp {
         &self.plane
     }
 
-    pub fn body_budget(&self) -> &Arc<BodyByteBudget> {
+    pub fn body_budget(&self) -> &Arc<ByteBudget> {
         &self.body_budget
     }
 

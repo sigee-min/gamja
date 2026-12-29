@@ -7,7 +7,7 @@ use super::codec::{
     parse_owned_cstr,
 };
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
-use gateway_kit::http::{BodyBudgetGuard, BodyByteBudget};
+use gateway_kit::{ByteBudget, ByteLease};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -16,11 +16,11 @@ use tokio::{
 
 /// Owned PostgreSQL v3 frontend message paired with its active shared-budget lease.
 ///
-/// Dropping this value releases the owned payload's reservation against [`BodyByteBudget`].
+/// Dropping this value releases the owned payload's reservation against [`ByteBudget`].
 #[derive(Debug)]
 pub struct PgFrame {
     pub message: FrontendMessage,
-    _lease: BodyBudgetGuard,
+    _lease: ByteLease,
 }
 
 impl PgFrame {
@@ -31,23 +31,23 @@ impl PgFrame {
 }
 
 /// Bounded per-connection PostgreSQL v3 frame reader gated by a shared node-wide
-/// [`BodyByteBudget`], charging both retained scratch capacity and in-flight owned
+/// [`ByteBudget`], charging both retained scratch capacity and in-flight owned
 /// frame allocations while enforcing an in-progress frame read deadline.
 pub struct PgFrameReader {
     max_frame_bytes: usize,
     frame_read_timeout: Duration,
-    budget: Arc<BodyByteBudget>,
+    budget: Arc<ByteBudget>,
     buf: Vec<u8>,
-    buf_lease: BodyBudgetGuard,
+    buf_lease: ByteLease,
 }
 
 impl PgFrameReader {
     pub fn new(
         max_frame_bytes: usize,
         frame_read_timeout: Duration,
-        budget: Arc<BodyByteBudget>,
+        budget: Arc<ByteBudget>,
     ) -> Self {
-        let buf_lease = budget.empty_guard();
+        let buf_lease = budget.lease();
         Self {
             max_frame_bytes: clamp_max_pg_frame_bytes(max_frame_bytes),
             frame_read_timeout: if frame_read_timeout.is_zero() {
@@ -129,7 +129,7 @@ impl PgFrameReader {
         let current_cap = self.buf.capacity();
         if body_len > current_cap {
             let needed = body_len - current_cap;
-            if !self.buf_lease.try_grow(needed) {
+            if !self.buf_lease.try_reserve(needed) {
                 return Err(frame_budget_exceeded_error());
             }
             self.buf.reserve_exact(body_len);
@@ -137,7 +137,7 @@ impl PgFrameReader {
             if actual_cap > self.buf_lease.reserved()
                 && !self
                     .buf_lease
-                    .try_grow(actual_cap - self.buf_lease.reserved())
+                    .try_reserve(actual_cap - self.buf_lease.reserved())
             {
                 self.release_buffer();
                 return Err(frame_budget_exceeded_error());
@@ -215,8 +215,8 @@ impl PgFrameReader {
         })
     }
 
-    fn zero_lease(&self) -> BodyBudgetGuard {
-        self.budget.empty_guard()
+    fn zero_lease(&self) -> ByteLease {
+        self.budget.lease()
     }
 
     fn release_buffer(&mut self) {
@@ -241,10 +241,10 @@ fn frame_budget_exceeded_error() -> RdbError {
     )
 }
 
-fn sync_frame_lease(lease: &mut BodyBudgetGuard, actual_bytes: usize) -> RdbResult<()> {
+fn sync_frame_lease(lease: &mut ByteLease, actual_bytes: usize) -> RdbResult<()> {
     let reserved = lease.reserved();
     if actual_bytes > reserved {
-        if !lease.try_grow(actual_bytes - reserved) {
+        if !lease.try_reserve(actual_bytes - reserved) {
             return Err(frame_budget_exceeded_error());
         }
     } else {

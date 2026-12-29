@@ -6,7 +6,7 @@ use super::{
     auth_flow::authenticate_connection,
     codec::{BackendBuf, FormatCodes, FrontendMessage, PgFrame, PgFrameReader},
     extended::{BindError, ExtendedState},
-    preauth::{PreAuthLease, PreAuthMemoryBudget, handshake_deadline_expired, run_before_deadline},
+    preauth::{handshake_deadline_expired, run_before_deadline},
     sql_util::{
         CopyDirection, apply_parsed_set, apply_startup_params, classify_copy, is_rollback_or_abort,
         split_sql_statements,
@@ -18,7 +18,7 @@ use contracts::rdb::{
     RdbCommandTag, RdbError, RdbErrorCode, RdbPort, RdbQueryResult, RdbResult, RdbSessionContext,
     RdbValue,
 };
-use gateway_kit::http::BodyByteBudget;
+use gateway_kit::{ByteBudget, ByteLease};
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -40,10 +40,10 @@ const SERVER_PARAMS: &[(&str, &str)] = &[
 pub struct PgConnContext {
     pub backend: Arc<dyn RdbPort>,
     pub iam_verifier: Arc<RdsIamVerifier>,
-    pub preauth_memory_budget: Arc<PreAuthMemoryBudget>,
+    pub preauth_memory_budget: Arc<ByteBudget>,
     pub max_frame_bytes: usize,
     pub frame_read_timeout: Duration,
-    pub frame_memory_budget: Arc<BodyByteBudget>,
+    pub frame_memory_budget: Arc<ByteBudget>,
     pub cluster: String,
     pub peer_ip: Option<IpAddr>,
     pub is_tls: bool,
@@ -70,7 +70,7 @@ pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     ctx: PgConnContext,
     mut startup_params: BTreeMap<String, String>,
-    startup_lease: PreAuthLease,
+    startup_lease: ByteLease,
     handshake_deadline: Instant,
 ) {
     let mut sess_ctx = RdbSessionContext {

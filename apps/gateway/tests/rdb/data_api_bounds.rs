@@ -133,14 +133,14 @@ async fn data_api_rejects_oversize_content_length_with_413_and_zero_budget_use()
 
     let resp = Arc::clone(&app).handle_http_body(req).await;
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(app.body_budget().in_use(), 0);
+    assert_eq!(app.body_budget().used(), 0);
 }
 
 #[tokio::test]
 async fn data_api_enforces_shared_byte_budget_429_and_releases_on_drop() {
     let app = test_data_api_app(128, 128, Duration::from_secs(2));
     let lease = app.body_budget().try_reserve(100).expect("reserve 100");
-    assert_eq!(app.body_budget().in_use(), 100);
+    assert_eq!(app.body_budget().used(), 100);
 
     let req = Request::builder()
         .method(Method::POST)
@@ -150,10 +150,10 @@ async fn data_api_enforces_shared_byte_budget_429_and_releases_on_drop() {
         .unwrap();
     let resp = Arc::clone(&app).handle_http_body(req).await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(app.body_budget().in_use(), 100);
+    assert_eq!(app.body_budget().used(), 100);
 
     drop(lease);
-    assert_eq!(app.body_budget().in_use(), 0);
+    assert_eq!(app.body_budget().used(), 0);
 }
 
 #[tokio::test]
@@ -172,7 +172,7 @@ async fn data_api_times_out_stalled_body_with_408_and_zero_budget_leak() {
 
     let resp = Arc::clone(&app).handle_http_body(req).await;
     assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
-    assert_eq!(app.body_budget().in_use(), 0);
+    assert_eq!(app.body_budget().used(), 0);
     drop(tx);
 
     // The sole active-request permit (max_active_requests = 1) must be released immediately.
@@ -203,13 +203,13 @@ async fn data_api_releases_budget_immediately_on_request_cancellation() {
     let app_task = Arc::clone(&app);
     let task = tokio::spawn(async move { app_task.handle_http_body(req).await });
     tokio::time::timeout(Duration::from_secs(1), async {
-        while app.body_budget().in_use() == 0 {
+        while app.body_budget().used() == 0 {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("in-flight body should reserve budget");
-    assert!(app.body_budget().in_use() > 0);
+    assert!(app.body_budget().used() > 0);
 
     // While the in-flight request holds the sole pre-auth permit, a concurrent request must be
     // rejected with 429 Too Many Requests and Retry-After.
@@ -221,7 +221,7 @@ async fn data_api_releases_budget_immediately_on_request_cancellation() {
 
     task.abort();
     let _ = task.await;
-    assert_eq!(app.body_budget().in_use(), 0);
+    assert_eq!(app.body_budget().used(), 0);
     drop(tx);
 
     // Immediately after cancellation, the sole active-request permit must be released.
