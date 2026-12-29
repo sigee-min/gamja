@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '@/lib/api';
 import { splitAtGaps } from '@/components/admin/telemetry/svgScale';
-import { computePageWindow, paginateSlice } from '@/components/shared/PaginationBar';
+import { computePageWindow } from '@/components/shared/PaginationBar';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import type { ClusterSnapshot, Snapshot } from '@/lib/types';
 import { OverviewView } from '@/views/admin/OverviewView';
@@ -904,7 +904,7 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
   });
 });
 
-describe('PaginationBar computePageWindow & paginateSlice boundary cases', () => {
+describe('PaginationBar computePageWindow boundary cases', () => {
   it('clamps out-of-range page, zero total, and invalid pageSize safely', () => {
     expect(computePageWindow(0, 1, 10)).toEqual({
       page: 1,
@@ -932,10 +932,6 @@ describe('PaginationBar computePageWindow & paginateSlice boundary cases', () =>
       pageSize: 1,
     });
     expect(computePageWindow(10, 1, Number.NaN).pageSize).toBe(10);
-
-    const exact = paginateSlice(['a', 'b', 'c', 'd'], 2, 2);
-    expect(exact.rows).toEqual(['c', 'd']);
-    expect(exact.window.pages).toBe(2);
   });
 });
 

@@ -33,7 +33,7 @@ export function computePageWindow(total: number, requested = 1, pageSize = 10): 
   return { page, pages, start, end, total, pageSize: safeSize };
 }
 
-export function paginateSlice<T>(items: readonly T[], page: number, pageSize: number): {
+function paginateSlice<T>(items: readonly T[], page: number, pageSize: number): {
   rows: T[];
   window: PageWindow;
 } {

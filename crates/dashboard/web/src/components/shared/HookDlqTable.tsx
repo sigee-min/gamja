@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { RotateCcw } from 'lucide-react';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -59,15 +59,12 @@ export function HookDlqTable({
   children,
 }: HookDlqTableProps) {
   const entryIdPrefix = React.useId();
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(defaultPageSize);
-  const paged = paginateSlice(entries, page, pageSize);
+  const paged = useSlicePagination(entries, defaultPageSize);
+  const { setPage } = paged;
 
   React.useEffect(() => {
-    if (page !== paged.window.page) {
-      setPage(paged.window.page);
-    }
-  }, [page, paged.window.page]);
+    setPage((current) => (current === paged.window.page ? current : paged.window.page));
+  }, [paged.window.page, setPage]);
 
   return (
     <Card className="overflow-hidden">
@@ -147,14 +144,7 @@ export function HookDlqTable({
         </TableBody>
       </Table>
 
-      <PaginationBar
-        total={entries.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={setPage}
-        onPageSizeChange={setPageSize}
-        ariaLabel={labels.paginationAriaLabel}
-      />
+      <PaginationBar {...paged.barProps} ariaLabel={labels.paginationAriaLabel} />
     </Card>
   );
 }

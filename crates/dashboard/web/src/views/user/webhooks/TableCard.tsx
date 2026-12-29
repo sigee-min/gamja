@@ -1,9 +1,8 @@
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { Name } from '@/components/shared/Name';
 import { RowActions } from '@/components/shared/RowActions';
-import * as React from 'react';
 import { Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -41,12 +40,9 @@ export function TableCard({
   onTest,
   onDelete,
 }: TableCardProps) {
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
-
   const hasData = hooks.data !== undefined;
   const hookList = hooks.data ?? [];
-  const pagedHooks = paginateSlice(hookList, page, pageSize);
+  const pagedHooks = useSlicePagination(hookList, 5);
   const subject = t('user.webhooks', undefined, locale);
 
   return (
@@ -164,11 +160,7 @@ export function TableCard({
         </Table>
 
         <PaginationBar
-          total={hookList.length}
-          page={pagedHooks.window.page}
-          pageSize={pageSize}
-          onPageChange={setPage}
-          onPageSizeChange={setPageSize}
+          {...pagedHooks.barProps}
           ariaLabel={t('webhooks.pagination', undefined, locale)}
         />
       </Card>

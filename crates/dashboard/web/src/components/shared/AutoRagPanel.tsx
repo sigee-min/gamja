@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Plus } from 'lucide-react';
+import { useSlicePagination } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -55,8 +56,6 @@ export function AutoRagPanel({
   });
 
   const [modeFilter, setModeFilter] = React.useState<AutoRagModeFilter>('all');
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
   const [sheetOpen, setSheetOpen] = React.useState(false);
   const [sheetMode, setSheetMode] = React.useState<AutoRagSheetMode>('create');
   const [editingTarget, setEditingTarget] = React.useState<{
@@ -179,6 +178,7 @@ export function AutoRagPanel({
     () => filterAutoRagPolicies(policies.data ?? [], defaultBucket, modeFilter),
     [policies.data, defaultBucket, modeFilter],
   );
+  const paged = useSlicePagination(filtered, 5);
 
   const submitGuard = evaluateAutoRagSubmitGuard({
     mode: sheetMode,
@@ -215,7 +215,7 @@ export function AutoRagPanel({
               value={modeFilter}
               onValueChange={(v) => {
                 setModeFilter(v as AutoRagModeFilter);
-                setPage(1);
+                paged.resetPage();
               }}
             >
               <SelectTrigger
@@ -242,13 +242,9 @@ export function AutoRagPanel({
 
         <AutoRagPolicyTable
           resource={policies}
-          items={filtered}
+          pagination={paged}
           locale={locale}
           busy={busy || policies.status !== 'ready' || policies.refreshing}
-          page={page}
-          pageSize={pageSize}
-          onPageChange={setPage}
-          onPageSizeChange={setPageSize}
           onEdit={openEditSheet}
           onReplay={(id) => void replayDlq(id)}
           onDelete={(id) => void deletePolicy(id)}

@@ -1,13 +1,16 @@
 import * as React from 'react';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { useNotifications } from '@/components/shared/notifications';
+import { useSlicePagination } from '@/components/shared/PaginationBar';
 import type { ValidatedBranchOptions } from '@/hooks/useBranchRequestScope';
 import { toError } from '@/lib/api/client';
 import { t } from '@/lib/i18n';
 import type { hybridSearchTable, multiVecSearchTable } from '@/lib/api';
 import type {
+  HybridScoredItem,
   HybridSearchResponse,
   MultiVecSearchResponse,
+  ScoredTableItem,
   TableOverviewView,
 } from '@/lib/types';
 import {
@@ -69,8 +72,6 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
   const queryAction = useAsyncAction();
   const { failed } = useNotifications();
   const [inputError, setInputError] = React.useState<string | null>(null);
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
 
   const previousTableRef = React.useRef(activeTable);
   React.useLayoutEffect(() => {
@@ -216,6 +217,11 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
     result: HybridSearchResponse | MultiVecSearchResponse | null;
   } | null>(null);
   const current = submission?.query === query ? submission : null;
+  const pagination = useSlicePagination<HybridScoredItem | ScoredTableItem>(
+    current?.result?.items ?? [],
+    5,
+  );
+  const { resetPage } = pagination;
   const { reset } = queryAction;
 
   // Hide superseded results in the changing render and cancel obsolete work
@@ -224,15 +230,15 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
     reset();
     setInputError(null);
     setSubmission(null);
-    setPage(1);
-  }, [query, reset]);
+    resetPage();
+  }, [query, reset, resetPage]);
 
   async function handleRun(event: React.FormEvent) {
     event.preventDefault();
     if (query.table === null || !activeTable || !query.branchValid) return;
     const operation = { action: t('adminDataView.vector.run'), target: query.table, reads: true };
     setInputError(null);
-    setPage(1);
+    resetPage();
     let search: ReturnType<typeof prepare>;
     try {
       search = prepare(query.table, activeTable);
@@ -311,10 +317,7 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
     busy: current !== null && queryAction.loading,
     inputError,
     result: current?.result ?? null,
-    page,
-    setPage,
-    pageSize,
-    setPageSize,
+    pagination,
     handleRun,
   };
 }

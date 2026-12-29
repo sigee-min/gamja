@@ -6,7 +6,7 @@ import {
 } from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/shared/StatusLabel';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -28,8 +28,6 @@ const LIST_COMMAND =
 
 export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
   const { copied, copy } = useCopyToClipboard();
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(10);
   const now = Date.now();
   // A token that is used up, revoked or over cannot let anyone in any more.
   const tokens = snapshot.join_tokens
@@ -40,7 +38,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
         (!token.expires_at_ms || token.expires_at_ms > now),
     )
     .sort((a, b) => (a.expires_at_ms ?? Infinity) - (b.expires_at_ms ?? Infinity));
-  const paged = paginateSlice(tokens, page, pageSize);
+  const paged = useSlicePagination(tokens, 10);
 
   return (
     <div className="space-y-4">
@@ -146,14 +144,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
             )}
           </TableBody>
         </Table>
-        <PaginationBar
-          total={tokens.length}
-          page={paged.window.page}
-          pageSize={pageSize}
-          onPageChange={setPage}
-          onPageSizeChange={setPageSize}
-          ariaLabel={t('topology.join_tokens_pagination')}
-        />
+        <PaginationBar {...paged.barProps} ariaLabel={t('topology.join_tokens_pagination')} />
         {tokens.length > 0 && (
           <p className="border-t border-line px-4 py-3 text-sm">
             <a className="inline-block py-1 text-accent underline phone:py-3" href="#/admin/topology">
