@@ -888,6 +888,10 @@ async fn deploy_destroy_idempotency_crash_resume_and_main_overlap_guard() {
     let first = deploy_branch(&client, &branch_spec, &branch, "cli", &opts)
         .await
         .unwrap();
+    let outputs = stack::deploy::branch_outputs(&client, &branch_spec, &branch, &opts)
+        .await
+        .unwrap();
+    assert_eq!(outputs, first.outputs);
     assert_eq!(
         (client.branch_creates.load(SeqCst), first.hints.len()),
         (1, 3)
