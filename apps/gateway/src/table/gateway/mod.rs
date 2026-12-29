@@ -3,11 +3,11 @@
 #[path = "../gateway_backend.rs"]
 pub(crate) mod gateway_backend;
 pub(crate) mod plane;
-pub mod router;
+pub(crate) mod router;
 pub(crate) mod schema_pin;
 
-pub use gateway_backend::LiveTableBackend;
-pub use router::{GatewayApp, GatewayLimits, GatewayRuntimeConfig, serve_http};
+use gateway_backend::LiveTableBackend;
+use router::{GatewayApp, GatewayLimits, serve_http};
 
 use crate::table::{
     admission::TableAdmissionController, auth_sigv4::SigV4Verifier, config::TableGatewayConfig,
@@ -72,23 +72,18 @@ impl TableGatewayNode {
         let stream_token_key = boot
             .authority
             .derive_domain_key(crate::table::streams::STREAM_ITERATOR_DOMAIN);
-        let app = GatewayApp::new_with_stream_runtime(
-            Arc::clone(&backend) as _,
-            Arc::clone(&backend) as _,
+        let app = GatewayApp::new(
             backend,
             admission,
             Arc::clone(&plane),
             verifier,
-            GatewayRuntimeConfig {
-                pool: boot.pool.clone(),
-                limits: GatewayLimits {
-                    max_body_bytes: config.max_body_bytes,
-                    body_read_timeout,
-                    request_timeout: Duration::from_secs(config.request_timeout_seconds),
-                },
-                stream_token_key: Some(stream_token_key),
-                clock: Arc::new(model::time::SystemClock),
+            GatewayLimits {
+                max_body_bytes: config.max_body_bytes,
+                body_read_timeout,
+                request_timeout: Duration::from_secs(config.request_timeout_seconds),
             },
+            Some(stream_token_key),
+            Arc::new(model::time::SystemClock),
         );
 
         let listener = TcpListener::bind(config.base.bind).await?;

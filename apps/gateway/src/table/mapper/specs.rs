@@ -81,18 +81,18 @@ define_table_ops! {
             let (spec, partitions) = super::decode_create_table(body, now, owner)?;
             Ok(Effect::CreateTable { spec: Box::new(spec), partitions })
         },
-        dispatch: |c, b| handle_create_table(b, c.control, c.caller_namespace);
+        dispatch: |c, b| handle_create_table(b, c.backend, c.caller_namespace);
     DescribeTable = 1, &["DynamoDB_20120810.DescribeTable"], ddb_act::DESCRIBE_TABLE,
         Read, Control, CachedDataPlane, SingleTableName,
         stack: |_, _, _| Ok(Effect::Recover),
-        dispatch: |c, b| handle_describe_table(b, c.control, c.executor);
+        dispatch: |c, b| handle_describe_table(b, c.backend, c.executor);
     ListTables = 2, &["DynamoDB_20120810.ListTables"], ddb_act::LIST_TABLES,
         Read, Control, CachedDataPlane, Account,
-        dispatch: |c, b| handle_list_tables(b, c.control);
+        dispatch: |c, b| handle_list_tables(b, c.backend);
     DeleteTable = 3, &["DynamoDB_20120810.DeleteTable"], ddb_act::DELETE_TABLE,
         Write, Control, LiveControlPlane, SingleTableName,
         stack: |_, _, _| Ok(Effect::Delete),
-        dispatch: |c, b| handle_delete_table(b, c.control, c.executor, c.admission);
+        dispatch: |c, b| handle_delete_table(b, c.backend, c.executor, c.admission);
     PutItem = 4, &["DynamoDB_20120810.PutItem"], ddb_act::PUT_ITEM,
         Write, Data, CachedDataPlane, SingleTableName,
         keys: Branch(leading_keys::extract_put_keys), val: validate_put_item_size,
@@ -115,7 +115,7 @@ define_table_ops! {
         dispatch: item::handle_query;
     Scan = 9, &["DynamoDB_20120810.Scan"], ddb_act::SCAN,
         Read, Data, CachedDataPlane, SingleTableName,
-        dispatch: |c, b| scan::handle_scan(b, c.branch_ctx, c.executor, c.admission);
+        dispatch: scan::handle_scan;
     BatchGetItem = 10, &["DynamoDB_20120810.BatchGetItem"], ddb_act::BATCH_GET_ITEM,
         Read, Data, CachedDataPlane, RequestItems,
         keys: Base(leading_keys::extract_batch_get_keys),
@@ -131,13 +131,13 @@ define_table_ops! {
     TransactWriteItems = 13, &["DynamoDB_20120810.TransactWriteItems"], ddb_act::TRANSACT_WRITE_ITEMS,
         Write, Data, CachedDataPlane, TransactWriteItems,
         keys: Base(leading_keys::extract_transact_write_keys), val: validate_transact_write_item_sizes,
-        dispatch: |c, b| transact::handle_transact_write(b, c.executor, c.coordinator, c.admission);
+        dispatch: |c, b| transact::handle_transact_write(b, c.executor, c.admission);
     QueryVectors = 14, &["GamjaVector_20260101.QueryVectors"], vec_act::QUERY_VECTORS,
         Read, Data, CachedDataPlane, Search(SearchMode::Dense),
         dispatch: pipeline::dense;
     CompactVectors = 15, &["GamjaVector_20260101.CompactVectors"], vec_act::COMPACT_VECTORS,
         Write, Control, LiveControlPlane, SingleTableName,
-        dispatch: |c, b| handle_target_compact_vectors(b, c.executor, c.vector_backend);
+        dispatch: |c, b| handle_target_compact_vectors(b, c.executor, c.backend);
     HybridSearch = 16, &["GamjaVector_20260101.HybridSearch", "GamjaVector_20250101.HybridSearch"], vec_act::HYBRID_SEARCH,
         Read, Data, CachedDataPlane, Search(SearchMode::Hybrid),
         dispatch: pipeline::hybrid;
@@ -147,7 +147,7 @@ define_table_ops! {
     UpdateTable = 18, &["DynamoDB_20120810.UpdateTable"], ddb_act::UPDATE_TABLE,
         Write, Control, LiveControlPlane, SingleTableName,
         stack: |body, _, _| Ok(Effect::Stream(super::decode_update_table(body)?.1)),
-        dispatch: |c, b| handle_update_table(b, c.control, c.executor);
+        dispatch: |c, b| handle_update_table(b, c.backend, c.executor);
     ListStreams = 19, &["DynamoDBStreams_20120810.ListStreams"], ddb_act::LIST_STREAMS,
         Read, Data, CachedDataPlane, Stream(List),
         dispatch: |c, b| dispatch_stream(c, b, handle_list_streams);
@@ -164,7 +164,7 @@ define_table_ops! {
 
 type StreamHandler = fn(
     &Value,
-    &dyn super::TableControlPlane,
+    &crate::table::gateway::gateway_backend::LiveTableBackend,
     &dyn crate::table::coordinator_2pc::PartitionExecutor,
     &crate::table::streams::StreamDispatchContext<'_>,
 ) -> Result<Value, DynamoError>;
@@ -180,7 +180,7 @@ fn dispatch_stream(
             "streams dispatch context unavailable",
         )
     })?;
-    handler(body, ctx.control, ctx.executor, sctx)
+    handler(body, ctx.backend, ctx.executor, sctx)
 }
 
 const _: () = {

@@ -3,11 +3,8 @@
 
 use crate::table::{
     branch::BranchSchemaCache,
-    coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorMapper},
-    mapper::TableControlPlane,
     schema_refresh::{RefreshResult, SCHEMA_MISMATCH_REFRESH_COOLDOWN, SchemaRefreshCoalescer},
-    vector::VectorGatewayBackend,
 };
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
@@ -85,14 +82,11 @@ impl LiveTableBackend {
         let _ = self.pooled.put_cached_schema(schema.clone());
         let _ = self.pooled.put_cached_directory(directory.clone());
     }
-}
-
-impl TableControlPlane for LiveTableBackend {
-    fn region(&self) -> &str {
+    pub(crate) fn region(&self) -> &str {
         &self.region
     }
 
-    fn update_table_schema(
+    pub(crate) fn update_table_schema(
         &self,
         table_name: &str,
         update: &contracts::table::TableSchemaUpdate,
@@ -122,7 +116,7 @@ impl TableControlPlane for LiveTableBackend {
         Ok(reply)
     }
 
-    fn create_table(
+    pub(crate) fn create_table(
         &self,
         req: &CreateTableRequest,
     ) -> std::result::Result<CreateTableReply, DynamoError> {
@@ -157,7 +151,7 @@ impl TableControlPlane for LiveTableBackend {
         Ok(reply)
     }
 
-    fn describe_table(
+    pub(crate) fn describe_table(
         &self,
         table_name: &str,
     ) -> std::result::Result<DescribeTableReply, DynamoError> {
@@ -192,7 +186,7 @@ impl TableControlPlane for LiveTableBackend {
         Ok(reply)
     }
 
-    fn list_tables(
+    pub(crate) fn list_tables(
         &self,
         req: &ListTablesRequest,
     ) -> std::result::Result<ListTablesReply, DynamoError> {
@@ -237,7 +231,10 @@ impl TableControlPlane for LiveTableBackend {
         })
     }
 
-    fn delete_table(&self, table_name: &str) -> std::result::Result<DeleteTableReply, DynamoError> {
+    pub(crate) fn delete_table(
+        &self,
+        table_name: &str,
+    ) -> std::result::Result<DeleteTableReply, DynamoError> {
         if contracts::table::is_platform_table_name(table_name) {
             return Err(Self::reject_platform_table(table_name));
         }
@@ -272,13 +269,11 @@ impl TableControlPlane for LiveTableBackend {
         self.pooled.invalidate_table(reply.table_id);
         Ok(reply)
     }
-}
-
-impl PartitionExecutor for LiveTableBackend {
-    fn decisions(&self) -> model::Result<&dyn contracts::table::decision::DecisionPort> {
+    pub(crate) fn decisions(&self) -> model::Result<&dyn contracts::table::decision::DecisionPort> {
         Ok(&self.pooled)
     }
-    fn resolve_schema(
+
+    pub(crate) fn resolve_schema(
         &self,
         table_name: &str,
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
@@ -338,7 +333,7 @@ impl PartitionExecutor for LiveTableBackend {
         Ok(schema)
     }
 
-    fn resolve_schema_by_id(
+    pub(crate) fn resolve_schema_by_id(
         &self,
         table_id: TableId,
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
@@ -347,7 +342,7 @@ impl PartitionExecutor for LiveTableBackend {
             .map_err(DynamoErrorMapper::from_model_error)
     }
 
-    fn directory(
+    pub(crate) fn directory(
         &self,
         table_id: TableId,
     ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
@@ -356,7 +351,7 @@ impl PartitionExecutor for LiveTableBackend {
             .map_err(DynamoErrorMapper::from_model_error)
     }
 
-    fn refresh_directory(
+    pub(crate) fn refresh_directory(
         &self,
         table_id: TableId,
     ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
@@ -365,7 +360,7 @@ impl PartitionExecutor for LiveTableBackend {
             .map_err(DynamoErrorMapper::from_model_error)
     }
 
-    fn route_key(
+    pub(crate) fn route_key(
         &self,
         table_id: TableId,
         pk_bytes: &[u8],
@@ -375,7 +370,7 @@ impl PartitionExecutor for LiveTableBackend {
             .map_err(DynamoErrorMapper::from_model_error)
     }
 
-    fn port_for_partition(
+    pub(crate) fn port_for_partition(
         &self,
         table_id: TableId,
         partition_id: PartitionId,
@@ -383,11 +378,11 @@ impl PartitionExecutor for LiveTableBackend {
         Ok(self.partition_client(table_id, partition_id)?)
     }
 
-    fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
+    pub(crate) fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
         Ok(Arc::new(self.pooled.clone()))
     }
 
-    fn scan_port_for_partition(
+    pub(crate) fn scan_port_for_partition(
         &self,
         table_id: TableId,
         partition_id: PartitionId,
@@ -395,11 +390,13 @@ impl PartitionExecutor for LiveTableBackend {
         Ok(self.partition_client(table_id, partition_id)?)
     }
 
-    fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
+    pub(crate) fn primary_scan_port(
+        &self,
+    ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
         Ok(Arc::new(self.pooled.clone()))
     }
 
-    fn stream_port_for_partition(
+    pub(crate) fn stream_port_for_partition(
         &self,
         table_id: TableId,
         partition_id: PartitionId,
@@ -407,18 +404,14 @@ impl PartitionExecutor for LiveTableBackend {
         Ok(self.partition_client(table_id, partition_id)?)
     }
 
-    fn branch_port(&self) -> Option<&dyn crate::table::branch::TableBranchPort> {
-        Some(self)
-    }
-
-    fn invalidate_table(&self, table_id: TableId) {
+    pub(crate) fn invalidate_table(&self, table_id: TableId) {
         if let Some(cached) = self.pooled.cached_schema(table_id) {
             self.schema_refresh.invalidate(&cached.name);
         }
         self.pooled.invalidate_table(table_id);
     }
 
-    fn try_refresh_schema_on_mismatch(
+    pub(crate) fn try_refresh_schema_on_mismatch(
         &self,
         table_name: &str,
     ) -> std::result::Result<Option<Arc<TableSchema>>, DynamoError> {
@@ -438,10 +431,7 @@ impl PartitionExecutor for LiveTableBackend {
             RefreshResult::NotFoundCooldown | RefreshResult::Bypassed => Ok(None),
         }
     }
-}
-
-impl VectorGatewayBackend for LiveTableBackend {
-    fn vector_port_for_partition(
+    pub(crate) fn vector_port_for_partition(
         &self,
         table_id: TableId,
         partition_id: PartitionId,
@@ -449,11 +439,13 @@ impl VectorGatewayBackend for LiveTableBackend {
         Ok(self.partition_client(table_id, partition_id)?)
     }
 
-    fn primary_vector_port(&self) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
+    pub(crate) fn primary_vector_port(
+        &self,
+    ) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
         Ok(Arc::new(self.pooled.clone()))
     }
 
-    fn compact_vectors_cluster(
+    pub(crate) fn compact_vectors_cluster(
         &self,
         req: &CompactVectorsReq,
     ) -> std::result::Result<CompactVectorsResp, DynamoError> {

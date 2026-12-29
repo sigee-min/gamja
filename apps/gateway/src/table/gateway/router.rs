@@ -1,22 +1,22 @@
 //! HTTP routing, SigV4/IAM authorization, and blocking task dispatch for `gamja-gw-table`.
 
-use super::{plane::plane_rejection_response, schema_pin::PinnedSchemaExecutor};
+use super::{
+    gateway_backend::LiveTableBackend, plane::plane_rejection_response,
+    schema_pin::PinnedSchemaExecutor,
+};
 use crate::table::{
     admission::TableAdmissionController,
     auth_sigv4::{SigV4Request, SigV4Verifier, TableAuthContext},
-    coordinator_2pc::{PartitionExecutor, TransactCoordinator},
+    coordinator_2pc::PartitionExecutor,
     error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    mapper::{DispatchContext, TableControlPlane, TableScope, inspect_target_auth},
+    mapper::{DispatchContext, TableScope, inspect_target_auth},
     streams::{
         StreamDispatchContext,
         authz::{StreamAuthzParams, authorize_stream_op},
     },
-    vector::{
-        VectorGatewayBackend,
-        embedding::{EmbeddingCache, Job},
-    },
+    vector::embedding::{EmbeddingCache, Job},
 };
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use contracts::{RequestId, controller::PeerRole};
 use gateway_kit::{
     http::{
@@ -28,7 +28,7 @@ use gateway_kit::{
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
-use hyper::body::{Body, Incoming};
+use hyper::body::Incoming;
 use model::{Error, Result, time::Clock};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
@@ -37,20 +37,16 @@ use zeroize::Zeroizing;
 
 /// Per-request body size and timeout limits for [`GatewayApp`].
 #[derive(Clone, Copy, Debug)]
-pub struct GatewayLimits {
+pub(crate) struct GatewayLimits {
     pub max_body_bytes: usize,
     pub body_read_timeout: Duration,
     pub request_timeout: Duration,
 }
 
-/// Shared gateway request context used by the HTTP/1.1 listener and tests.
-pub struct GatewayApp {
+/// Shared gateway request context used by the HTTP/1.1 listener.
+pub(crate) struct GatewayApp {
     embeddings: EmbeddingCache,
-    pool: transport::AgentPool,
-    control: Arc<dyn TableControlPlane>,
-    executor: Arc<dyn PartitionExecutor>,
-    vector_backend: Arc<dyn VectorGatewayBackend>,
-    coordinator: Arc<TransactCoordinator>,
+    backend: Arc<LiveTableBackend>,
     admission: Arc<TableAdmissionController>,
     plane: Arc<PlaneIsolation>,
     verifier: Arc<SigV4Verifier>,
@@ -61,58 +57,34 @@ pub struct GatewayApp {
     request_timeout: Duration,
 }
 
-/// Runtime configuration for [`GatewayApp`], combining HTTP limits and stream runtime state.
-pub struct GatewayRuntimeConfig {
-    pub pool: transport::AgentPool,
-    pub limits: GatewayLimits,
-    pub stream_token_key: Option<Zeroizing<[u8; 32]>>,
-    pub clock: Arc<dyn Clock>,
-}
-
 impl GatewayApp {
-    pub fn new_with_stream_runtime(
-        control: Arc<dyn TableControlPlane>,
-        executor: Arc<dyn PartitionExecutor>,
-        vector_backend: Arc<dyn VectorGatewayBackend>,
+    pub(crate) fn new(
+        backend: Arc<LiveTableBackend>,
         admission: Arc<TableAdmissionController>,
         plane: Arc<PlaneIsolation>,
         verifier: Arc<SigV4Verifier>,
-        runtime: GatewayRuntimeConfig,
+        limits: GatewayLimits,
+        stream_token_key: Option<Zeroizing<[u8; 32]>>,
+        clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
-        let coordinator = Arc::new(TransactCoordinator::new(Arc::clone(&executor)));
         Arc::new(Self {
-            embeddings: EmbeddingCache::new(
-                admission.body_budget().clone(),
-                runtime.limits.max_body_bytes,
-            ),
-            pool: runtime.pool,
-            control,
-            executor,
-            vector_backend,
-            coordinator,
+            embeddings: EmbeddingCache::new(admission.body_budget().clone(), limits.max_body_bytes),
+            backend,
             admission,
             plane,
             verifier,
-            stream_token_key: runtime.stream_token_key,
-            clock: runtime.clock,
-            max_body_bytes: runtime.limits.max_body_bytes,
-            body_read_timeout: runtime.limits.body_read_timeout,
-            request_timeout: runtime.limits.request_timeout,
+            stream_token_key,
+            clock,
+            max_body_bytes: limits.max_body_bytes,
+            body_read_timeout: limits.body_read_timeout,
+            request_timeout: limits.request_timeout,
         })
     }
 
-    pub async fn handle_http(self: Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
-        self.handle_http_body(req).await
-    }
-
-    pub(crate) async fn handle_http_body<B>(
+    pub(crate) async fn handle_http(
         self: Arc<Self>,
-        req: Request<B>,
-    ) -> Response<Full<Bytes>>
-    where
-        B: Body + Unpin,
-        B::Data: Buf,
-    {
+        req: Request<Incoming>,
+    ) -> Response<Full<Bytes>> {
         let (parts, body) = req.into_parts();
         let Ok(req_id) = request_id(&parts) else {
             return gateway_kit::http::request_id_unavailable_response();
@@ -214,7 +186,7 @@ impl GatewayApp {
         };
         let spec = auth_meta.spec;
         let request_executor: Arc<dyn PartitionExecutor> = Arc::new(PinnedSchemaExecutor::new(
-            Arc::clone(&self.executor),
+            Arc::clone(&self.backend),
             auth_meta.table_names.len(),
         ));
         let auth_ctx = TableAuthContext {
@@ -304,7 +276,7 @@ impl GatewayApp {
                     .await
                     .map_err(DynamoErrorMapper::from_model_error)?;
                 if let Some(table_id) = invalidate_id {
-                    self.executor.invalidate_table(table_id);
+                    self.backend.invalidate_table(table_id);
                     self.admission.invalidate(table_id);
                 }
                 Ok(reply)
@@ -320,7 +292,7 @@ impl GatewayApp {
             match authorize_stream_op(
                 &self.verifier,
                 StreamAuthzParams {
-                    region: self.control.region(),
+                    region: self.backend.region(),
                     stream_token_key: self.stream_token_key.as_deref(),
                     spec,
                     mode,
@@ -396,10 +368,8 @@ impl GatewayApp {
                     spec,
                     embedding: embedding.as_ref(),
                     cache: &app.embeddings,
-                    control: app.control.as_ref(),
+                    backend: app.backend.as_ref(),
                     executor: request_executor.as_ref(),
-                    vector_backend: app.vector_backend.as_ref(),
-                    coordinator: app.coordinator.as_ref(),
                     admission: app.admission.as_ref(),
                     streams: streams_ctx.as_ref(),
                     branch_ctx: dispatch_branch_ctx.as_ref(),
@@ -416,7 +386,7 @@ impl GatewayApp {
             response = &mut dispatch => response,
             _ = async {
                 while let Some(job) = jobs.recv().await {
-                    let result = self.verifier.embed_query(request, &auth_ctx, &self.pool, &self.embeddings, &job).await;
+                    let result = self.verifier.embed_query(request, &auth_ctx, &self.backend.pool, &self.embeddings, &job).await;
                     let _ = job.reply.send(result);
                 }
             } => dispatch.await,
@@ -508,7 +478,7 @@ where
 
 /// Serve HTTP/2 + HTTP/1.1 (cluster mTLS when `tls` is set; allowlist: `Edge`, `GatewayFunction`)
 /// until `stopping` fires.
-pub async fn serve_http(
+pub(crate) async fn serve_http(
     listener: TcpListener,
     tls: Option<ClusterTlsSlot>,
     app: Arc<GatewayApp>,

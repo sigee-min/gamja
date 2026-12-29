@@ -7,15 +7,14 @@ use super::{
         encode_hybrid_resp, encode_multivec_resp, encode_vector_query_resp,
     },
     embedding,
-    http::VectorGatewayBackend,
     pushdown::{
         HitSlot, PushdownStats, hydrate_hits, scatter_gather_partitions, single_partition_stats,
     },
 };
 use crate::table::{
     admission::read_cost_rcu,
-    branch::ensure_branch_port,
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
+    gateway::gateway_backend::LiveTableBackend,
     mapper::{DispatchContext, TableScope, require_table_name, resolve_schema_and_extract},
 };
 use contracts::table::{
@@ -61,12 +60,10 @@ pub(crate) fn dense(ctx: &DispatchContext<'_>, body: &Value) -> Result<Value, Dy
                         .map(|v| v.vector_attr.as_str());
                     let mut local = req.clone();
                     local.include_item = false;
-                    let replies = scatter_gather_partitions(
-                        parts,
-                        schema.id,
-                        ctx.vector_backend,
-                        move |p| p.vector_query(&local),
-                    )?;
+                    let replies =
+                        scatter_gather_partitions(parts, schema.id, ctx.backend, move |p| {
+                            p.vector_query(&local)
+                        })?;
                     let (merged, count) = merge_vector_responses(replies, req.top_k, true, false);
                     Ok((merged, count, req.include_item, req.consistent_read, strip))
                 },
@@ -91,7 +88,7 @@ pub(crate) fn hybrid(ctx: &DispatchContext<'_>, body: &Value) -> Result<Value, D
                 |p, r| p.hybrid_query(r),
                 |r| &mut r.items,
                 |parts| {
-                    let (merged, count) = scatter_hybrid(&req, parts, ctx.vector_backend)?;
+                    let (merged, count) = scatter_hybrid(&req, parts, ctx.backend)?;
                     Ok((merged, count, req.include_item, req.consistent_read, None))
                 },
             )
@@ -103,7 +100,7 @@ pub(crate) fn hybrid(ctx: &DispatchContext<'_>, body: &Value) -> Result<Value, D
 fn scatter_hybrid(
     req: &HybridQueryReq,
     parts: &[PartitionRange],
-    backend: &dyn VectorGatewayBackend,
+    backend: &LiveTableBackend,
 ) -> Result<(HybridQueryResp, usize), DynamoError> {
     if needs_global_leg_normalization(req) {
         let (mut dense, mut sparse) = split_hybrid_legs(req);
@@ -148,12 +145,10 @@ pub(crate) fn multivec(ctx: &DispatchContext<'_>, body: &Value) -> Result<Value,
                 |parts| {
                     let mut local = req.clone();
                     local.include_item = false;
-                    let replies = scatter_gather_partitions(
-                        parts,
-                        schema.id,
-                        ctx.vector_backend,
-                        move |p| p.multi_vector_query(&local),
-                    )?;
+                    let replies =
+                        scatter_gather_partitions(parts, schema.id, ctx.backend, move |p| {
+                            p.multi_vector_query(&local)
+                        })?;
                     let count = replies.iter().map(|r| r.items.len()).sum();
                     Ok((
                         merge_multivec_responses(replies, req.top_k),
@@ -271,14 +266,14 @@ fn route<'a, R: BranchTableOp, H: HitSlot>(
         &[PartitionRange],
     ) -> Result<(R::Response, usize, bool, bool, Option<&'a str>), DynamoError>,
 ) -> Page<R::Response> {
-    let backend = ctx.vector_backend;
+    let backend = ctx.backend;
     let executor = ctx.executor;
     let single = |mut r| {
         let stats = single_partition_stats(hits(&mut r));
         Ok((r, stats))
     };
     if let Some(branch) = ctx.branch_ctx {
-        return single(ensure_branch_port(executor.branch_port())?.execute(req, branch)?);
+        return single(backend.execute_branch(req, branch)?);
     }
     if let Some(pk) = hint {
         let bytes = pk

@@ -12,14 +12,15 @@ pub use specs::{TABLE_OP_SPECS, TargetOp};
 use crate::table::error::DynamoErrorCode;
 use crate::table::{
     admission::TableAdmissionController,
-    coordinator_2pc::{PartitionExecutor, TransactCoordinator},
+    coordinator_2pc::PartitionExecutor,
     dynamo::{
         decode_attr_names, decode_attr_values, decode_create_table, encode_item,
         encode_table_description,
     },
     error::{DynamoError, DynamoErrorMapper},
+    gateway::gateway_backend::LiveTableBackend,
     streams::{StreamDispatchContext, authz::StreamAuthzMode},
-    vector::{SearchMode, VectorGatewayBackend},
+    vector::SearchMode,
 };
 use contracts::table::{
     ConditionExpr, TableBranchContext, TableId, TablePort, TableSchema, is_partition_moved_error,
@@ -28,24 +29,7 @@ use gateway_kit::{plane::PlaneClass, sigv4::VerificationFreshness};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use transport::{
-    CreateTableReply, CreateTableRequest, DeleteTableReply, DescribeTableReply, ListTablesReply,
-    ListTablesRequest,
-};
-
-/// Control-plane table catalog port (delegating to `ControllerClient` in production).
-pub trait TableControlPlane: Send + Sync {
-    fn region(&self) -> &str;
-    fn update_table_schema(
-        &self,
-        table_name: &str,
-        update: &contracts::table::TableSchemaUpdate,
-    ) -> Result<DescribeTableReply, DynamoError>;
-    fn create_table(&self, req: &CreateTableRequest) -> Result<CreateTableReply, DynamoError>;
-    fn describe_table(&self, table_name: &str) -> Result<DescribeTableReply, DynamoError>;
-    fn list_tables(&self, req: &ListTablesRequest) -> Result<ListTablesReply, DynamoError>;
-    fn delete_table(&self, table_name: &str) -> Result<DeleteTableReply, DynamoError>;
-}
+use transport::{CreateTableRequest, DescribeTableReply, ListTablesRequest};
 
 /// Table and stream authorization scope for an operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,10 +66,8 @@ pub struct DispatchContext<'a> {
     pub spec: &'static TableOpSpec,
     pub(crate) embedding: Option<&'a crate::table::vector::embedding::Sender>,
     pub(crate) cache: &'a crate::table::vector::embedding::EmbeddingCache,
-    pub control: &'a dyn TableControlPlane,
+    pub(crate) backend: &'a LiveTableBackend,
     pub executor: &'a dyn PartitionExecutor,
-    pub vector_backend: &'a dyn VectorGatewayBackend,
-    pub coordinator: &'a TransactCoordinator,
     pub admission: &'a TableAdmissionController,
     pub streams: Option<&'a StreamDispatchContext<'a>>,
     pub branch_ctx: Option<&'a TableBranchContext>,
@@ -293,7 +275,7 @@ fn verify_pinned_target_matches(
 
 pub(super) fn handle_create_table(
     body: &Value,
-    control: &dyn TableControlPlane,
+    backend: &LiveTableBackend,
     caller_namespace: &str,
 ) -> Result<Value, DynamoError> {
     let now_ms = model::time::now_ms();
@@ -306,24 +288,24 @@ pub(super) fn handle_create_table(
         spec,
         initial_partitions,
     };
-    let reply = control.create_table(&req)?;
+    let reply = backend.create_table(&req)?;
     Ok(serde_json::json!({
-        "TableDescription": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", control.region())
+        "TableDescription": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", backend.region())
     }))
 }
 
 pub(super) fn handle_update_table(
     body: &Value,
-    control: &dyn TableControlPlane,
+    backend: &LiveTableBackend,
     executor: &dyn PartitionExecutor,
 ) -> Result<Value, DynamoError> {
     let (name, update) = decode_update_table(body)?;
     let pinned = executor.resolve_schema(name)?;
-    let current = control.describe_table(name)?;
+    let current = backend.describe_table(name)?;
     verify_pinned_target_matches(&pinned, &current.schema)?;
-    let reply = control.update_table_schema(name, &update)?;
+    let reply = backend.update_table_schema(name, &update)?;
     Ok(
-        serde_json::json!({ "TableDescription": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", control.region()) }),
+        serde_json::json!({ "TableDescription": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", backend.region()) }),
     )
 }
 
@@ -359,7 +341,7 @@ pub(crate) fn decode_update_table(
 
 fn resolve_pinned_user_table(
     body: &Value,
-    control: &dyn TableControlPlane,
+    backend: &LiveTableBackend,
     executor: &dyn PartitionExecutor,
     check_schema_platform: bool,
 ) -> Result<(String, DescribeTableReply), DynamoError> {
@@ -370,7 +352,7 @@ fn resolve_pinned_user_table(
         )));
     }
     let pinned = executor.resolve_schema(name)?;
-    let reply = control.describe_table(name)?;
+    let reply = backend.describe_table(name)?;
     if check_schema_platform && reply.schema.is_platform_managed() {
         return Err(DynamoError::access_denied(format!(
             "access to platform-managed table '{name}' is forbidden"
@@ -382,19 +364,19 @@ fn resolve_pinned_user_table(
 
 pub(super) fn handle_describe_table(
     body: &Value,
-    control: &dyn TableControlPlane,
+    backend: &LiveTableBackend,
     executor: &dyn PartitionExecutor,
 ) -> Result<Value, DynamoError> {
-    let (_, reply) = resolve_pinned_user_table(body, control, executor, true)?;
+    let (_, reply) = resolve_pinned_user_table(body, backend, executor, true)?;
     Ok(serde_json::json!({
         "GamjaIncarnation":reply.schema.physical_identity(), "GamjaRevision":reply.schema.schema_version,
-        "Table": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", control.region())
+        "Table": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", backend.region())
     }))
 }
 
 pub(super) fn handle_list_tables(
     body: &Value,
-    control: &dyn TableControlPlane,
+    backend: &LiveTableBackend,
 ) -> Result<Value, DynamoError> {
     let obj = body
         .as_object()
@@ -404,7 +386,7 @@ pub(super) fn handle_list_tables(
         limit: opt_uint(obj, &["Limit"])?.unwrap_or(100),
         scope: transport::ListTablesScope::UserOnly,
     };
-    let reply = control.list_tables(&req)?;
+    let reply = backend.list_tables(&req)?;
     let names: Vec<Value> = reply
         .tables
         .into_iter()
@@ -420,12 +402,12 @@ pub(super) fn handle_list_tables(
 
 pub(super) fn handle_delete_table(
     body: &Value,
-    control: &dyn TableControlPlane,
+    backend: &LiveTableBackend,
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let (name, _) = resolve_pinned_user_table(body, control, executor, false)?;
-    let reply = control.delete_table(&name)?;
+    let (name, _) = resolve_pinned_user_table(body, backend, executor, false)?;
+    let reply = backend.delete_table(&name)?;
     admission.invalidate(reply.table_id);
     Ok(serde_json::json!({
         "TableDescription": {

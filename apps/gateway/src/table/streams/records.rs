@@ -9,7 +9,7 @@ use super::{
 use crate::table::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    mapper::TableControlPlane,
+    gateway::gateway_backend::LiveTableBackend,
 };
 use contracts::table::{
     MAX_ITEM_BYTES, MAX_PARTITION_KEY_BYTES, MAX_SCHEMA_ATTR_NAME_BYTES, MAX_SORT_KEY_BYTES,
@@ -29,13 +29,13 @@ const _: () = assert!(2 * MAX_ITEM_BYTES + MAX_STREAM_KEY_BYTES < MAX_GET_RECORD
 const MAX_CDC_POLL_CHUNK: usize = 8;
 
 /// Handle `DynamoDBStreams_20120810.GetShardIterator`.
-pub fn handle_get_shard_iterator(
+pub(crate) fn handle_get_shard_iterator(
     body: &Value,
-    control: &dyn TableControlPlane,
+    backend: &LiveTableBackend,
     executor: &dyn PartitionExecutor,
     streams_ctx: &StreamDispatchContext<'_>,
 ) -> Result<Value, DynamoError> {
-    let (parsed, reply) = resolve_authorized_stream_table(body, control, streams_ctx)?;
+    let (parsed, reply) = resolve_authorized_stream_table(body, backend, streams_ctx)?;
     let shard_id_raw = require_str_field(body, "ShardId")?;
     let partition_id = parse_shard_id(shard_id_raw, &parsed.label)?;
     let iter_type = require_str_field(body, "ShardIteratorType")?;
@@ -155,9 +155,9 @@ pub fn handle_get_shard_iterator(
 /// The JSON response has no wire-byte cap. Escaping can expand strings and names up to
 /// sixfold (for example, NUL becomes `\u0000`), and Base64 takes four bytes per three
 /// binary bytes, rounded up to a full four-byte group. JSON framing adds further bytes.
-pub fn handle_get_records(
+pub(crate) fn handle_get_records(
     body: &Value,
-    control: &dyn TableControlPlane,
+    backend: &LiveTableBackend,
     executor: &dyn PartitionExecutor,
     streams_ctx: &StreamDispatchContext<'_>,
 ) -> Result<Value, DynamoError> {
@@ -167,7 +167,7 @@ pub fn handle_get_records(
         MAX_GET_RECORDS_LIMIT,
         DynamoErrorCode::LimitExceededException,
     )?;
-    let region = control.region();
+    let region = backend.region();
     let token = resolve_iterator_token(streams_ctx.token_key, raw_iter, region)?;
     if token.namespace != streams_ctx.caller_namespace {
         return Err(DynamoError::access_denied(

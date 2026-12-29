@@ -6,7 +6,6 @@ use super::{
 };
 use crate::table::{
     admission::{read_cost_rcu, write_cost_wcu},
-    branch::ensure_branch_port,
     coordinator_2pc::PartitionExecutor,
     dynamo::{
         decode_attr_names, decode_attr_values, decode_item, decode_key, decode_return_values,
@@ -75,7 +74,7 @@ fn exec_keyed_op<R: BranchTableOp>(
             None => encoded.insert(key(&req).map_err(|e| DynamoError::validation(e.to_string()))?),
         };
         match ctx.branch_ctx {
-            Some(branch) => ensure_branch_port(ctx.executor.branch_port())?.execute(&req, branch),
+            Some(branch) => ctx.backend.execute_branch(&req, branch),
             None => exec_for_key(ctx.executor, s.id, pk, |port| live(port, &req)),
         }
     })?;
@@ -432,7 +431,7 @@ pub(super) fn handle_query(ctx: &DispatchContext<'_>, body: &Value) -> Result<Va
             .map_err(|e| DynamoError::validation(e.to_string()))?;
         admission.admit_read(s.id, s.throughput, rcu)?;
         match branch_ctx {
-            Some(ctx) => ensure_branch_port(executor.branch_port())?.execute(&req, ctx),
+            Some(branch) => ctx.backend.execute_branch(&req, branch),
             None => {
                 if let Some(pk_bytes) = req.extract_base_partition_key_bytes(s) {
                     exec_for_key(executor, s.id, &pk_bytes, |port| port.query(&req))

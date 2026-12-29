@@ -1,21 +1,18 @@
 //! `Scan` mapper (single- and multi-partition) for DynamoDB JSON 1.0.
 
-use super::{as_obj, item::Selection, opt_bool, opt_str, opt_uint, require_table_name};
+use super::{
+    DispatchContext, as_obj, item::Selection, opt_bool, opt_str, opt_uint, require_table_name,
+};
 use crate::table::{
-    admission::{TableAdmissionController, read_cost_rcu},
-    coordinator_2pc::PartitionExecutor,
+    admission::read_cost_rcu,
     dynamo::{decode_attr_names, decode_attr_values, decode_key, encode_key},
     error::{DynamoError, DynamoErrorMapper},
 };
-use contracts::table::{FilterExpr, ScanReq, ScanResp, TableBranchContext};
+use contracts::table::{FilterExpr, ScanReq, ScanResp};
 use serde_json::Value;
 
-pub(super) fn handle_scan(
-    body: &Value,
-    branch_ctx: Option<&TableBranchContext>,
-    executor: &dyn PartitionExecutor,
-    admission: &TableAdmissionController,
-) -> Result<Value, DynamoError> {
+pub(super) fn handle_scan(ctx: &DispatchContext<'_>, body: &Value) -> Result<Value, DynamoError> {
+    let (branch_ctx, executor, admission) = (ctx.branch_ctx, ctx.executor, ctx.admission);
     let obj = as_obj(body, "Scan")?;
     let table_name = require_table_name(body)?;
     let schema = match branch_ctx {
@@ -70,8 +67,8 @@ pub(super) fn handle_scan(
         read_cost_rcu(consistent_read, 4096),
     )?;
 
-    let resp = if let Some(ctx) = branch_ctx {
-        crate::table::branch::ensure_branch_port(executor.branch_port())?.execute(&req, ctx)?
+    let resp = if let Some(branch) = branch_ctx {
+        ctx.backend.execute_branch(&req, branch)?
     } else {
         let dir = executor.directory(schema.id)?;
         if dir.partitions.len() <= 1 {

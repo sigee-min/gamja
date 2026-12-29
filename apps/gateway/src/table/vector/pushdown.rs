@@ -1,10 +1,10 @@
 //! Parallel partition scatter-gather pushdown and selective `BatchGet` hydration
 //! for multi-partition vector, hybrid, and multi-vector queries.
 
-use super::http::VectorGatewayBackend;
 use crate::table::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
+    gateway::gateway_backend::LiveTableBackend,
     mapper::batch::{ReadRoutes, fan_out_map},
 };
 use contracts::table::{
@@ -67,7 +67,7 @@ pub(super) fn single_partition_stats<H: HitSlot>(hits: &[H]) -> PushdownStats {
 pub(crate) fn scatter_gather_partitions<Resp, F>(
     partitions: &[PartitionRange],
     table_id: TableId,
-    vector_backend: &dyn VectorGatewayBackend,
+    backend: &LiveTableBackend,
     op: F,
 ) -> Result<Vec<Resp>, DynamoError>
 where
@@ -76,7 +76,7 @@ where
 {
     let ports: Vec<Arc<dyn VectorSearchPort>> = partitions
         .iter()
-        .map(|part| vector_backend.vector_port_for_partition(table_id, part.id))
+        .map(|part| backend.vector_port_for_partition(table_id, part.id))
         .collect::<Result<_, _>>()?;
 
     fan_out_map(

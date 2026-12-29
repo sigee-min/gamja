@@ -1,6 +1,6 @@
 //! Partition execution port and canonical [`transport::table_2pc::Tx2pcResolver`] adapter.
 
-use crate::table::error::{DynamoError, DynamoErrorCode};
+use crate::table::{error::DynamoError, gateway::gateway_backend::LiveTableBackend};
 use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
 use contracts::table::{
     PartitionDirectorySnapshot, PartitionId, PartitionRange, StreamConsumerPort,
@@ -12,13 +12,9 @@ use transport::table_2pc::{
     ResolvedTxAction, Tx2pcError, Tx2pcResolver, extract_transact_action_key,
 };
 
-/// Abstraction over live `PooledTableClient` / `AgentPool` and mock unit-test `TablePort`s.
+/// Request-scoped partition execution port implemented by `PinnedSchemaExecutor`.
 pub trait PartitionExecutor: Send + Sync {
-    fn decisions(&self) -> model::Result<&dyn DecisionPort> {
-        Err(model::Error::OutcomeUnknown(
-            "transaction authority is not mounted".into(),
-        ))
-    }
+    fn decisions(&self) -> model::Result<&dyn DecisionPort>;
     fn resolve_schema(
         &self,
         table_name: &str,
@@ -48,53 +44,30 @@ pub trait PartitionExecutor: Send + Sync {
     fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError>;
     fn scan_port_for_partition(
         &self,
-        _table_id: TableId,
-        _partition_id: PartitionId,
-    ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
-        Err(DynamoError::new(
-            DynamoErrorCode::InternalServerError,
-            "table scan port is not mounted",
-        ))
-    }
-    fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
-        Err(DynamoError::new(
-            DynamoErrorCode::InternalServerError,
-            "table scan port is not mounted",
-        ))
-    }
+        table_id: TableId,
+        partition_id: PartitionId,
+    ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError>;
+    fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError>;
     fn stream_port_for_partition(
         &self,
-        _table_id: TableId,
-        _partition_id: PartitionId,
-    ) -> std::result::Result<Arc<dyn StreamConsumerPort>, DynamoError> {
-        Err(DynamoError::new(
-            DynamoErrorCode::InternalServerError,
-            "table stream port is not mounted",
-        ))
-    }
-    fn branch_port(&self) -> Option<&dyn crate::table::branch::TableBranchPort> {
-        None
-    }
+        table_id: TableId,
+        partition_id: PartitionId,
+    ) -> std::result::Result<Arc<dyn StreamConsumerPort>, DynamoError>;
+    fn branch_port(&self) -> Option<&LiveTableBackend>;
     fn resolve_branch_schema(
         &self,
         table_name: &str,
         ctx: &TableBranchContext,
-    ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
-        crate::table::branch::ensure_branch_port(self.branch_port())?
-            .describe_table_branch(table_name, ctx)
-    }
-
-    fn invalidate_table(&self, _table_id: TableId) {}
+    ) -> std::result::Result<Arc<TableSchema>, DynamoError>;
+    fn invalidate_table(&self, table_id: TableId);
     fn try_refresh_schema_on_mismatch(
         &self,
-        _table_name: &str,
-    ) -> std::result::Result<Option<Arc<TableSchema>>, DynamoError> {
-        Ok(None)
-    }
+        table_name: &str,
+    ) -> std::result::Result<Option<Arc<TableSchema>>, DynamoError>;
     /// Pin `schema` for `table_name` as authorization-locked for the remainder of the request.
-    fn lock_authz_schema(&self, _table_name: &str, _schema: Arc<TableSchema>) {}
+    fn lock_authz_schema(&self, table_name: &str, schema: Arc<TableSchema>);
     /// Pin `table_name` as confirmed-absent during authorization for the remainder of the request.
-    fn lock_authz_absent(&self, _table_name: &str) {}
+    fn lock_authz_absent(&self, table_name: &str);
 }
 
 pub(super) struct GatewayTx2pcResolver<'a> {
