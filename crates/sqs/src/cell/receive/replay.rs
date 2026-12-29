@@ -1,6 +1,9 @@
 //! FIFO `ReceiveRequestAttemptId` replay transitions (independent leaf; never calls coordinator or fresh).
 
-use super::{install_visibility_timer, prepare_message, publish_ready, release_inflight_to_ready};
+use super::{
+    InflightRelease, ReleaseTarget, ReleaseTimer, install_visibility_timer, prepare_message,
+    publish_ready, release_inflight_to_ready,
+};
 use crate::{
     catalog::QueueRecord,
     cell::{
@@ -128,10 +131,12 @@ pub(super) fn try_replay_attempt(
                 &mut shard,
                 queue.fifo,
                 item.seq,
-                Some(new_deadline),
-                Some(stored.receipt_gen),
-                true,
-                false,
+                InflightRelease {
+                    deadline: Some(new_deadline),
+                    receipt_gen: Some(stored.receipt_gen),
+                    target: ReleaseTarget::ReadyQueue,
+                    timer: ReleaseTimer::Cancel,
+                },
             )
             .is_some()
             {
