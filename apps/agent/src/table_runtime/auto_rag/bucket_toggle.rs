@@ -17,10 +17,54 @@ use contracts::{
     validation::validate_bucket_name,
 };
 use model::{Error, Result, time::now_ms};
-use std::sync::atomic::Ordering;
+use parking_lot::RwLockWriteGuard;
 use table::auto_rag::default_rag_table_schema;
 
+pub(super) fn next_generation_number(job: &BucketAutoIndexJobRecord) -> Result<u64> {
+    job.retiring_generations
+        .iter()
+        .map(|r| r.generation)
+        .fold(job.active_generation, u64::max)
+        .checked_add(1)
+        .ok_or_else(|| Error::conflict("generation exhausted"))
+}
+
+pub(super) fn new_pending_generation(
+    generation: u64,
+    table_id: TableId,
+    provider_fingerprint: String,
+) -> PendingGeneration {
+    PendingGeneration {
+        generation,
+        table_id,
+        provider_fingerprint,
+        cursor_after_key: None,
+        indexed: 0,
+        pending: 0,
+        failed: 0,
+    }
+}
+
 impl AutoRagRuntime {
+    pub(super) fn build_rag_table_spec(
+        &self,
+        policy: &AutoRagPolicy,
+        etag: Option<String>,
+        generation: u64,
+        incarnation: u64,
+    ) -> Result<TableSpec> {
+        let owner_ns = self.provider_account(policy)?;
+        let mut spec = TableSpec::from(default_rag_table_schema(
+            TableId(1),
+            policy,
+            owner_ns,
+            etag,
+            generation,
+        )?);
+        spec.incarnation = incarnation;
+        Ok(spec)
+    }
+
     fn require_disabled_reservation(&self, policy: &AutoRagPolicy) -> Result<()> {
         if policy.enabled
             || !self
@@ -32,11 +76,21 @@ impl AutoRagRuntime {
         Ok(())
     }
 
+    fn policy_uses_secret_provider(&self, policy: &AutoRagPolicy) -> Result<bool> {
+        let Some(id) = &policy.provider_id else {
+            return Ok(false);
+        };
+        Ok(self
+            .provider(self.provider_account(policy)?, id)?
+            .credentials()
+            .is_some())
+    }
+
     fn remove_bucket_policy(
         &self,
         id: &str,
         mut observed: Option<AutoRagPolicy>,
-        epoch: &mut u64,
+        epoch: &mut RwLockWriteGuard<'_, ()>,
     ) -> Result<()> {
         let worker = self.zero_egress_worker();
         // Disable ingest before bounded cleanup, then delete only that revision.
@@ -51,12 +105,10 @@ impl AutoRagRuntime {
             disabled.binding = Some(binding.next_revision()?);
             worker.replace_policy(&disabled, Some(policy))?;
             observed = Some(disabled);
-            *epoch = epoch.saturating_add(1);
-            self.policy_epoch.store(*epoch, Ordering::Release);
+            self.policy_gate.bump(epoch);
         }
         worker.delete_observed(id, observed.as_ref())?;
-        *epoch = epoch.saturating_add(1);
-        self.policy_epoch.store(*epoch, Ordering::Release);
+        self.policy_gate.bump(epoch);
         Ok(())
     }
 
@@ -161,11 +213,7 @@ impl AutoRagRuntime {
             self.bind_provider(p, false)?;
         }
         if let Some(p) = &observed
-            && let Some(id) = &p.provider_id
-            && self
-                .provider(self.provider_account(p)?, id)?
-                .credentials()
-                .is_some()
+            && self.policy_uses_secret_provider(p)?
         {
             return Err(Error::FeatureNotActive);
         }
@@ -181,8 +229,7 @@ impl AutoRagRuntime {
         let mut epoch = self.policy_gate.write();
         let result = run(&self.zero_egress_worker());
         if publish {
-            *epoch = epoch.saturating_add(1);
-            self.policy_epoch.store(*epoch, Ordering::Release);
+            self.policy_gate.bump(&mut epoch);
         }
         result
     }
@@ -311,11 +358,7 @@ impl AutoRagRuntime {
             let retaining = !req.enabled && req.provider_id.is_none();
             if !retaining
                 && let Some(p) = observed.as_ref()
-                && let Some(id) = &p.provider_id
-                && self
-                    .provider(self.provider_account(p)?, id)?
-                    .credentials()
-                    .is_some()
+                && self.policy_uses_secret_provider(p)?
             {
                 return Err(Error::Unauthorized);
             }
@@ -338,8 +381,7 @@ impl AutoRagRuntime {
                 } else {
                     worker.replace_policy(&next_policy, observed.as_ref())?;
                 }
-                *epoch_guard = epoch_guard.saturating_add(1);
-                self.policy_epoch.store(*epoch_guard, Ordering::Release);
+                self.policy_gate.bump(&mut epoch_guard);
             } else {
                 let job = match existing_job {
                     None => {
@@ -372,8 +414,7 @@ impl AutoRagRuntime {
                         };
                         if self.enrolled {
                             worker.replace_policy(&next_policy, observed.as_ref())?;
-                            *epoch_guard = epoch_guard.saturating_add(1);
-                            self.policy_epoch.store(*epoch_guard, Ordering::Release);
+                            self.policy_gate.bump(&mut epoch_guard);
                             self.finish_initial_create(&next_policy, &intent)?;
                             self.wake_signal.wake();
                             return self.get_bucket_auto_index(&req.bucket);
@@ -381,15 +422,12 @@ impl AutoRagRuntime {
                         let active_schema = match existing_table {
                             Some(schema) => schema,
                             None => {
-                                let owner_ns = self.provider_account(&next_policy)?;
-                                let mut spec = TableSpec::from(default_rag_table_schema(
-                                    TableId(1),
+                                let spec = self.build_rag_table_spec(
                                     &next_policy,
-                                    owner_ns,
                                     etag,
                                     0,
-                                )?);
-                                spec.incarnation = intent.incarnation;
+                                    intent.incarnation,
+                                )?;
                                 catalog.create_bound_table(&spec, &gen0, &|| {
                                     self.generation_activation_time()
                                 })?
@@ -409,7 +447,7 @@ impl AutoRagRuntime {
                             .as_ref()
                             .is_some_and(|pending| pending.provider_fingerprint == new_fp);
                         if !same_pending {
-                            let next_gen = if let Some(abandoned) = job.pending_generation.take() {
+                            if let Some(abandoned) = job.pending_generation.take() {
                                 job.retiring_generations.push(RetiringGeneration {
                                     generation: abandoned.generation,
                                     table_id: abandoned.table_id,
@@ -419,14 +457,7 @@ impl AutoRagRuntime {
                                     swapped_at_ms: now,
                                     drain_until_ms: now,
                                 });
-                                abandoned.generation.saturating_add(1)
-                            } else {
-                                job.retiring_generations
-                                    .iter()
-                                    .map(|retiring| retiring.generation)
-                                    .fold(job.active_generation, u64::max)
-                                    .saturating_add(1)
-                            };
+                            }
                             if new_fp != job.active_provider_fingerprint {
                                 if job.retiring_generations.len() >= MAX_BUCKET_GENERATION_HISTORY {
                                     return Err(Error::ResourceExhausted(
@@ -439,36 +470,23 @@ impl AutoRagRuntime {
                                         &job,
                                         observed.as_ref(),
                                     )?;
-                                    *epoch_guard = epoch_guard.saturating_add(1);
-                                    self.policy_epoch.store(*epoch_guard, Ordering::Release);
+                                    self.policy_gate.bump(&mut epoch_guard);
                                     self.prepare_pending(&next_policy, &mut job)?;
                                     self.wake_signal.wake();
                                     return self.get_bucket_auto_index(&req.bucket);
                                 }
+                                let next_gen = next_generation_number(&job)?;
                                 let next_meta = TableGeneration {
                                     n: next_gen,
                                     provider_fingerprint: new_fp.clone(),
                                     activated_at_ms: None,
                                 };
-                                let owner_ns = self.provider_account(&next_policy)?;
-                                let spec = TableSpec::from(default_rag_table_schema(
-                                    TableId(1),
-                                    &next_policy,
-                                    owner_ns,
-                                    etag,
-                                    next_gen,
-                                )?);
+                                let spec =
+                                    self.build_rag_table_spec(&next_policy, etag, next_gen, 0)?;
                                 let hidden =
                                     catalog.create_hidden_generation_table(&spec, &next_meta)?;
-                                job.pending_generation = Some(PendingGeneration {
-                                    generation: next_gen,
-                                    table_id: hidden.id,
-                                    provider_fingerprint: new_fp,
-                                    cursor_after_key: None,
-                                    indexed: 0,
-                                    pending: 0,
-                                    failed: 0,
-                                });
+                                job.pending_generation =
+                                    Some(new_pending_generation(next_gen, hidden.id, new_fp));
                             }
                         }
                         job.updated_at_ms = now;
@@ -477,8 +495,7 @@ impl AutoRagRuntime {
                 };
                 self.check_binding(&next_policy)?;
                 worker.put_bucket_policy_and_job(&next_policy, &job, observed.as_ref())?;
-                *epoch_guard = epoch_guard.saturating_add(1);
-                self.policy_epoch.store(*epoch_guard, Ordering::Release);
+                self.policy_gate.bump(&mut epoch_guard);
                 self.wake_signal.wake();
             }
         }
@@ -710,15 +727,9 @@ impl AutoRagRuntime {
                 return self.finish_deletion(&job);
             }
             if let Some(pending) = &job.pending_generation {
-                match catalog.delete_hidden_generation_table(pending.table_id) {
-                    Ok(()) | Err(Error::NotFound) => {}
-                    Err(err) => return Err(err),
-                }
+                catalog.delete_hidden_generation_table_if_exists(pending.table_id)?;
             }
-            match catalog.delete_table(job.active_table_id) {
-                Ok(()) | Err(Error::NotFound) => {}
-                Err(err) => return Err(err),
-            }
+            catalog.delete_table_if_exists(job.active_table_id)?;
             worker.delete_bucket_job(bucket)?;
         } else if let Some(intent) = creation {
             let name = TableName::parse(&intent.target_table)?;
@@ -730,10 +741,7 @@ impl AutoRagRuntime {
             match catalog.get_table_by_name(&name) {
                 Ok(schema) if schema.incarnation == intent.incarnation => {
                     self.check_unshared_bucket_table(&policy_id, &intent.target_table)?;
-                    match catalog.delete_table(schema.id) {
-                        Ok(()) | Err(Error::NotFound) => {}
-                        Err(err) => return Err(err),
-                    }
+                    catalog.delete_table_if_exists(schema.id)?;
                 }
                 Ok(_) | Err(Error::NotFound) => {}
                 Err(err) => return Err(err),

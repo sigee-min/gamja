@@ -3,12 +3,12 @@
 use super::{
     DEFAULT_AUTO_RAG_BATCH_LIMIT,
     backfill::{BucketBinding, DEFAULT_BACKFILL_PAGE_LIMIT},
-    runtime::{AutoRagQueueStats, AutoRagRuntime, MAX_POLICY_REVISION_RETRIES, QueuedAutoRagItem},
+    runtime::{AutoRagRuntime, MAX_POLICY_REVISION_RETRIES, QueuedAutoRagItem},
 };
 use contracts::{
     auto_rag::{
         AUTO_RAG_POLICY_PREFIX, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
-        BucketAutoIndexJobRecord,
+        BucketAutoIndexJobRecord, rpc::AutoRagQueueStats,
     },
     events::CloudEvent,
 };
@@ -21,7 +21,7 @@ use std::{
 use table::auto_rag::{AutoRagProcessOutcome, PolicyRevisionSuperseded, PolicySnapshot};
 
 /// Fixed physical-row budget per `process_lock` slice during event policy selection.
-pub(super) const POLICY_SELECTION_PAGE_LIMIT: usize = 16;
+const POLICY_SELECTION_PAGE_LIMIT: usize = 16;
 
 enum ItemProgress {
     Yielded,
@@ -434,7 +434,7 @@ impl AutoRagRuntime {
         read_error: Option<&Error>,
     ) -> Result<Option<AutoRagProcessOutcome>> {
         for _ in 0..MAX_POLICY_REVISION_RETRIES {
-            let expected_epoch = *self.policy_gate.read();
+            let expected_epoch = self.policy_gate.read().1;
             let Some(policy) = self.get_policy(policy_id)? else {
                 return Ok(None);
             };
@@ -504,7 +504,7 @@ impl AutoRagRuntime {
             }) {
                 Ok((serving, worker)) => (serving.unwrap_or(policy), worker),
                 Err(err) => {
-                    if self.policy_epoch.load(Ordering::Acquire) != expected_epoch {
+                    if self.policy_gate.epoch() != expected_epoch {
                         continue;
                     }
                     return failure_worker

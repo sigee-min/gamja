@@ -94,15 +94,11 @@ impl AgentAutoRagRpc {
                 entry_id,
                 limit,
             } => {
-                let part = rt.replay_checked(id, entry_id.as_deref(), limit, Some(&expected))?;
-                return Ok(AutoRagRpcResp::Replayed(
-                    replay_report(part),
-                    status(&expected)?,
-                ));
+                let report = rt.replay_checked(id, entry_id.as_deref(), limit, Some(&expected))?;
+                return Ok(AutoRagRpcResp::Replayed(report, status(&expected)?));
             }
         };
-        self.refresh_matcher(&authority)?;
-        self.notify_policy_change();
+        self.finish_policy_mutation(&authority)?;
         Ok(response)
     }
 }

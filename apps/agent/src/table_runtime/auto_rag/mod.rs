@@ -24,8 +24,8 @@ pub use generation::AutoRagBranchReader;
 pub(crate) use generation::BranchGeneration;
 pub use reader::{AutoRagListedObject, AutoRagObjectReader, CatalogAutoRagObjectReader};
 pub use rpc_handler::AgentAutoRagRpc;
+pub use runtime::AutoRagRuntime;
 pub(super) use runtime::UpsertPrecondition;
-pub use runtime::{AutoRagQueueStats, AutoRagRuntime};
 
 use std::time::Duration;
 

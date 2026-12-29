@@ -193,7 +193,7 @@ pub(super) fn within_object_limit(size: u64, max_bytes: u64) -> bool {
 ///
 /// An empty `Vec` means the intersection of `prefix_filter` and `include_prefixes` is empty
 /// (distinct from unrestricted `[""]`).
-pub(super) fn policy_ranges(policy: &AutoRagPolicy) -> Vec<&str> {
+fn policy_ranges(policy: &AutoRagPolicy) -> Vec<String> {
     if !policy.enabled {
         return Vec::new();
     }
@@ -217,12 +217,15 @@ pub(super) fn policy_ranges(policy: &AutoRagPolicy) -> Vec<&str> {
             .collect()
     };
     candidates.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    let mut coalesced: Vec<&str> = Vec::with_capacity(candidates.len());
+    let mut coalesced: Vec<String> = Vec::with_capacity(candidates.len());
     for pfx in candidates {
-        if coalesced.last().is_some_and(|prev| pfx.starts_with(prev)) {
+        if coalesced
+            .last()
+            .is_some_and(|prev| pfx.starts_with(prev.as_str()))
+        {
             continue;
         }
-        coalesced.push(pfx);
+        coalesced.push(pfx.to_owned());
     }
     coalesced
 }
@@ -295,7 +298,7 @@ pub(super) fn list_exact_object(
     Ok(page.into_iter().next().filter(|obj| obj.key == key))
 }
 
-/// One bounded, globally key-ordered page returned by [`PolicyObjectCursor::next_page`].
+/// One bounded, globally key-ordered page returned by [`PolicyObjectCursor`].
 pub(super) struct PolicyObjectPage {
     pub(super) objects: Vec<AutoRagListedObject>,
     pub(super) cursor_after_key: Option<String>,
@@ -304,16 +307,15 @@ pub(super) struct PolicyObjectPage {
 }
 
 /// Single ordered, resumable listing cursor over a policy's coalesced prefix ranges.
-pub(super) struct PolicyObjectCursor<'a> {
-    policy: &'a AutoRagPolicy,
-    ranges: Vec<&'a str>,
+pub(super) struct PolicyObjectCursor {
+    ranges: Vec<String>,
     next_range: usize,
     range_after: Option<String>,
     last_cursor: Option<String>,
 }
 
-impl<'a> PolicyObjectCursor<'a> {
-    pub(super) fn new(policy: &'a AutoRagPolicy, after: Option<&str>) -> Self {
+impl PolicyObjectCursor {
+    pub(super) fn new(policy: &AutoRagPolicy, after: Option<&str>) -> Self {
         let ranges = policy_ranges(policy);
         let (next_range, range_after) = match after {
             None => (0, None),
@@ -321,11 +323,11 @@ impl<'a> PolicyObjectCursor<'a> {
                 let mut idx = 0;
                 while idx < ranges.len()
                     && cursor.as_bytes() > ranges[idx].as_bytes()
-                    && !cursor.starts_with(ranges[idx])
+                    && !cursor.starts_with(ranges[idx].as_str())
                 {
                     idx += 1;
                 }
-                if idx < ranges.len() && cursor.starts_with(ranges[idx]) {
+                if idx < ranges.len() && cursor.starts_with(ranges[idx].as_str()) {
                     (idx, Some(cursor.to_owned()))
                 } else {
                     (idx, None)
@@ -333,7 +335,6 @@ impl<'a> PolicyObjectCursor<'a> {
             }
         };
         Self {
-            policy,
             ranges,
             next_range,
             range_after,
@@ -345,50 +346,72 @@ impl<'a> PolicyObjectCursor<'a> {
         self.next_range >= self.ranges.len()
     }
 
-    /// Fetch at most `page_limit.clamp(1, MAX_OBJECT_BATCH)` raw objects across ordered ranges,
-    /// filtering matches with [`AutoRagPolicy::matches_object`] while preserving cursor progress.
-    pub(super) fn next_page(
+    /// Fetch one validated, policy-filtered listing page from the current prefix range.
+    pub(super) fn next_range_page(
         &mut self,
         reader: &dyn AutoRagObjectReader,
-        page_limit: usize,
+        policy: &AutoRagPolicy,
+        limit: usize,
     ) -> Result<PolicyObjectPage> {
-        let limit = page_limit.clamp(1, MAX_OBJECT_BATCH);
-        let bucket = &self.policy.source_bucket;
-        let mut objects = Vec::new();
-        let mut remaining = limit;
-        let mut raw_count = 0usize;
-
-        while self.next_range < self.ranges.len() && remaining > 0 {
-            let prefix = self.ranges[self.next_range];
-            let after = self.range_after.as_deref();
-            let (raw, raw_next) = reader.list_objects(bucket, prefix, after, remaining)?;
-            validate_listed_page(prefix, after, remaining, &raw, raw_next.as_deref())?;
-
-            let raw_len = raw.len();
-            raw_count += raw_len;
-            let last_raw = raw.last().map(|o| o.key.clone());
-            let range_next =
-                raw_next.or_else(|| (raw_len >= remaining).then_some(last_raw.clone()?));
-
-            for obj in raw {
-                if self.policy.matches_object(bucket, &obj.key) {
-                    objects.push(obj);
-                }
-            }
-            remaining = remaining.saturating_sub(raw_len);
-
-            if let Some(next_key) = range_next {
-                self.range_after = Some(next_key.clone());
-                self.last_cursor = Some(next_key);
-                break;
-            }
+        let Some(prefix) = self.ranges.get(self.next_range) else {
+            return Ok(PolicyObjectPage {
+                objects: Vec::new(),
+                cursor_after_key: self.last_cursor.clone(),
+                has_more: false,
+                raw_count: 0,
+            });
+        };
+        let limit = limit.clamp(1, MAX_OBJECT_BATCH);
+        let bucket = &policy.source_bucket;
+        let after = self.range_after.as_deref();
+        let (raw, raw_next) = reader.list_objects(bucket, prefix, after, limit)?;
+        validate_listed_page(prefix, after, limit, &raw, raw_next.as_deref())?;
+        let raw_count = raw.len();
+        let last_raw = raw.last().map(|o| o.key.clone());
+        let range_next =
+            raw_next.or_else(|| (raw_count >= limit).then(|| last_raw.clone()).flatten());
+        let objects = raw
+            .into_iter()
+            .filter(|obj| policy.matches_object(bucket, &obj.key))
+            .collect();
+        if let Some(next_key) = range_next {
+            self.range_after = Some(next_key.clone());
+            self.last_cursor = Some(next_key);
+        } else {
             if let Some(last) = last_raw {
                 self.last_cursor = Some(last);
             }
             self.next_range += 1;
             self.range_after = None;
         }
+        Ok(PolicyObjectPage {
+            objects,
+            cursor_after_key: self.last_cursor.clone(),
+            has_more: !self.is_done(),
+            raw_count,
+        })
+    }
 
+    /// Fetch at most `page_limit.clamp(1, MAX_OBJECT_BATCH)` raw objects across ordered ranges,
+    /// filtering matches with [`AutoRagPolicy::matches_object`] while preserving cursor progress.
+    pub(super) fn next_page(
+        &mut self,
+        reader: &dyn AutoRagObjectReader,
+        policy: &AutoRagPolicy,
+        page_limit: usize,
+    ) -> Result<PolicyObjectPage> {
+        let mut objects = Vec::new();
+        let mut remaining = page_limit.clamp(1, MAX_OBJECT_BATCH);
+        let mut raw_count = 0usize;
+        while !self.is_done() && remaining > 0 {
+            let page = self.next_range_page(reader, policy, remaining)?;
+            raw_count += page.raw_count;
+            objects.extend(page.objects);
+            remaining = remaining.saturating_sub(page.raw_count);
+            if self.range_after.is_some() {
+                break;
+            }
+        }
         Ok(PolicyObjectPage {
             objects,
             cursor_after_key: self.last_cursor.clone(),

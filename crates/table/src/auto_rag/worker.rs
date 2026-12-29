@@ -5,16 +5,13 @@
 use crate::engine::store_io::scan_snapshot_prefix;
 use crate::{
     auto_rag::{
-        indexer::{
-            AutoRagTableTarget, DEFAULT_EMBED_BATCH_SIZE, Embedder, PolicyRevisionSuperseded,
-        },
+        indexer::{AutoRagTableTarget, Embedder, PolicyRevisionSuperseded},
         publication::Completion,
         store::{
             bucket_creation_key, disabled_reservation_key, dlq_identity, dlq_key, dlq_prefix,
             encode_job_inline, encode_policy_inline, encode_stats_inline, encode_tagged_dlq,
-            job_key, list_dlq_page, list_policy_dlq_page, load_idx_snap, load_policy_snap,
-            load_stats_snap, next_dlq_policy, policy_key, read_tagged_dlq_snap, stats_key,
-            validate_dlq_entry_key,
+            job_key, list_dlq_page, list_policy_dlq_page, load_policy_snap, load_stats_snap,
+            next_dlq_policy, policy_key, read_tagged_dlq_snap, stats_key, validate_dlq_entry_key,
         },
     },
     engine::TableEngine,
@@ -25,6 +22,7 @@ use contracts::auto_rag::{
     BucketAutoIndexJobRecord, DLQ_PAGE_SIZE, DocChunkIndexRecord,
     codec::{AutoRagDlqRecord, DlqSource, bound_dlq_error, decode_bucket_job, decode_policy},
     is_bucket_auto_index_policy_id,
+    rpc::AutoRagDlqReplayReport,
 };
 use model::{
     CachePadded, Error, Result,
@@ -260,15 +258,6 @@ impl PolicySnapshot {
     }
 }
 
-/// Summary returned by [`AutoRagWorker::replay_dlq`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ReplayDlqReport {
-    pub attempted: usize,
-    pub recovered: usize,
-    pub still_failing: usize,
-    pub replayed_ids: Vec<String>,
-}
-
 /// Pure async/offline P2 consumer driving Auto-RAG indexing, atomic deletes, and DLQ replay.
 #[derive(Clone)]
 pub struct AutoRagWorker {
@@ -278,7 +267,6 @@ pub struct AutoRagWorker {
     pub(super) table_target: Arc<dyn AutoRagTableTarget>,
     pub(super) embedder: Option<Arc<dyn Embedder>>,
     pub(super) fastcdc: FastCdcParams,
-    pub(super) embed_batch_size: usize,
     pub(super) worker_lock: Arc<Mutex<()>>,
 }
 
@@ -299,7 +287,6 @@ impl AutoRagWorker {
             table_target,
             embedder: None,
             fastcdc: FastCdcParams::default(),
-            embed_batch_size: DEFAULT_EMBED_BATCH_SIZE,
             worker_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -314,12 +301,6 @@ impl AutoRagWorker {
     /// Override FastCDC source chunk boundaries (useful for tests and tuned corpora).
     pub fn with_fastcdc_params(mut self, params: FastCdcParams) -> Self {
         self.fastcdc = params;
-        self
-    }
-
-    /// Override bounded dense embedding batch size.
-    pub fn with_embed_batch_size(mut self, batch_size: usize) -> Self {
-        self.embed_batch_size = batch_size.max(1);
         self
     }
 
@@ -419,16 +400,22 @@ impl AutoRagWorker {
         let snap = self.engine.store().snapshot()?;
         let mut policies = Vec::new();
         scan_snapshot_prefix(&snap, AUTO_RAG_POLICY_PREFIX, None, true, |key, raw| {
-            let policy = decode_policy(raw)?;
-            if key != policy_key(&policy.policy_id) {
-                return Err(Error::corruption("Auto-RAG identity mismatch"));
-            }
-            if policy.enabled
-                && policy.source_owner.is_some()
-                && !super::store::staged(&snap, &policy.policy_id)?
-            {
-                policies.push(policy);
-            }
+            super::store::visit_visible_entry(
+                &snap,
+                key,
+                raw,
+                decode_policy,
+                |row| &row.policy_id,
+                |key, policy| {
+                    if key != policy_key(&policy.policy_id) {
+                        return Err(Error::corruption("Auto-RAG identity mismatch"));
+                    }
+                    if policy.enabled && policy.source_owner.is_some() {
+                        policies.push(policy);
+                    }
+                    Ok(())
+                },
+            )?;
             Ok(true)
         })?;
         Ok(policies)
@@ -546,14 +533,7 @@ impl AutoRagWorker {
         bucket: &str,
         object_key: &str,
     ) -> Result<Option<DocChunkIndexRecord>> {
-        let snap = self.engine.store().snapshot()?;
-        load_idx_snap(
-            &snap,
-            self.engine.slab_port().as_ref(),
-            policy_id,
-            bucket,
-            object_key,
-        )
+        self.get_index_record_for_generation(policy_id, 0, bucket, object_key)
     }
 
     /// Process an [`AutoRagObjectEvent`] for a single [`AutoRagPolicy`] under
@@ -599,7 +579,11 @@ impl AutoRagWorker {
     }
 
     /// Replay pending `\x82rag_dlq/` entries (bounded by `limit`) and clear recovered items.
-    pub fn replay_dlq(&self, policy_id: Option<&str>, limit: usize) -> Result<ReplayDlqReport> {
+    pub fn replay_dlq(
+        &self,
+        policy_id: Option<&str>,
+        limit: usize,
+    ) -> Result<AutoRagDlqReplayReport> {
         self.replay_dlq_filtered(policy_id, None, limit)
     }
 
@@ -609,7 +593,7 @@ impl AutoRagWorker {
         policy_id: Option<&str>,
         entry_id: Option<&str>,
         limit: usize,
-    ) -> Result<ReplayDlqReport> {
+    ) -> Result<AutoRagDlqReplayReport> {
         self.replay_checked(policy_id, entry_id, limit, None)
     }
 
@@ -619,7 +603,7 @@ impl AutoRagWorker {
         entry_id: Option<&str>,
         limit: usize,
         expected: Option<&contracts::auto_rag::PolicyBinding>,
-    ) -> Result<ReplayDlqReport> {
+    ) -> Result<AutoRagDlqReplayReport> {
         if limit == 0 {
             return Err(Error::InvalidArgument(
                 "replay_dlq limit must be >= 1".into(),
@@ -631,7 +615,7 @@ impl AutoRagWorker {
             ));
         }
         io::with_class(io::Class::Background, || {
-            let mut report = ReplayDlqReport::default();
+            let mut report = AutoRagDlqReplayReport::default();
             if let (Some(policy), Some(entry)) = (policy_id, entry_id) {
                 let key = dlq_key(policy, entry);
                 self.replay_record(&key, &mut report, expected, true)?;
@@ -665,7 +649,7 @@ impl AutoRagWorker {
     fn replay_record(
         &self,
         key: &[u8],
-        report: &mut ReplayDlqReport,
+        report: &mut AutoRagDlqReplayReport,
         expected: Option<&contracts::auto_rag::PolicyBinding>,
         exact: bool,
     ) -> Result<()> {
@@ -678,7 +662,7 @@ impl AutoRagWorker {
     fn replay_record_locked(
         &self,
         key: &[u8],
-        report: &mut ReplayDlqReport,
+        report: &mut AutoRagDlqReplayReport,
         expected: Option<&contracts::auto_rag::PolicyBinding>,
         exact: bool,
     ) -> Result<()> {

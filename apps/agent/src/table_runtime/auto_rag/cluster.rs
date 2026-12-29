@@ -1,27 +1,22 @@
 //! The replicated policy and job record the requested provider and expected
 //! generation before the RPC. Only the controller assigns ids and activation times.
-use super::AutoRagRuntime;
+use super::{
+    AutoRagRuntime,
+    bucket_toggle::{new_pending_generation, next_generation_number},
+};
 use contracts::{
     auto_rag::{
         AutoRagPolicy, BucketAutoIndexCreationIntent, BucketAutoIndexJobRecord,
-        GenerationRetirement, PendingGeneration,
+        GenerationRetirement,
     },
-    table::{RagBinding, TableId, TableName, TableSpec},
+    table::{RagBinding, TableName},
 };
 use model::{Error, Result, time::now_ms};
-use table::auto_rag::default_rag_table_schema;
 
 impl AutoRagRuntime {
     fn provision(&self, policy: &AutoRagPolicy, n: u64, incarnation: u64) -> Result<RagBinding> {
-        let owner_ns = self.provider_account(policy)?;
-        let mut schema = TableSpec::from(default_rag_table_schema(
-            TableId(1),
-            policy,
-            owner_ns,
-            self.provider_version(policy)?,
-            n,
-        )?);
-        schema.incarnation = incarnation;
+        let schema =
+            self.build_rag_table_spec(policy, self.provider_version(policy)?, n, incarnation)?;
         let reply =
             self.catalog_port()
                 .create_generation(&transport::CreateBoundRagGeneration {
@@ -76,7 +71,7 @@ impl AutoRagRuntime {
         intent: &BucketAutoIndexCreationIntent,
         expected_epoch: u64,
     ) -> Result<()> {
-        if *self.policy_gate.read() != expected_epoch {
+        if self.policy_gate.read().1 != expected_epoch {
             return Err(Error::conflict("policy changed during creation recovery"));
         }
         self.finish_initial_create(policy, intent)
@@ -98,7 +93,7 @@ impl AutoRagRuntime {
                 let Some(intent) = worker.get_bucket_creation_intent(&policy.source_bucket)? else {
                     return Ok(0);
                 };
-                let expected_epoch = *self.policy_gate.read();
+                let expected_epoch = self.policy_gate.read().1;
                 let Some(current) = self.get_policy(&policy.policy_id)? else {
                     return Ok(0);
                 };
@@ -136,27 +131,13 @@ impl AutoRagRuntime {
         if fp == job.active_provider_fingerprint {
             return Ok(());
         }
-        let n = job
-            .retiring_generations
-            .iter()
-            .map(|r| r.generation)
-            .fold(job.active_generation, u64::max)
-            .checked_add(1)
-            .ok_or_else(|| Error::conflict("generation exhausted"))?;
+        let n = next_generation_number(job)?;
         let row = self.provision(policy, n, 0)?;
         let pending = row
             .pending
             .filter(|p| p.generation == n && row.active.table_id == job.active_table_id)
             .ok_or_else(|| Error::conflict("unexpected pending generation"))?;
-        job.pending_generation = Some(PendingGeneration {
-            generation: n,
-            table_id: pending.table_id,
-            provider_fingerprint: fp,
-            cursor_after_key: None,
-            indexed: 0,
-            pending: 0,
-            failed: 0,
-        });
+        job.pending_generation = Some(new_pending_generation(n, pending.table_id, fp));
         self.zero_egress_worker().put_bucket_job(job)
     }
 
@@ -178,16 +159,10 @@ impl AutoRagRuntime {
         let catalog = self.catalog_port();
         if let Some(p) = &job.pending_generation {
             catalog.drop_generation(&job.policy_id, p.generation)?;
-            match catalog.delete_hidden_generation_table(p.table_id) {
-                Ok(()) | Err(Error::NotFound) => {}
-                Err(e) => return Err(e),
-            }
+            catalog.delete_hidden_generation_table_if_exists(p.table_id)?;
         }
         catalog.drop_generation(&job.policy_id, job.active_generation)?;
-        match catalog.delete_table(job.active_table_id) {
-            Ok(()) | Err(Error::NotFound) => {}
-            Err(e) => return Err(e),
-        }
+        catalog.delete_table_if_exists(job.active_table_id)?;
         self.zero_egress_worker().delete_bucket_job(&job.bucket)
     }
 }

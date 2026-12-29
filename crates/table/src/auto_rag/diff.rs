@@ -17,7 +17,7 @@ pub fn blake3_hex(bytes: &[u8]) -> String {
 }
 
 /// Find the next FastCDC cut length in `input` (`0..=input.len().min(params.max_bytes)`).
-pub fn cut_next(input: &[u8], params: FastCdcParams) -> usize {
+fn cut_next(input: &[u8], params: FastCdcParams) -> usize {
     gear_table().cut_next(input, params)
 }
 

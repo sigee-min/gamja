@@ -6,10 +6,7 @@ use arc_swap::ArcSwapOption;
 use contracts::{
     auto_rag::{
         AutoRagPolicy, AutoRagStatusReply, DLQ_PAGE_SIZE,
-        rpc::{
-            AutoRagDlqReplayReport, AutoRagQueueStats as WireQueueStats, AutoRagRpcReq,
-            AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH,
-        },
+        rpc::{AutoRagRpcReq, AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH},
         validate_free_form_policy_id, validate_policy_id,
     },
     events::CloudEvent,
@@ -223,10 +220,12 @@ impl AgentAutoRagRpc {
         self.refresh_matcher(authority)
     }
 
-    fn notify_policy_change(&self) {
+    pub(super) fn finish_policy_mutation(&self, authority: &Arc<TableRuntime>) -> Result<()> {
+        self.refresh_matcher(authority)?;
         if let Some(hook) = self.on_policy_change.load_full() {
             hook();
         }
+        Ok(())
     }
 
     /// Return a snapshot of enabled Auto-RAG key filters grouped by `source_bucket`.
@@ -311,15 +310,6 @@ pub(super) fn validate_replay_args(
         validate_policy_id(eid)?;
     }
     Ok(())
-}
-
-pub(super) fn replay_report(part: table::auto_rag::ReplayDlqReport) -> AutoRagDlqReplayReport {
-    AutoRagDlqReplayReport {
-        attempted: part.attempted,
-        recovered: part.recovered,
-        still_failing: part.still_failing,
-        replayed_ids: part.replayed_ids,
-    }
 }
 
 /// Reserve room for the batch envelope and the sealed RPC frame.
@@ -420,22 +410,16 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
             }
             AutoRagRpcReq::QueueStats => {
                 let authority = self.authority_engine()?;
-                let s = authority.auto_rag().queue_stats();
-                Ok(AutoRagRpcResp::QueueStats(WireQueueStats {
-                    enqueued_total: s.enqueued_total,
-                    dropped_full_total: s.dropped_full_total,
-                    processed_events_total: s.processed_events_total,
-                    failed_events_total: s.failed_events_total,
-                    queue_len: s.queue_len,
-                }))
+                Ok(AutoRagRpcResp::QueueStats(
+                    authority.auto_rag().queue_stats(),
+                ))
             }
             AutoRagRpcReq::UpsertPolicy(mut policy) => {
                 validate_free_form_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
                 policy.source_owner = Some(authority.auto_rag().live_owner(&policy.source_bucket)?);
                 self.upsert(&authority, &policy, None)?;
-                self.refresh_matcher(&authority)?;
-                self.notify_policy_change();
+                self.finish_policy_mutation(&authority)?;
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::EnsureTableAndUpsertPolicy {
@@ -470,16 +454,14 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 authority
                     .auto_rag()
                     .upsert_policy(&policy, UpsertPrecondition::Any)?;
-                self.refresh_matcher(&authority)?;
-                self.notify_policy_change();
+                self.finish_policy_mutation(&authority)?;
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::DeletePolicy { policy_id } => {
                 validate_free_form_policy_id(&policy_id)?;
                 let authority = self.authority_engine()?;
                 authority.auto_rag().delete_policy(&policy_id)?;
-                self.refresh_matcher(&authority)?;
-                self.notify_policy_change();
+                self.finish_policy_mutation(&authority)?;
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::EnqueueEvent {
@@ -496,15 +478,16 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
             } => {
                 validate_replay_args(policy_id.as_deref(), entry_id.as_deref(), limit)?;
                 let authority = self.authority_engine()?;
-                let part = match policy_id.as_deref() {
-                    Some(pid) => {
-                        authority
-                            .auto_rag()
-                            .replay_dlq_entry(pid, entry_id.as_deref(), limit)?
-                    }
+                let report = match policy_id.as_deref() {
+                    Some(pid) => authority.auto_rag().replay_checked(
+                        pid,
+                        entry_id.as_deref(),
+                        limit,
+                        None,
+                    )?,
                     None => authority.auto_rag().replay_dlq(None, limit)?,
                 };
-                Ok(AutoRagRpcResp::ReplayReport(replay_report(part)))
+                Ok(AutoRagRpcResp::ReplayReport(report))
             }
             AutoRagRpcReq::DrainNow => {
                 let authority = self.authority_engine()?;

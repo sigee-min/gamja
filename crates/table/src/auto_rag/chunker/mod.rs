@@ -104,7 +104,7 @@ pub fn approx_token_count(text: &str) -> usize {
 }
 
 /// Check if raw bytes look like binary (NUL bytes or invalid UTF-8) rather than indexable text.
-pub fn is_likely_binary(bytes: &[u8]) -> bool {
+pub(crate) fn is_likely_binary(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }
