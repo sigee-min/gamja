@@ -51,17 +51,15 @@ impl RemoteExports {
         root_files: Option<Arc<dyn FilesPort>>,
         open_files: Arc<RemoteFilesFactory>,
     ) -> model::Result<Self> {
-        let root_export = match root_files {
-            Some(port) => {
-                let export = RemoteExport::new(port).map_err(|_| {
-                    model::Error::Io(std::io::Error::other(
-                        "failed to query root FilesPort export_info",
-                    ))
-                })?;
-                Some(Arc::new(export))
-            }
-            None => None,
-        };
+        let root_export = root_files
+            .map(RemoteExport::new)
+            .transpose()
+            .map_err(|cause| {
+                std::io::Error::other(format!(
+                    "failed to query root FilesPort export_info: {cause}"
+                ))
+            })?
+            .map(Arc::new);
         let effective_id = if export_id != [0; 16] {
             export_id
         } else if let Some(root) = &root_export {
