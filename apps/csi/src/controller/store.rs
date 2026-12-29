@@ -1,12 +1,11 @@
-//! Durable, bounded CSI intent & snapshot store backed by `_gamja.csi.{volumes,snapshots}`
+//! Durable, bounded CSI intent store backed by `_gamja.csi.volumes`
 //! platform tables over [`contracts::table::PlatformTableClient`].
 
 use crate::config::{self, Route};
 use contracts::table::{
     AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar,
     PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableId, TableKey,
-    TransactWriteAction, TransactWriteReq,
-    platform_specs::{csi_platform_table_specs, csi_snapshots_spec, csi_volumes_spec},
+    TransactWriteAction, TransactWriteReq, platform_specs::csi_platform_table_specs,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -18,7 +17,6 @@ pub(super) const DELETED_TOMBSTONE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 const PK_ATTR: &str = "cluster_id";
 const VOL_SK_ATTR: &str = "record_key";
-const SNAP_SK_ATTR: &str = "snapshot_id";
 const CLUSTER_META_PK: &str = "cluster-identity";
 const CLUSTER_META_SK: &str = "owner";
 const VOLUME_PREFIX: &str = "volume/";
@@ -69,37 +67,32 @@ pub(super) struct Volume {
     pub attachment: Attachment,
 }
 
-/// Durable CSI snapshot metadata entry stored in `_gamja.csi.snapshots`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SnapshotRecord {
-    pub snapshot_id: String,
-    pub source_volume_id: String,
-    pub bytes: u64,
-    pub created_at_ms: u64,
-    pub ready: bool,
+impl Volume {
+    pub(super) fn staged_lane_change(&self) -> Option<&super::control::RouteChange> {
+        match &self.attachment {
+            Attachment::MovingLane { request, phase } if *phase != LanePhase::Published => {
+                Some(&request.intent.change)
+            }
+            _ => None,
+        }
+    }
 }
 
-/// Platform-table CSI metadata store backed by `_gamja.csi.{volumes,snapshots}`.
-pub struct PlatformTableCsiStore {
+/// Platform-table CSI metadata store backed by `_gamja.csi.volumes`.
+pub(super) struct PlatformTableCsiStore {
     client: PlatformTableClient,
     volumes_table: TableId,
-    snapshots_table: TableId,
     cluster_id: String,
 }
 
 impl PlatformTableCsiStore {
-    /// Ensure `_gamja.csi.{volumes,snapshots}` exist and verify cluster identity ownership.
-    pub fn open(client: PlatformTableClient, cluster: &[u8; 16]) -> Result<Self> {
+    /// Ensure `_gamja.csi.*` platform tables exist and verify cluster identity ownership.
+    pub(super) fn open(client: PlatformTableClient, cluster: &[u8; 16]) -> Result<Self> {
         let ids = client.ensure_tables(&csi_platform_table_specs())?;
         let volumes_table = ids
             .first()
             .copied()
             .ok_or_else(|| Error::backend_message("missing _gamja.csi.volumes table id"))?;
-        let snapshots_table = ids
-            .get(1)
-            .copied()
-            .ok_or_else(|| Error::backend_message("missing _gamja.csi.snapshots table id"))?;
-        let _ = (csi_volumes_spec(), csi_snapshots_spec());
         let cluster_id = config::hex(*cluster);
 
         let sentinel_key = TableKey {
@@ -186,7 +179,6 @@ impl PlatformTableCsiStore {
         Ok(Self {
             client,
             volumes_table,
-            snapshots_table,
             cluster_id,
         })
     }
@@ -404,96 +396,49 @@ impl PlatformTableCsiStore {
         max_tombstones: usize,
     ) -> Result<usize> {
         let items = self.query_volume_items()?;
-        let mut to_purge: Vec<(String, usize)> = Vec::new();
-        let mut retained: Vec<(u64, String, usize)> = Vec::new();
+        let mut tombstones = Vec::new();
         for item in items {
             let Some(AttributeValue::B(bytes)) = item.get("payload") else {
                 return Err(Error::Corruption("corrupt CSI volume payload".into()));
             };
             let record: Volume = serde_json::from_slice(bytes).map_err(Error::backend)?;
-            if record.phase != Phase::Deleted {
-                continue;
-            }
-            let deleted_at = record.deleted_at_ms.unwrap_or(0);
-            if now_ms.saturating_sub(deleted_at) >= ttl_ms {
-                to_purge.push((record.id, record.routes.len()));
-            } else {
-                retained.push((deleted_at, record.id, record.routes.len()));
+            if record.phase == Phase::Deleted {
+                tombstones.push((
+                    record.deleted_at_ms.unwrap_or(0),
+                    record.id,
+                    record.routes.len(),
+                ));
             }
         }
-        if retained.len() > max_tombstones {
-            retained.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            let overflow = retained.len() - max_tombstones;
-            for (_, id, lanes) in retained.into_iter().take(overflow) {
-                to_purge.push((id, lanes));
-            }
-        }
-        if to_purge.is_empty() {
-            return Ok(0);
-        }
+        let to_purge = select_tombstones_to_purge(tombstones, now_ms, ttl_ms, max_tombstones);
         for (id, lanes) in &to_purge {
             self.delete_tombstone(id, *lanes)?;
         }
         Ok(to_purge.len())
     }
+}
 
-    /// Persist a CSI snapshot record in `_gamja.csi.snapshots`.
-    pub fn put_snapshot(&self, snap: &SnapshotRecord) -> Result<()> {
-        let bytes = serde_json::to_vec(snap).map_err(Error::backend)?;
-        let item = BTreeMap::from([
-            (
-                PK_ATTR.to_owned(),
-                AttributeValue::S(self.cluster_id.clone()),
-            ),
-            (
-                SNAP_SK_ATTR.to_owned(),
-                AttributeValue::S(snap.snapshot_id.clone()),
-            ),
-            ("payload".to_owned(), AttributeValue::B(bytes)),
-        ]);
-        self.client.tables().put_item(&PutItemReq {
-            table_id: self.snapshots_table,
-            item,
-            condition: None,
-            return_values: ReturnValues::None,
-        })?;
-        Ok(())
-    }
-
-    /// Look up a CSI snapshot record from `_gamja.csi.snapshots`.
-    pub fn get_snapshot(&self, snapshot_id: &str) -> Result<Option<SnapshotRecord>> {
-        let resp = self.client.tables().get_item(&GetItemReq {
-            table_id: self.snapshots_table,
-            key: TableKey {
-                pk: KeyScalar::String(self.cluster_id.clone()),
-                sk: Some(KeyScalar::String(snapshot_id.to_owned())),
-            },
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })?;
-        match resp.item {
-            None => Ok(None),
-            Some(item) => match item.get("payload") {
-                Some(AttributeValue::B(bytes)) => serde_json::from_slice(bytes)
-                    .map(Some)
-                    .map_err(Error::backend),
-                _ => Err(Error::Corruption("corrupt CSI snapshot payload".into())),
-            },
+pub(super) fn select_tombstones_to_purge(
+    tombstones: impl IntoIterator<Item = (u64, String, usize)>,
+    now_ms: u64,
+    ttl_ms: u64,
+    max_tombstones: usize,
+) -> Vec<(String, usize)> {
+    let mut to_purge = Vec::new();
+    let mut retained = Vec::new();
+    for (deleted_at, id, lanes) in tombstones {
+        if now_ms.saturating_sub(deleted_at) >= ttl_ms {
+            to_purge.push((id, lanes));
+        } else {
+            retained.push((deleted_at, id, lanes));
         }
     }
-
-    /// Delete a CSI snapshot record from `_gamja.csi.snapshots`.
-    pub fn delete_snapshot(&self, snapshot_id: &str) -> Result<()> {
-        self.client.tables().delete_item(&DeleteItemReq {
-            table_id: self.snapshots_table,
-            key: TableKey {
-                pk: KeyScalar::String(self.cluster_id.clone()),
-                sk: Some(KeyScalar::String(snapshot_id.to_owned())),
-            },
-            condition: None,
-            return_values: ReturnValues::None,
-        })?;
-        Ok(())
+    if retained.len() > max_tombstones {
+        retained.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let overflow = retained.len() - max_tombstones;
+        for (_, id, lanes) in retained.into_iter().take(overflow) {
+            to_purge.push((id, lanes));
+        }
     }
+    to_purge
 }

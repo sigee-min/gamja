@@ -48,9 +48,8 @@ struct State {
     kubelet: PathBuf,
     writer: [u8; 16],
     credentials: Credentials,
-    // `None` reserves a slot while `kernel.open` is in flight; `Some` is a mounted device.
+    // `None` reserves a slot while `kernel::Device::open` is in flight; `Some` is a mounted device.
     devices: Mutex<BTreeMap<String, Option<kernel::Device>>>,
-    kernel: Arc<dyn kernel::KernelBackend>,
 }
 
 impl Node {
@@ -95,7 +94,6 @@ impl Node {
                 writer,
                 credentials: config.credentials,
                 devices: Mutex::new(BTreeMap::new()),
-                kernel: Arc::new(kernel::HostKernel),
             }),
             gate: KeyedGate::default_bounded(),
             node_id,

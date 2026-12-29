@@ -69,20 +69,12 @@ impl Session<'_> {
             "preconditions": {"uid": pod.uid, "resourceVersion": pod.resource_version}
         }))
         .map_err(|_| Error::InvalidArgument("invalid Pod delete options".into()))?;
-        let uri: http::Uri = format!(
-            "{}/api/v1/namespaces/{}/pods/{}",
-            self.api.origin, pod.namespace, pod.name,
-        )
-        .parse()
-        .map_err(|_| Error::InvalidArgument("invalid Pod eviction URI".into()))?;
-        let response = self.api.agent.send(
+        let response = self.send(
             http::Method::DELETE,
-            &uri,
-            &[
-                ("authorization", self.auth.as_str()),
-                ("content-type", "application/json"),
-            ],
+            &format!("/api/v1/namespaces/{}/pods/{}", pod.namespace, pod.name),
+            "application/json",
             &delete_options,
+            "invalid Pod eviction URI",
             "Pod eviction completion failed",
         )?;
         match response.status.as_u16() {

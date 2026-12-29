@@ -38,9 +38,6 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-pool = { path = "../../crates/pool" }
-table = { path = "../../crates/table" }
-volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["mount"] }

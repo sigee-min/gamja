@@ -56,18 +56,17 @@ impl Drop for DeviceReservation<'_> {
 }
 
 impl State {
-    pub(super) fn record(&self, id: &str) -> Result<PathBuf, Status> {
-        config::identity(id).map_err(|_| Status::invalid_argument("invalid Block volume ID"))?;
-        Ok(self.directory.join(format!("{id}.json")))
+    pub(super) fn record(&self, id: &str) -> Result<(PathBuf, VolumeId), Status> {
+        let volume = VolumeId(
+            config::identity(id)
+                .map_err(|_| Status::invalid_argument("invalid Block volume ID"))?,
+        );
+        Ok((self.directory.join(format!("{id}.json")), volume))
     }
 
     pub(super) fn stage(&self, id: String, path: &str, grant: PublishGrant) -> Result<(), Status> {
         let stage = target::resolve(&self.kubelet, path)?;
-        let path = self.record(&id)?;
-        let volume = VolumeId(
-            config::identity(&id)
-                .map_err(|_| Status::invalid_argument("invalid Block volume ID"))?,
-        );
+        let (path, volume) = self.record(&id)?;
         let existing = Record::load(&path).map_err(status)?;
         if let Some(record) = &existing {
             ensure_not_relocating(record)?;
@@ -77,16 +76,14 @@ impl State {
                     "a different generation is still staged",
                 ));
             }
-            if let Some(device) = self
-                .kernel
-                .adopt(
-                    &self.directory,
-                    volume,
-                    &grant,
-                    record.kernel_writer,
-                    record.device,
-                )
-                .map_err(status)?
+            if let Some(device) = kernel::Device::adopt(
+                &self.directory,
+                volume,
+                &grant,
+                record.kernel_writer,
+                record.device,
+            )
+            .map_err(status)?
             {
                 self.devices.lock().insert(id, Some(device));
                 return Ok(());
@@ -98,16 +95,14 @@ impl State {
             }
         }
         let reservation = DeviceReservation::reserve(&self.devices, id)?;
-        let device = self
-            .kernel
-            .open(
-                &self.directory,
-                volume,
-                &grant,
-                self.writer,
-                &self.credentials,
-            )
-            .map_err(status)?;
+        let device = kernel::Device::open(
+            &self.directory,
+            volume,
+            &grant,
+            self.writer,
+            &self.credentials,
+        )
+        .map_err(status)?;
         Record {
             grant,
             stage,
@@ -129,7 +124,7 @@ impl State {
         stage_path: &str,
         grant: PublishGrant,
     ) -> Result<(), Status> {
-        let path = self.record(id)?;
+        let (path, volume) = self.record(id)?;
         let target = target::resolve(&self.kubelet, target_path)?;
         let stage = target::resolve(&self.kubelet, stage_path)?;
         let mut record = Record::load(&path)
@@ -141,21 +136,15 @@ impl State {
                 "publish context differs from the staged attachment",
             ));
         }
-        let volume = VolumeId(
-            config::identity(id)
-                .map_err(|_| Status::invalid_argument("invalid Block volume ID"))?,
-        );
-        let device = self
-            .kernel
-            .adopt(
-                &self.directory,
-                volume,
-                &grant,
-                record.kernel_writer,
-                record.device,
-            )
-            .map_err(status)?
-            .ok_or_else(|| Status::failed_precondition("staged kernel Block device is missing"))?;
+        let device = kernel::Device::adopt(
+            &self.directory,
+            volume,
+            &grant,
+            record.kernel_writer,
+            record.device,
+        )
+        .map_err(status)?
+        .ok_or_else(|| Status::failed_precondition("staged kernel Block device is missing"))?;
         let device_path = device.path().to_owned();
         self.devices.lock().insert(id.to_owned(), Some(device));
         let owned = record.targets.contains(&target);
@@ -192,7 +181,7 @@ impl State {
     }
 
     pub(super) fn unpublish(&self, id: &str, target: &str) -> Result<(), Status> {
-        let path = self.record(id)?;
+        let (path, _) = self.record(id)?;
         let mut record = Record::load(&path).map_err(status)?;
         if let Some(record) = &record {
             ensure_not_relocating(record)?;
@@ -252,7 +241,7 @@ impl State {
     }
 
     pub(super) fn unstage(&self, id: &str, stage: &str) -> Result<(), Status> {
-        let path = self.record(id)?;
+        let (path, volume) = self.record(id)?;
         let Some(record) = Record::load(&path).map_err(status)? else {
             return Ok(());
         };
@@ -262,12 +251,7 @@ impl State {
                 "unpublish all Block targets before unstaging",
             ));
         }
-        let volume = VolumeId(
-            config::identity(id)
-                .map_err(|_| Status::invalid_argument("invalid Block volume ID"))?,
-        );
-        self.kernel
-            .detach(&self.directory, volume, &record.grant, record.kernel_writer)
+        kernel::detach(&self.directory, volume, &record.grant, record.kernel_writer)
             .map_err(status)?;
         self.devices.lock().remove(id);
         Record::remove(&path).map_err(status)

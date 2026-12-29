@@ -1,53 +1,54 @@
 //! Resume a paused kernel device using the exact successor grant.
-use super::{
-    Node, Record, State, attachment::status, kernel::RebindGrants, record::KernelRelocation,
-};
+use super::{Node, Record, State, attachment::status, kernel, record::KernelRelocation};
 use crate::{
     blocking::volume_key,
-    config,
     controller::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane},
     protocol::PublishGrant,
 };
-use contracts::block::VolumeId;
 use tonic::Status;
 
 impl Node {
-    pub async fn hold_relocation(
-        &self,
-        intent: LiveRelocation,
-        lane_only: bool,
-    ) -> Result<(), Status> {
+    fn relocation_key(&self, intent: &LiveRelocation) -> Result<String, Status> {
         if self.node_id != intent.node {
             return Err(Status::failed_precondition(
                 "relocation belongs to a different CSI writer",
             ));
         }
-        let key = volume_key(&intent.change.volume);
-        self.run(key, move |state| {
+        Ok(volume_key(&intent.change.volume))
+    }
+
+    async fn run_relocation<U: Send + 'static>(
+        &self,
+        key: String,
+        call: impl FnOnce(&State) -> Result<U, Status> + Send + 'static,
+    ) -> Result<U, Status> {
+        self.run(key, call).await.map(tonic::Response::into_inner)
+    }
+
+    pub async fn hold_relocation(
+        &self,
+        intent: LiveRelocation,
+        lane_only: bool,
+    ) -> Result<(), Status> {
+        let key = self.relocation_key(&intent)?;
+        self.run_relocation(key, move |state| {
             state.hold(intent, lane_only, None).map(|_| ())
         })
         .await
-        .map(tonic::Response::into_inner)
     }
 
     pub async fn hold_managed_lane(&self, request: LaneRelocation) -> Result<HeldLane, Status> {
         request
             .validate()
             .map_err(|_| Status::invalid_argument("invalid Block lane relocation"))?;
-        if self.node_id != request.intent.node {
-            return Err(Status::failed_precondition(
-                "relocation belongs to a different CSI writer",
-            ));
-        }
-        let key = volume_key(&request.intent.change.volume);
-        self.run(key, move |state| {
+        let key = self.relocation_key(&request.intent)?;
+        self.run_relocation(key, move |state| {
             let lane = state
                 .hold(request.intent.clone(), true, Some(request.id.clone()))?
                 .ok_or_else(|| Status::internal("no kernel lane was held"))?;
             Ok(HeldLane { request, lane })
         })
         .await
-        .map(tonic::Response::into_inner)
     }
 
     pub async fn resume_managed_lane(
@@ -58,18 +59,12 @@ impl Node {
         request
             .validate()
             .map_err(|_| Status::invalid_argument("invalid Block lane relocation"))?;
-        if self.node_id != request.intent.node {
-            return Err(Status::failed_precondition(
-                "relocation belongs to a different CSI writer",
-            ));
-        }
-        let key = volume_key(&request.intent.change.volume);
-        self.run(key, move |state| {
+        let key = self.relocation_key(&request.intent)?;
+        self.run_relocation(key, move |state| {
             state.finish(request.intent.clone(), grant.clone(), Some(&request.id))?;
             Ok(ResumedLane { request, grant })
         })
         .await
-        .map(tonic::Response::into_inner)
     }
 
     pub async fn finish_relocation(
@@ -77,15 +72,9 @@ impl Node {
         intent: LiveRelocation,
         grant: PublishGrant,
     ) -> Result<(), Status> {
-        if self.node_id != intent.node {
-            return Err(Status::failed_precondition(
-                "relocation belongs to a different CSI writer",
-            ));
-        }
-        let key = volume_key(&intent.change.volume);
-        self.run(key, move |state| state.finish(intent, grant, None))
+        let key = self.relocation_key(&intent)?;
+        self.run_relocation(key, move |state| state.finish(intent, grant, None))
             .await
-            .map(tonic::Response::into_inner)
     }
 }
 
@@ -138,11 +127,7 @@ impl State {
         lane_only: bool,
         operation: Option<String>,
     ) -> Result<Option<usize>, Status> {
-        let path = self.record(&intent.change.volume)?;
-        let volume = VolumeId(
-            config::identity(&intent.change.volume)
-                .map_err(|_| Status::invalid_argument("invalid Block volume ID"))?,
-        );
+        let (path, volume) = self.record(&intent.change.volume)?;
         let mut record = Record::load(&path)
             .map_err(status)?
             .ok_or_else(|| Status::failed_precondition("stage the kernel Block volume first"))?;
@@ -154,17 +139,15 @@ impl State {
                 "relocation does not match the staged kernel writer",
             ));
         }
-        if self
-            .kernel
-            .adopt(
-                &self.directory,
-                volume,
-                &record.grant,
-                self.writer,
-                record.device,
-            )
-            .map_err(status)?
-            .is_none()
+        if kernel::Device::adopt(
+            &self.directory,
+            volume,
+            &record.grant,
+            self.writer,
+            record.device,
+        )
+        .map_err(status)?
+        .is_none()
         {
             return Err(Status::failed_precondition(
                 "kernel Block attachment is missing",
@@ -203,16 +186,15 @@ impl State {
                 record.save(&path).map_err(status)?;
             }
         }
-        self.kernel
-            .queue(
-                "hold",
-                &self.directory,
-                volume,
-                &record.grant,
-                self.writer,
-                lane,
-            )
-            .map_err(status)?;
+        kernel::queue(
+            "hold",
+            &self.directory,
+            volume,
+            &record.grant,
+            self.writer,
+            lane,
+        )
+        .map_err(status)?;
         Ok(lane)
     }
 
@@ -227,11 +209,7 @@ impl State {
                 "resume requires the successor kernel Block grant",
             ));
         }
-        let path = self.record(&intent.change.volume)?;
-        let volume = VolumeId(
-            config::identity(&intent.change.volume)
-                .map_err(|_| Status::invalid_argument("invalid Block volume ID"))?,
-        );
+        let (path, volume) = self.record(&intent.change.volume)?;
         let mut record = Record::load(&path)
             .map_err(status)?
             .ok_or_else(|| Status::failed_precondition("stage the kernel Block volume first"))?;
@@ -268,7 +246,7 @@ impl State {
                 record.save(&path).map_err(status)?;
             }
             if matches!(
-                self.kernel.adopt(
+                kernel::Device::adopt(
                     &self.directory,
                     volume,
                     &record.grant,
@@ -277,24 +255,20 @@ impl State {
                 ),
                 Ok(Some(_))
             ) {
-                self.kernel
-                    .rebind(
-                        &self.directory,
-                        volume,
-                        self.writer,
-                        &self.credentials,
-                        RebindGrants {
-                            previous: &record.grant,
-                            next: &grant,
-                            lane,
-                        },
-                    )
-                    .map_err(status)?;
+                kernel::rebind(
+                    &self.directory,
+                    volume,
+                    &record.grant,
+                    &grant,
+                    self.writer,
+                    &self.credentials,
+                    lane,
+                )
+                .map_err(status)?;
             }
             // A previous invocation may have changed the kernel map before saving the record.
             // Confirm the exact successor on the recorded device before writing or resuming.
-            self.kernel
-                .adopt(&self.directory, volume, &grant, self.writer, record.device)
+            kernel::Device::adopt(&self.directory, volume, &grant, self.writer, record.device)
                 .map_err(status)?
                 .ok_or_else(|| {
                     Status::failed_precondition(
@@ -304,27 +278,24 @@ impl State {
             record.grant = grant;
             record.save(&path).map_err(status)?;
         }
-        let device = self
-            .kernel
-            .adopt(
-                &self.directory,
-                volume,
-                &record.grant,
-                self.writer,
-                record.device,
-            )
-            .map_err(status)?
-            .ok_or_else(|| Status::failed_precondition("rebound kernel Block device is missing"))?;
-        self.kernel
-            .queue(
-                "resume",
-                &self.directory,
-                volume,
-                &record.grant,
-                self.writer,
-                lane,
-            )
-            .map_err(status)?;
+        let device = kernel::Device::adopt(
+            &self.directory,
+            volume,
+            &record.grant,
+            self.writer,
+            record.device,
+        )
+        .map_err(status)?
+        .ok_or_else(|| Status::failed_precondition("rebound kernel Block device is missing"))?;
+        kernel::queue(
+            "resume",
+            &self.directory,
+            volume,
+            &record.grant,
+            self.writer,
+            lane,
+        )
+        .map_err(status)?;
         record.relocation = None;
         record.save(&path).map_err(status)?;
         self.devices

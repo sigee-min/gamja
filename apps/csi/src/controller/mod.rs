@@ -8,20 +8,20 @@ use crate::{
     blocking::{KeyedGate, volume_key},
     config::{self, ControllerConfig, MAX_OWNERS, Route, STRIPE_BYTES},
     failover::Failover,
+    protocol::PublishGrant,
 };
 use contracts::{
     block::SECTOR_BYTES,
     controller::{AgentRecord, ClusterSnapshot},
     routing::ShardId,
 };
-use control::{Control, DetachAuthority, Target};
+use control::{Control, Target};
 use model::Error;
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
+use store::PlatformTableCsiStore;
 use transport::{AgentPool, BootstrapHandle};
 
-pub use crate::protocol::{PublishGrant, check_capabilities, parse_node_id};
 pub use control::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
-pub use store::{PlatformTableCsiStore, SnapshotRecord};
 
 pub struct Controller {
     control: Arc<Control>,
@@ -38,10 +38,7 @@ impl Controller {
         }
     }
 
-    pub fn open(
-        config: &ControllerConfig,
-        failover: Option<Arc<crate::failover::Failover>>,
-    ) -> model::Result<Self> {
+    pub fn open(config: &ControllerConfig, failover: Option<Arc<Failover>>) -> model::Result<Self> {
         let (control, bootstrap) = Self::open_control(config, failover)?;
         Ok(Self::from_control(control, Some(bootstrap)))
     }
@@ -109,7 +106,7 @@ impl Controller {
 
     fn open_control(
         config: &ControllerConfig,
-        failover: Option<Arc<crate::failover::Failover>>,
+        failover: Option<Arc<Failover>>,
     ) -> model::Result<(Control, BootstrapHandle)> {
         let cluster = config::identity(&config.cluster)?;
         let boot_cfg = config.build_bootstrap_config()?;
@@ -121,12 +118,11 @@ impl Controller {
         let store = PlatformTableCsiStore::open(pool.platform_tables(), &cluster)?;
         let snapshot = control_plane.cluster_snapshot()?;
         let targets = discover_targets(&snapshot, &pool)?;
-        let authority = failover.map(|policy| policy as Arc<dyn DetachAuthority>);
         let control = Control::new(
             store,
             cluster,
             targets,
-            authority,
+            failover,
             Some(control_plane),
             config.rendezvous,
         )?;
@@ -219,12 +215,6 @@ fn discover_targets(
         ));
     }
     Ok(targets)
-}
-
-impl DetachAuthority for Failover {
-    fn authorize_revoke(&self, node: &str) -> model::Result<()> {
-        Failover::authorize_revoke(self, node)
-    }
 }
 
 #[cfg(test)]

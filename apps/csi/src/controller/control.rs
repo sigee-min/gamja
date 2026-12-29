@@ -10,6 +10,7 @@ use super::store::{
 };
 use crate::{
     config::{self, Route, STRIPE_BYTES},
+    failover::Failover,
     protocol::{PublishGrant, WriterIdentity},
 };
 use contracts::{
@@ -29,15 +30,11 @@ pub(super) struct Target {
     pub admin: Arc<dyn BlockAdmin>,
 }
 
-pub(super) trait DetachAuthority: Send + Sync {
-    fn authorize_revoke(&self, node: &str) -> model::Result<()>;
-}
-
 pub(super) struct Control {
     store: Mutex<Ledger>,
     cluster: [u8; 16],
     targets: BTreeMap<String, Target>,
-    failover: Option<Arc<dyn DetachAuthority>>,
+    failover: Option<Arc<Failover>>,
     control_plane: Option<ControllerClient>,
     rendezvous: bool,
 }
@@ -62,7 +59,7 @@ impl Control {
         store: PlatformTableCsiStore,
         cluster: [u8; 16],
         targets: BTreeMap<String, Target>,
-        failover: Option<Arc<dyn DetachAuthority>>,
+        failover: Option<Arc<Failover>>,
         control_plane: Option<ControllerClient>,
         rendezvous: bool,
     ) -> model::Result<Self> {
