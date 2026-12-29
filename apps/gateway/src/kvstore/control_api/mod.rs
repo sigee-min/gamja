@@ -10,9 +10,9 @@
 //! Catalog endpoints advertise the configured shared Edge RESP endpoint. RESP
 //! sessions are namespace-scoped until per-cluster binding lands (#1452).
 
-pub mod elasticache;
+pub(crate) mod elasticache;
 pub(crate) mod elasticache_wire;
-pub mod native;
+pub(crate) mod native;
 
 use crate::kvstore::executor::{ExecutorError, PlaneExecutors};
 use auth::{
@@ -21,12 +21,12 @@ use auth::{
     sigv4::SigV4Request,
 };
 use bytes::Bytes;
-use contracts::{authz::Principal, controller::PeerRole};
+use contracts::authz::Principal;
 use gateway_kit::{
     ByteBudget,
     http::{
-        BodyCollectError, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body,
-        parse_content_length, request_id, serve_api_http, verified_peer, with_request_id_span,
+        BodyCollectError, collect_budgeted_body, parse_content_length, request_id, verified_peer,
+        with_request_id_span,
     },
     plane::{PlaneClass, PlaneIsolation, PlanePermit, PreAuthPermit},
     security::SecuritySyncTracker,
@@ -42,10 +42,9 @@ use kvstore::{
     ClusterPage, CreateClusterInput, KvstoreClusterRecord, KvstoreControlStore, ModifyClusterInput,
     control::{ClusterIdentity, CreateClusterPayload, PatchClusterPayload},
 };
-use model::{Result, time::now_ms};
+use model::time::now_ms;
 use std::collections::BTreeMap;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::watch};
 
 const ALLOWED_SIGV4_SERVICES: &[&str] = &["kvstore", "elasticache"];
 const MAX_CONTROL_BODY_BYTES: usize = 256 * 1024;
@@ -63,12 +62,12 @@ pub(crate) const fn freshness_for_mutation(is_write: bool) -> VerificationFreshn
 }
 
 /// Configuration parameters for [`ControlApiApp`].
-pub struct ControlApiConfig {
-    pub pool: transport::AgentPool,
-    pub region: String,
-    pub role_claim: String,
-    pub max_clock_skew_secs: u64,
-    pub default_tls_enabled: bool,
+pub(crate) struct ControlApiConfig {
+    pub(crate) pool: transport::AgentPool,
+    pub(crate) region: String,
+    pub(crate) role_claim: String,
+    pub(crate) max_clock_skew_secs: u64,
+    pub(crate) default_tls_enabled: bool,
 }
 
 /// Authenticated caller for control-plane requests.
@@ -261,7 +260,7 @@ impl ControlOp {
 }
 
 /// Shared stateless HTTP/2 + mTLS control-plane application.
-pub struct ControlApiApp {
+pub(crate) struct ControlApiApp {
     pub(crate) store: Arc<KvstoreControlStore>,
     pub(crate) sigv4: GatewaySigV4Authorizer,
     pub(crate) authority: Arc<auth::Authority>,
@@ -275,7 +274,7 @@ pub struct ControlApiApp {
 }
 
 impl ControlApiApp {
-    pub fn new(
+    pub(crate) fn new(
         store: Arc<KvstoreControlStore>,
         authority: Arc<auth::Authority>,
         sync_tracker: Arc<SecuritySyncTracker>,
@@ -322,7 +321,7 @@ impl ControlApiApp {
             .await
     }
 
-    pub async fn handle_http(
+    pub(crate) async fn handle_http(
         self: Arc<Self>,
         req: Request<Incoming>,
         peer: Option<SocketAddr>,
@@ -607,30 +606,6 @@ impl ControlApiApp {
             .map_err(|_| ControlError::Internal("control store worker failed"))?;
         res.map_err(ControlError::Store)
     }
-}
-
-/// Serve `:8088` HTTP/2 + HTTP/1.1 cluster mTLS control plane (`PeerRole::Edge` allowlist).
-pub async fn serve_control_api(
-    listener: TcpListener,
-    tls: Option<ClusterTlsSlot>,
-    app: Arc<ControlApiApp>,
-    max_connections: usize,
-    header_timeout: Duration,
-    drain_timeout: Duration,
-    stopping: watch::Receiver<bool>,
-) -> Result<()> {
-    serve_api_http(
-        listener,
-        tls,
-        HttpServerConfig::api(max_connections, header_timeout, drain_timeout)
-            .with_allowed_roles([PeerRole::Edge]),
-        stopping,
-        move |req, peer| {
-            let app = Arc::clone(&app);
-            async move { app.handle_http(req, peer).await }
-        },
-    )
-    .await
 }
 
 fn map_sigv4_err(err: GatewaySigV4Error) -> ControlError {

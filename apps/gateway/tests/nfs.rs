@@ -15,9 +15,7 @@ use contracts::{
     },
 };
 use contracts_test_support::{MemCatalog, MemFiles, MemProjection, MemTable};
-use gamja_gateway::nfs::{
-    NfsGatewayConfig, NfsGatewayNode, ProjectionMountContext, config::BootstrapSettings,
-};
+use gamja_gateway::nfs::{NfsGatewayConfig, NfsGatewayNode, ProjectionMountContext};
 use model::{DatasetId, Error, Result};
 use nfs::{
     filesystem::routing::EXPORT_ROOT,
@@ -35,8 +33,8 @@ use std::{
     time::Duration,
 };
 use transport::{
-    CatalogServices, FilesServices, MultiplexServices, ServerConfig, TableServices,
-    bootstrap::write_pki_files_atomic, start_multiplex_tls,
+    BootstrapSettings, CatalogServices, FilesServices, MultiplexServices, ServerConfig,
+    TableServices, bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 
 fn test_mtls() -> Result<(

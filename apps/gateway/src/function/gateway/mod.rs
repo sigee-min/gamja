@@ -23,7 +23,7 @@ use gateway_kit::{
     AsyncGateway, BootstrappedGateway, GatewayConfigSpec, GatewayLifecycle, LifecycleOptions,
     remaining_drain,
 };
-use model::Result;
+use model::{Error, Result};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinHandle};
 use transport::{AsyncLiveEventPublisher, BootstrapMode};
@@ -74,14 +74,14 @@ impl FunctionGatewayNode {
         let metadata =
             tokio::task::spawn_blocking(move || PlatformFunctionMetadataStore::new(tables))
                 .await
-                .map_err(model::Error::backend)?
-                .map_err(service::startup_error)?;
+                .map_err(Error::backend)?
+                .map_err(Error::backend)?;
         let objects = Arc::new(boot.pool.pooled_objects(None, Some("protocol:function"))?);
         let sqs_port: Arc<dyn SqsPort> = Arc::new(boot.pool.sqs_client()?);
         let async_queue: Arc<dyn AsyncInvocationQueue> = Arc::new(
             SqsAsyncInvocationQueue::ensure(sqs_port, &config.region)
                 .await
-                .map_err(service::startup_error)?,
+                .map_err(Error::backend)?,
         );
         let live_events_publisher = boot
             .pool
@@ -132,7 +132,7 @@ impl FunctionGatewayNode {
                 config.runtime.max_timeout_seconds,
             ),
         ));
-        let esm_owner_id = function::new_uuid_v4().map_err(service::startup_error)?;
+        let esm_owner_id = function::new_uuid_v4().map_err(Error::backend)?;
         let esm_poller: Arc<dyn function::esm::EventSourcePoller> =
             Arc::new(function::esm::SqsEventSourcePoller::new(
                 Arc::clone(&service),

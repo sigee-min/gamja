@@ -1,10 +1,10 @@
 //! Live stateless `gamja-gw-s3` runtime: remote `AgentPool` wiring, `:9000` S3 HTTP, `:9090` probes.
 
 use crate::s3::{config::S3GatewayConfig, shield_auth::GatewayCredentialProvider};
-use contracts::{ObjectService, security_shield::QuarantinedPrincipal, table::PlatformTableClient};
+use contracts::{ObjectService, security_shield::QuarantinedPrincipal};
 use gateway_kit::{
     AsyncGateway, BootstrappedGateway, GatewayLifecycle, LifecycleOptions, bounded_memory_reserve,
-    remaining_drain, security::GatewayAuthorizer,
+    remaining_drain,
 };
 use model::Result;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -106,78 +106,7 @@ impl s3::BucketAutoIndexPort for AutoRagBucketAutoIndexAdapter {
     }
 }
 
-struct S3ObjectPipeline {
-    objects: Arc<dyn ObjectService>,
-    s3_parts: Arc<dyn ObjectService>,
-    tables: PlatformTableClient,
-    catalog: Arc<transport::CatalogClient>,
-    quarantine: Arc<contracts::QuarantineSet>,
-}
-
-fn build_object_pipeline(pool: &transport::AgentPool) -> Result<S3ObjectPipeline> {
-    let raw_objects: Arc<dyn ObjectService> = Arc::new(pool.pooled_objects(None, Some("user"))?);
-    let s3_parts: Arc<dyn ObjectService> =
-        Arc::new(pool.pooled_objects(None, Some("tenant:s3-parts"))?);
-    let tables = pool.platform_tables();
-    let catalog = Arc::new(pool.pooled_catalog());
-    let quarantine = Arc::new(contracts::QuarantineSet::new());
-    let objects: Arc<dyn ObjectService> =
-        Arc::new(crate::s3::branch::BranchingObjectService::new(raw_objects));
-
-    Ok(S3ObjectPipeline {
-        objects,
-        s3_parts,
-        tables,
-        catalog,
-        quarantine,
-    })
-}
-
 const MAX_GATEWAY_BUFFER_RESERVE_BYTES: usize = 64 * 1024 * 1024;
-
-async fn build_s3_config(
-    config: &S3GatewayConfig,
-    pipeline: &S3ObjectPipeline,
-    authority: Arc<auth::Authority>,
-    authorizer: GatewayAuthorizer,
-    sync_tracker: Arc<gateway_kit::security::SecuritySyncTracker>,
-    cluster_tls: Option<gateway_kit::http::ClusterTlsSlot>,
-) -> Result<s3::Config> {
-    let mut s3_cfg = s3::Config::new(
-        s3::PersistentState {
-            tables: pipeline.tables.clone(),
-            parts: Arc::clone(&pipeline.s3_parts),
-        },
-        pipeline.catalog.clone(),
-    );
-    s3_cfg.security.authorizer = Some(authorizer);
-    if let Some(kms) = crate::s3::kms::HttpSseKmsAdapter::from_settings(&config.kms, cluster_tls)? {
-        s3_cfg.security.sse_kms = Some(Arc::new(kms) as Arc<dyn s3::SseKmsPort>);
-    }
-    s3_cfg.security.credential_provider = Some(Arc::new(GatewayCredentialProvider::new(
-        authority,
-        Arc::clone(&pipeline.quarantine),
-        sync_tracker,
-    )));
-    let reserve_limit = usize::try_from(config.stream.max_spool_bytes)
-        .unwrap_or(MAX_GATEWAY_BUFFER_RESERVE_BYTES)
-        .min(MAX_GATEWAY_BUFFER_RESERVE_BYTES);
-    if reserve_limit > 0 {
-        s3_cfg.admission.memory_reserve = Some(bounded_memory_reserve(reserve_limit));
-    }
-    s3_cfg.limits.max_connections = config.stream.max_connections;
-    s3_cfg.limits.max_active_requests = config.stream.max_active_requests;
-    s3_cfg.limits.storage_workers = config.stream.storage_workers;
-    s3_cfg.limits.read_workers = config.limits.read_workers;
-    s3_cfg.limits.stream_buffer_bytes = config.stream.stream_buffer_bytes;
-    s3_cfg.limits.stream_buffer_count = config.stream.stream_buffer_count;
-    s3_cfg.limits.max_object_bytes = config.limits.max_object_bytes;
-    s3_cfg.limits.max_spool_bytes = config.stream.max_spool_bytes;
-    s3_cfg.limits.request_timeout = Duration::from_secs(config.stream.request_timeout_seconds);
-    s3_cfg.multipart.max_multipart_uploads = config.limits.max_multipart_uploads;
-    s3_cfg.multipart.multipart_ttl = Duration::from_secs(config.limits.multipart_ttl_seconds);
-    Ok(s3_cfg)
-}
 
 impl S3GatewayNode {
     /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire remote `ObjectClient`/`PlatformTableClient`/
@@ -199,18 +128,52 @@ impl S3GatewayNode {
         let boot =
             BootstrappedGateway::start(&config.base, Self::SERVICE_NAME, auth_cfg, clock).await?;
 
-        let pipeline = build_object_pipeline(&boot.pool)?;
-        let mut s3_cfg = build_s3_config(
-            &config,
-            &pipeline,
+        let raw_objects: Arc<dyn ObjectService> =
+            Arc::new(boot.pool.pooled_objects(None, Some("user"))?);
+        let s3_parts: Arc<dyn ObjectService> =
+            Arc::new(boot.pool.pooled_objects(None, Some("tenant:s3-parts"))?);
+        let tables = boot.pool.platform_tables();
+        let catalog = Arc::new(boot.pool.pooled_catalog());
+        let quarantine = Arc::new(contracts::QuarantineSet::new());
+        let objects: Arc<dyn ObjectService> =
+            Arc::new(crate::s3::branch::BranchingObjectService::new(raw_objects));
+        let mut s3_cfg = s3::Config::new(
+            s3::PersistentState {
+                tables,
+                parts: s3_parts,
+            },
+            catalog.clone(),
+        );
+        s3_cfg.security.authorizer = Some(boot.authorizer);
+        if let Some(kms) =
+            crate::s3::kms::HttpSseKmsAdapter::from_settings(&config.kms, boot.tls.clone())?
+        {
+            s3_cfg.security.sse_kms = Some(Arc::new(kms) as Arc<dyn s3::SseKmsPort>);
+        }
+        s3_cfg.security.credential_provider = Some(Arc::new(GatewayCredentialProvider::new(
             boot.authority.clone(),
-            boot.authorizer,
+            Arc::clone(&quarantine),
             Arc::clone(&boot.sync_tracker),
-            boot.tls.clone(),
-        )
-        .await?;
+        )));
+        let reserve_limit = usize::try_from(config.stream.max_spool_bytes)
+            .unwrap_or(MAX_GATEWAY_BUFFER_RESERVE_BYTES)
+            .min(MAX_GATEWAY_BUFFER_RESERVE_BYTES);
+        if reserve_limit > 0 {
+            s3_cfg.admission.memory_reserve = Some(bounded_memory_reserve(reserve_limit));
+        }
+        s3_cfg.limits.max_connections = config.stream.max_connections;
+        s3_cfg.limits.max_active_requests = config.stream.max_active_requests;
+        s3_cfg.limits.storage_workers = config.stream.storage_workers;
+        s3_cfg.limits.read_workers = config.limits.read_workers;
+        s3_cfg.limits.stream_buffer_bytes = config.stream.stream_buffer_bytes;
+        s3_cfg.limits.stream_buffer_count = config.stream.stream_buffer_count;
+        s3_cfg.limits.max_object_bytes = config.limits.max_object_bytes;
+        s3_cfg.limits.max_spool_bytes = config.stream.max_spool_bytes;
+        s3_cfg.limits.request_timeout = Duration::from_secs(config.stream.request_timeout_seconds);
+        s3_cfg.multipart.max_multipart_uploads = config.limits.max_multipart_uploads;
+        s3_cfg.multipart.multipart_ttl = Duration::from_secs(config.limits.multipart_ttl_seconds);
         s3_cfg.security.stack = Some(Arc::new(crate::s3::stack::StackS3 {
-            catalog: pipeline.catalog.clone(),
+            catalog,
             pool: boot.pool.clone(),
             authority: boot.authority.clone(),
             verifier: gateway_kit::sigv4::GatewaySigV4Authorizer::new(
@@ -220,7 +183,7 @@ impl S3GatewayNode {
                 Some(boot.authority.clone()),
             )
             .with_sync_tracker(boot.sync_tracker.clone()),
-            quarantine: pipeline.quarantine.clone(),
+            quarantine: Arc::clone(&quarantine),
         }));
         let (notif_store, notif_sink) =
             crate::s3::notification::build_notification_adapters(&boot.pool)?;
@@ -247,11 +210,11 @@ impl S3GatewayNode {
                 .effective_plane_isolation(config.stream.max_active_requests),
         )?;
         s3_cfg.security.plane = Some(Arc::new(gateway_kit::streaming::Adapter(plane.clone())));
-        let gateway = s3::Gateway::new(pipeline.objects, s3_cfg)?;
+        let gateway = s3::Gateway::new(objects, s3_cfg)?;
         let listener = TcpListener::bind(config.base.bind).await?;
         let s3_addr = listener.local_addr()?;
 
-        let quarantine_state = Arc::clone(&pipeline.quarantine);
+        let quarantine_state = Arc::clone(&quarantine);
         let gw_clone = gateway.clone();
         let middleware: Arc<dyn s3::HttpMiddleware> = Arc::new(crate::s3::branch::BranchMiddleware);
         let lifecycle = boot.probes.start_with(
@@ -286,7 +249,7 @@ impl S3GatewayNode {
             s3_addr,
             gateway: Some(gateway),
             #[cfg(test)]
-            quarantine: pipeline.quarantine,
+            quarantine,
             lifecycle,
         })
     }

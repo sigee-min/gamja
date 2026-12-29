@@ -1,7 +1,10 @@
 #![cfg(feature = "webdav")]
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::disallowed_types)]
-use auth::user::storage::{PropertyChange, PropertyStorage, Storage};
+use auth::user::{
+    remote_files::RemoteFilesStorage,
+    storage::{PropertyChange, PropertyStorage, Storage},
+};
 use contracts::{
     containers::{Container, Kind as ContainerKind},
     files::{FileProperty, FilesPort},
@@ -12,9 +15,7 @@ use contracts::{
     },
 };
 use contracts_test_support::{MemCatalog, MemFiles, MemTable};
-use gamja_gateway::webdav::{
-    RemoteFilesStorage, WebdavGatewayConfig, WebdavGatewayNode, config::BootstrapSettings,
-};
+use gamja_gateway::webdav::{WebdavGatewayConfig, WebdavGatewayNode};
 use model::{DatasetId, Error, Result};
 use std::{
     io::{Cursor, Read, Write},
@@ -23,8 +24,9 @@ use std::{
     time::Duration,
 };
 use transport::{
-    AgentEndpoint, AgentPool, AgentPoolConfig, CatalogServices, FilesServices, MultiplexServices,
-    ServerConfig, TableServices, bootstrap::write_pki_files_atomic, start_multiplex_tls,
+    AgentEndpoint, AgentPool, AgentPoolConfig, BootstrapSettings, CatalogServices, FilesServices,
+    MultiplexServices, ServerConfig, TableServices, bootstrap::write_pki_files_atomic,
+    start_multiplex_tls,
 };
 
 /// Every `_gamja.auth.sessions` row (sessions, DAV credentials, static keys, counters).
@@ -264,7 +266,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
     };
     let mut cfg = webdav_cfg(agent.address(), &client_tls_dir, true);
     cfg.base.plane_isolation = Some(single_slot_planes());
-    cfg.auth.oidc = Some(gamja_gateway::webdav::config::OidcSettings {
+    cfg.auth.oidc = Some(auth::OidcVerifierSettings {
         issuer: issuer.clone(),
         client_id: "gamja-webdav".into(),
         allowed_algorithms: vec!["EdDSA".into()],

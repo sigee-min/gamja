@@ -80,7 +80,7 @@ pub fn build_service(
         mtls_endpoint(&endpoints.table_endpoint),
         config.max_payload_bytes,
     )
-    .map_err(startup_error)?;
+    .map_err(Error::backend)?;
     let runtime = V8FunctionRuntime::new(
         config.region.clone(),
         policy.clone(),
@@ -89,7 +89,7 @@ pub fn build_service(
         worker,
         Some(config.egress.policy()),
     )
-    .map_err(startup_error)?;
+    .map_err(Error::backend)?;
     let service = FunctionService::new(
         &config.region,
         policy,
@@ -119,10 +119,6 @@ impl InternalGatewayTransport for ClusterGatewayTransport {
             body: response.body,
         })
     }
-}
-
-pub(super) fn startup_error(error: FunctionError) -> Error {
-    Error::backend(error)
 }
 
 pub(super) fn spawn_cleanup(

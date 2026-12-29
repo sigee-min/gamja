@@ -5,16 +5,17 @@
 //! pod-local volatile transaction state.
 
 pub mod error;
-pub mod params;
+mod params;
 pub(crate) mod plane;
 mod result_cap;
 mod rollback;
 pub mod secret;
 mod stack;
 pub mod tx_token;
-pub mod types;
+mod types;
 
-pub use tx_token::{StatelessTxToken, TX_TOKEN_DOMAIN, TxCallerIdentity};
+pub use tx_token::StatelessTxToken;
+pub(crate) use tx_token::TX_TOKEN_DOMAIN;
 
 use crate::rdb::auth::{RdsDataIdentity, RdsDataVerifier};
 use auth::sigv4::SigV4Request;
@@ -36,7 +37,7 @@ use gateway_kit::{
 };
 use http::{Method, Request, Response, StatusCode, request::Parts};
 use http_body_util::Full;
-use hyper::body::{Body, Incoming};
+use hyper::body::Body;
 use params::{bind_parameters, rewrite_named_sql};
 use plane::{
     classify_data_api_plane, data_api_plane_error, freshness_for_data_api_path,
@@ -48,7 +49,7 @@ use tokio::{
     net::TcpListener,
     sync::{Mutex, watch},
 };
-use tx_token::{decode_tx_token, encode_tx_token};
+use tx_token::{TxCallerIdentity, decode_tx_token, encode_tx_token};
 use types::{
     BatchExecuteStatementRequest, BatchExecuteStatementResponse, BeginTransactionRequest,
     BeginTransactionResponse, CommitTransactionRequest, CommitTransactionResponse,
@@ -113,10 +114,6 @@ impl RdsDataApiApp {
 
     pub fn body_budget(&self) -> &Arc<ByteBudget> {
         &self.body_budget
-    }
-
-    pub async fn handle_http(self: Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
-        self.handle_http_body(req).await
     }
 
     pub async fn handle_http_body<B>(self: Arc<Self>, req: Request<B>) -> Response<Full<Bytes>>
@@ -632,7 +629,7 @@ pub async fn serve_data_api(
         stopping,
         move |req, _peer| {
             let app = Arc::clone(&app);
-            async move { app.handle_http(req).await }
+            async move { app.handle_http_body(req).await }
         },
     )
     .await

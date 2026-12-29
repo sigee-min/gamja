@@ -11,16 +11,6 @@ use std::net::IpAddr;
 
 const DEFAULT_PORT: u16 = 8081;
 
-/// Declarative authz bootstrap, staleness, and Role-First JWT claim settings for `gamja-gw-webdav`.
-pub type AuthzSettings = gateway_kit::RoleClaimAuthzSettings;
-
-pub type BootstrapSettings = transport::BootstrapSettings;
-
-pub type OidcSettings = auth::OidcVerifierSettings;
-
-/// Verifier-only `[auth]` block: gw-webdav never seeds auth state (no bootstrap admin).
-pub type AuthSettings = auth::VerifierAuthFileSettings;
-
 /// Top-level configuration for `gamja-gw-webdav`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -36,9 +26,9 @@ pub struct WebdavGatewayConfig {
     pub max_blocking_workers: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub io_worker_threads: Option<usize>,
-    pub auth: AuthSettings,
+    pub auth: auth::VerifierAuthFileSettings,
     pub id_vault_url: String,
-    pub authz: AuthzSettings,
+    pub authz: gateway_kit::RoleClaimAuthzSettings,
     #[serde(
         flatten,
         deserialize_with = "BaseConfigWire::deserialize_strict::<DEFAULT_PORT, _>"
@@ -62,9 +52,9 @@ impl Default for WebdavGatewayConfig {
             max_file_bytes: 1 << 40,
             max_blocking_workers: runtime.max_blocking_workers,
             io_worker_threads: runtime.io_worker_threads,
-            auth: AuthSettings::default(),
+            auth: auth::VerifierAuthFileSettings::default(),
             id_vault_url: "https://gamja-id:8084".to_owned(),
-            authz: AuthzSettings::default(),
+            authz: gateway_kit::RoleClaimAuthzSettings::default(),
         }
     }
 }

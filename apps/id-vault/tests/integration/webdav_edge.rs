@@ -19,7 +19,7 @@ use gamja_edge::{
     router::{EdgeRole, RouterConfig},
     test_support::EdgeUnderTest,
 };
-use gamja_gateway::webdav::{WebdavGatewayConfig, WebdavGatewayNode, config::BootstrapSettings};
+use gamja_gateway::webdav::{WebdavGatewayConfig, WebdavGatewayNode};
 use gamja_id::{IdVaultNode, NodePhase, config::IdVaultAppConfig};
 use gateway_kit::http::test_support::ClusterTestPki;
 use http::{Method, Request, StatusCode, Version};
@@ -34,8 +34,8 @@ use std::{
     time::Duration,
 };
 use transport::{
-    CatalogServices, FilesServices, MultiplexServices, ServerConfig, TableServices,
-    bootstrap::write_pki_files_atomic, probe_loopback, start_multiplex_tls,
+    BootstrapSettings, CatalogServices, FilesServices, MultiplexServices, ServerConfig,
+    TableServices, bootstrap::write_pki_files_atomic, probe_loopback, start_multiplex_tls,
 };
 use xmltree::Element;
 

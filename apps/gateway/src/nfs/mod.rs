@@ -1,6 +1,6 @@
 //! Stateful-lease NFSv4.0 gateway (`:2049` TCP + `:9090` probes/metrics).
 
-pub mod config;
+mod config;
 mod gateway;
 mod projection;
 mod quarantine;
@@ -8,7 +8,7 @@ mod quarantine;
 pub use config::NfsGatewayConfig;
 pub use gateway::NfsGatewayNode;
 pub use projection::ProjectionMountContext;
-pub use quarantine::{DEFAULT_NFS_PRINCIPAL, ROOT_NFS_PRINCIPAL};
+pub use quarantine::DEFAULT_NFS_PRINCIPAL;
 
 use gateway_kit::SyncGateway;
 use model::Result;

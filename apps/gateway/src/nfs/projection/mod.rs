@@ -3,7 +3,7 @@
 mod fs;
 pub(crate) mod state;
 
-pub use fs::UnifiedExports;
+pub(crate) use fs::UnifiedExports;
 pub use state::ProjectionMountContext;
 
 const PROJ_ROOT_SHARD: u32 = 0x00F0_0000;

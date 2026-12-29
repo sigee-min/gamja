@@ -2,19 +2,15 @@
 
 pub mod auth;
 pub mod config;
-pub mod control_api;
-pub mod executor;
-pub mod gateway;
-pub mod plane;
-pub mod resp_server;
+mod control_api;
+mod executor;
+mod gateway;
+mod plane;
+mod resp_server;
 
 pub use config::{KvGatewayConfig, KvTlsMode, KvTlsSettings};
 pub use gateway::KvGatewayNode;
-pub use resp_server::{
-    DEFAULT_MAX_OUTPUT_BUFFER_BYTES, DEFAULT_MAX_PIPELINE_BYTES, DEFAULT_MAX_PIPELINE_COMMANDS,
-    DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES, PREAUTH_MAX_REQUEST_BYTES, PREAUTH_MIN_CONN_CHARGE,
-    RespServer, RespServerConfig, RespServerLimits,
-};
+pub use resp_server::PREAUTH_MIN_CONN_CHARGE;
 
 use gateway_kit::GatewayRuntime;
 

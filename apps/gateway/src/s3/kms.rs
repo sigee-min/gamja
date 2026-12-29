@@ -23,7 +23,7 @@ const DEFAULT_KMS_KEY_ID: &str = "alias/gamja/s3";
 const KMS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
-pub struct HttpSseKmsAdapter {
+pub(crate) struct HttpSseKmsAdapter {
     client: ClusterHttpClient,
     endpoint: String,
     host_header: String,
@@ -35,7 +35,10 @@ pub struct HttpSseKmsAdapter {
 }
 
 impl HttpSseKmsAdapter {
-    pub fn from_settings(cfg: &KmsSettings, tls: Option<ClusterTlsSlot>) -> Result<Option<Self>> {
+    pub(crate) fn from_settings(
+        cfg: &KmsSettings,
+        tls: Option<ClusterTlsSlot>,
+    ) -> Result<Option<Self>> {
         let Some(raw_ep) = cfg
             .endpoint
             .as_deref()

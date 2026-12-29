@@ -2,7 +2,7 @@
 
 mod service;
 
-pub use service::BranchingObjectService;
+pub(super) use service::BranchingObjectService;
 
 use contracts::{
     branch::{BranchId, BranchSelector, MAIN_BRANCH},
@@ -89,7 +89,7 @@ fn invalid_argument(message: impl Into<String>) -> MiddlewareError {
 /// In-process `hyper` request middleware validating `x-gamja-branch` / `x-gamja-as-of`
 /// and scoping non-`main/latest` requests for [`BranchingObjectService`].
 #[derive(Clone, Copy, Debug, Default)]
-pub struct BranchMiddleware;
+pub(super) struct BranchMiddleware;
 
 impl HttpMiddleware for BranchMiddleware {
     fn on_request(

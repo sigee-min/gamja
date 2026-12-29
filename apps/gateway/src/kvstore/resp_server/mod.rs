@@ -6,7 +6,7 @@ mod pipeline;
 mod preauth;
 mod session;
 
-pub use preauth::{PREAUTH_MAX_REQUEST_BYTES, PREAUTH_MIN_CONN_CHARGE};
+pub use preauth::PREAUTH_MIN_CONN_CHARGE;
 
 use crate::kvstore::{auth::KvAuthVerifier, executor::PlaneExecutors};
 use gateway_kit::{
@@ -31,33 +31,33 @@ use tokio::{
 };
 
 /// Default aggregate pre-auth buffering cap across all unauthenticated RESP sockets (`1 MiB`).
-pub const DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES: usize = 1024 * 1024;
+pub(crate) const DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES: usize = 1024 * 1024;
 
 /// Default maximum commands decoded and batched per read cycle (`64`).
-pub const DEFAULT_MAX_PIPELINE_COMMANDS: usize = 64;
+pub(crate) const DEFAULT_MAX_PIPELINE_COMMANDS: usize = 64;
 
 /// Default maximum pipelined request bytes buffered per connection (`1 MiB`).
-pub const DEFAULT_MAX_PIPELINE_BYTES: usize = 1024 * 1024;
+pub(crate) const DEFAULT_MAX_PIPELINE_BYTES: usize = 1024 * 1024;
 
 /// Default per-connection outbound buffer high-water mark (`256 KiB`): replies and pushed
 /// frames are flushed (with backpressure) once buffered output reaches it, and the engine
 /// worker stops executing a pipeline chunk once its encoded replies reach it, so buffered
 /// output never exceeds this mark plus one reply.
-pub const DEFAULT_MAX_OUTPUT_BUFFER_BYTES: usize = 256 * 1024;
+const DEFAULT_MAX_OUTPUT_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Resource bounds applied to every accepted `:6379` RESP connection.
 #[derive(Clone, Debug)]
-pub struct RespServerLimits {
-    pub preauth_memory_budget: Arc<ByteBudget>,
-    pub max_pipeline_commands: usize,
-    pub max_pipeline_bytes: usize,
-    pub max_output_buffer_bytes: usize,
-    pub handshake_timeout: Duration,
-    pub idle_timeout: Duration,
+pub(crate) struct RespServerLimits {
+    pub(crate) preauth_memory_budget: Arc<ByteBudget>,
+    pub(crate) max_pipeline_commands: usize,
+    pub(crate) max_pipeline_bytes: usize,
+    pub(crate) max_output_buffer_bytes: usize,
+    pub(crate) handshake_timeout: Duration,
+    pub(crate) idle_timeout: Duration,
 }
 
 impl RespServerLimits {
-    pub fn new(
+    pub(crate) fn new(
         preauth_budget_bytes: usize,
         max_pipeline_commands: usize,
         max_pipeline_bytes: usize,
@@ -75,14 +75,8 @@ impl RespServerLimits {
     }
 }
 
-/// Configuration for the RESP listener and its connections.
-pub struct RespServerConfig {
-    pub tls: ListenerTlsAcceptor,
-    pub limits: RespServerLimits,
-}
-
 /// Shared immutable state for the `:6379` RESP2/RESP3 TCP/TLS listener.
-pub struct RespServer {
+pub(crate) struct RespServer {
     pub(crate) engine: Arc<KvEngine>,
     pub(crate) pubsub: Arc<PubSubBroker>,
     pub(crate) auth: Arc<KvAuthVerifier>,
@@ -94,11 +88,12 @@ pub struct RespServer {
 }
 
 impl RespServer {
-    pub fn new(
+    pub(crate) fn new(
         engine: Arc<KvEngine>,
         pubsub: Arc<PubSubBroker>,
         auth: Arc<KvAuthVerifier>,
-        config: RespServerConfig,
+        tls: ListenerTlsAcceptor,
+        limits: RespServerLimits,
         plane: Arc<PlaneIsolation>,
         executors: Arc<PlaneExecutors>,
     ) -> Arc<Self> {
@@ -106,24 +101,20 @@ impl RespServer {
             engine,
             pubsub,
             auth,
-            tls: config.tls,
-            limits: config.limits,
+            tls,
+            limits,
             plane,
             executors,
             next_client_id: AtomicU64::new(1),
         })
     }
 
-    pub const fn requires_tls(&self) -> bool {
+    pub(crate) const fn requires_tls(&self) -> bool {
         self.tls.requires_tls()
     }
 
-    pub fn preauth_budget(&self) -> &Arc<ByteBudget> {
+    pub(crate) fn preauth_budget(&self) -> &Arc<ByteBudget> {
         &self.limits.preauth_memory_budget
-    }
-
-    pub fn plane(&self) -> &Arc<PlaneIsolation> {
-        &self.plane
     }
 
     fn allocate_client_id(&self) -> u64 {
@@ -132,7 +123,7 @@ impl RespServer {
 }
 
 /// Serve RESP2/RESP3 TCP/TLS connections until `stopping` fires, bounding shutdown drain.
-pub async fn serve_resp(
+pub(crate) async fn serve_resp(
     listener: TcpListener,
     server: Arc<RespServer>,
     max_connections: usize,

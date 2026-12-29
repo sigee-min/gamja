@@ -2,9 +2,9 @@
 
 mod branch;
 pub mod config;
-pub mod function_trigger;
+mod function_trigger;
 mod gateway;
-pub mod kms;
+mod kms;
 mod notification;
 mod plane;
 pub mod shield_auth;

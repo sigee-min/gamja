@@ -1,6 +1,6 @@
 //! Stateless OCI Distribution HTTP gateway (`:5000` HTTP + `:9090` probes).
 
-pub mod config;
+mod config;
 mod ecr_auth;
 mod gateway;
 mod identity;

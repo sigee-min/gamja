@@ -30,12 +30,12 @@ fn reject_if_as_of(selector: &BranchSelector) -> Result<()> {
 
 /// Transparent [`ObjectService`] decorator routing active branch scopes through `\x1ebr\x1e`
 /// key envelopes while leaving `main/latest` requests on a zero-allocation fast path.
-pub struct BranchingObjectService {
+pub(crate) struct BranchingObjectService {
     inner: Arc<dyn ObjectService>,
 }
 
 impl BranchingObjectService {
-    pub fn new(inner: Arc<dyn ObjectService>) -> Self {
+    pub(crate) fn new(inner: Arc<dyn ObjectService>) -> Self {
         Self { inner }
     }
 
