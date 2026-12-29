@@ -36,11 +36,8 @@ struct HttpRuntime {
     service: S3Service,
     state: Arc<State>,
     embedded_requests: Option<Arc<Semaphore>>,
-    ingress: Option<Arc<Semaphore>>,
-    credits: Option<Arc<contracts::admission::Credits>>,
     middleware: Option<Arc<dyn HttpMiddleware>>,
     timeout: Duration,
-    window: usize,
 }
 
 impl Gateway {
@@ -152,27 +149,12 @@ fn build_http_runtime(
         .plane
         .is_none()
         .then(|| Arc::new(Semaphore::new(cfg.limits.max_active_requests)));
-    let ingress = cfg
-        .admission
-        .node_credits
-        .as_ref()
-        .filter(|_| cfg.admission.staged_credits)
-        .map(|credits| {
-            Arc::new(Semaphore::new(
-                credits
-                    .class_launch_capacity(Class::S3)
-                    .min(cfg.limits.max_active_requests),
-            ))
-        });
     HttpRuntime {
         service,
         state: Arc::clone(&gateway.state),
         embedded_requests,
-        ingress,
-        credits: cfg.admission.node_credits.clone(),
         middleware,
         timeout: cfg.limits.request_timeout,
-        window: cfg.limits.stream_buffer_bytes * cfg.limits.stream_buffer_count,
     }
 }
 
@@ -218,7 +200,6 @@ async fn handle_http_request_inner(
     } else {
         MiddlewareDecision::passthrough()
     };
-    let single_put = request.method() == http::Method::PUT && request.uri().query().is_none();
     use contracts::stream_admission::Admission;
     let permit = if let Some(hook) = &runtime.state.config.security.plane {
         match Admission::begin(hook.as_ref()) {
@@ -239,30 +220,7 @@ async fn handle_http_request_inner(
     request.extensions_mut().insert(permit.clone());
     if let Some(trace) = &trace {
         trace.mark(Stage::HttpAdmitted);
-    }
-    let body = runtime
-        .credits
-        .as_ref()
-        .filter(|_| single_put)
-        .and_then(|_| request.headers().get(http::header::CONTENT_LENGTH))
-        .and_then(|value| value.to_str().ok())
-        .and_then(|size| size.parse::<usize>().ok())
-        .filter(|&size| size <= contracts::MAX_BUFFERED_PUT_BYTES);
-    let request_io = match request::admit(
-        runtime.credits.clone(),
-        runtime.ingress.clone(),
-        body,
-        runtime.window,
-        token.at,
-        trace,
-    )
-    .await
-    {
-        Ok(io) => io,
-        Err(_) => return token.respond_generated(overload(req_id)),
-    };
-    if let Some(io) = &request_io {
-        token.hold_io(io.clone());
+        trace.mark(Stage::Admitted);
     }
     // Forwarded-trust SSOT: `X-Forwarded-*` only from a verified `PeerRole::Edge` peer; any
     // other admitted peer (e.g. `GatewayFunction`) resolves to its TLS socket address.
@@ -306,8 +264,8 @@ async fn handle_http_request_inner(
     let response = match Box::pin(tokio::time::timeout_at(
         token.at,
         request::UPLOAD.scope(upload, async {
-            if let Some(io) = request_io {
-                request::IO.scope(io, work).await
+            if let Some(trace) = trace {
+                request::TRACE.scope(trace, work).await
             } else {
                 work.await
             }

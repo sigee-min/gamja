@@ -312,7 +312,7 @@ async fn publish_part_payload(
         let verified = contracts::puts::VerifiedPut {
             condition: model::ObjectCondition::Missing,
             metadata: Vec::new(),
-            hold: Box::new((staged, crate::server::hold_request())),
+            hold: Box::new((staged, crate::server::request_trace())),
         };
         let info = session
             .publish(verified, gateway)

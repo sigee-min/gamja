@@ -36,7 +36,6 @@ pub(crate) struct StagedBody {
 
 pub(super) enum PutMemory {
     Generic(Box<dyn Send>),
-    Native(Box<dyn std::any::Any + Send>),
     Owner(contracts::puts::BufferedPut),
 }
 
@@ -72,41 +71,75 @@ impl PutBuffer {
             PutMemory::Generic(_memory) => storage
                 .put_object_bytes(dataset, key, &self.data, condition, metadata)
                 .map(model::PutOutcome::into_info),
-            PutMemory::Native(memory) => storage
-                .put_verified_buffered(
-                    dataset,
-                    key,
-                    contracts::puts::VerifiedBufferedPut::new(
-                        self.data,
-                        self.expected as usize,
-                        memory,
-                    )?,
-                    condition,
-                    metadata,
-                )
-                .map(model::PutOutcome::into_info),
             PutMemory::Owner(plan) => plan.publish(self.data, condition, metadata),
         }
     }
 }
 
-pub(crate) fn reserve_buffered(
-    config: &Config,
-    length: usize,
-    allow_native: bool,
-) -> Option<PutBuffer> {
+pub(super) enum TargetPlan {
+    Prepared {
+        expected: u64,
+        put: Box<dyn contracts::puts::PreparingPut>,
+    },
+    Buffered(PutBuffer),
+    Stream,
+}
+
+fn reserve_buffered(config: &Config, length: usize) -> Option<PutBuffer> {
     if length == 0
         || length > contracts::MAX_BUFFERED_PUT_BYTES
         || length as u64 > config.limits.max_object_bytes
     {
         return None;
     }
-    let memory = if allow_native && let Some(reserve) = &config.admission.put_memory_reserve {
-        PutMemory::Native(reserve(length).ok()?)
-    } else {
-        PutMemory::Generic(config.admission.memory_reserve.as_ref()?(length).ok()?)
-    };
+    let memory = PutMemory::Generic(config.admission.memory_reserve.as_ref()?(length).ok()?);
     PutBuffer::with_capacity(length, memory)
+}
+
+pub(super) fn plan_target(
+    config: &Config,
+    service: &Arc<dyn contracts::ObjectService>,
+    dataset: model::DatasetId,
+    key: &str,
+    length: u64,
+) -> s3s::S3Result<TargetPlan> {
+    let Some(len) = usize::try_from(length)
+        .ok()
+        .filter(|&n| n > 0 && n as u64 <= config.limits.max_object_bytes)
+    else {
+        return Ok(TargetPlan::Stream);
+    };
+    if let Some(prep) = service
+        .clone()
+        .prepare_put(dataset, key, len)
+        .map_err(crate::object::storage_error)?
+    {
+        match prep {
+            contracts::puts::PutPreparation::Ingest(put) => {
+                return Ok(TargetPlan::Prepared {
+                    expected: len as u64,
+                    put,
+                });
+            }
+            contracts::puts::PutPreparation::Buffered(plan)
+                if len <= contracts::MAX_BUFFERED_PUT_BYTES =>
+            {
+                if !plan.matches(dataset, key, len) {
+                    return Err(crate::object::storage_error(model::Error::Corruption(
+                        "prepared PUT belongs to another request".into(),
+                    )));
+                }
+                if let Some(buf) = PutBuffer::with_capacity(len, PutMemory::Owner(plan)) {
+                    return Ok(TargetPlan::Buffered(buf));
+                }
+            }
+            contracts::puts::PutPreparation::Buffered(_) => {}
+        }
+    }
+    if let Some(buf) = reserve_buffered(config, len) {
+        return Ok(TargetPlan::Buffered(buf));
+    }
+    Ok(TargetPlan::Stream)
 }
 
 pub(crate) enum StagedReader {

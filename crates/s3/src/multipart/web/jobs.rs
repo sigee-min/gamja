@@ -146,7 +146,7 @@ impl Uploads {
         .await?;
         self.kick().await
     }
-    pub async fn kick(&self) -> S3Result<()> {
+    pub(super) async fn kick(&self) -> S3Result<()> {
         let g = self.gateway()?;
         if g.state.is_closing() || g.state.web_jobs.has_active() {
             return Ok(());

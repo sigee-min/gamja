@@ -148,7 +148,7 @@ pub fn current_request_scope<T: Any + Send + Sync + 'static>() -> Option<Arc<T>>
 }
 
 /// Run synchronous storage work with `scope` installed on the current thread (RAII panic-safe).
-pub fn with_request_scope_sync<R>(scope: Option<RequestScope>, f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_request_scope_sync<R>(scope: Option<RequestScope>, f: impl FnOnce() -> R) -> R {
     if scope.is_none() && SYNC_SCOPE.with(|slot| slot.borrow().is_none()) {
         return f();
     }
@@ -181,12 +181,15 @@ pub(crate) fn capture_request_principal() -> Option<String> {
 }
 
 /// Run synchronous storage work with `principal` bound to [`contracts::shield`] (RAII panic-safe).
-pub fn with_request_principal_sync<R>(principal: Option<&str>, f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_request_principal_sync<R>(principal: Option<&str>, f: impl FnOnce() -> R) -> R {
     contracts::shield::with_optional_caller_principal(principal, f)
 }
 
 /// Run an async S3 request future with `scope` and a per-request verified-principal slot installed.
-pub async fn with_request_scope_async<F: Future>(scope: Option<RequestScope>, f: F) -> F::Output {
+pub(super) async fn with_request_scope_async<F: Future>(
+    scope: Option<RequestScope>,
+    f: F,
+) -> F::Output {
     ASYNC_CONTEXT
         .scope(
             AsyncRequestContext {

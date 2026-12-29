@@ -12,10 +12,10 @@ use s3s::S3Result;
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
-pub const SSE_ALGORITHM_KMS: &str = "aws:kms";
-pub const HEADER_SSE: &str = "x-amz-server-side-encryption";
-pub const HEADER_SSE_KEY_ID: &str = "x-amz-server-side-encryption-aws-kms-key-id";
-pub const HEADER_SSE_CONTEXT: &str = "x-amz-server-side-encryption-context";
+pub(crate) const SSE_ALGORITHM_KMS: &str = "aws:kms";
+const HEADER_SSE: &str = "x-amz-server-side-encryption";
+const HEADER_SSE_KEY_ID: &str = "x-amz-server-side-encryption-aws-kms-key-id";
+const HEADER_SSE_CONTEXT: &str = "x-amz-server-side-encryption-context";
 
 /// Generated 256-bit data encryption key returned by [`SseKmsPort::generate_data_key`].
 #[derive(Clone, Debug)]
@@ -111,11 +111,11 @@ pub(crate) fn validate_stored_sse_kms(meta: &SseKmsMetadata) -> S3Result<()> {
 }
 
 /// Fixed plaintext chunk size for streaming authenticated SSE-KMS encryption (64 KiB).
-pub const SSE_KMS_CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const SSE_KMS_CHUNK_BYTES: usize = 64 * 1024;
 /// AES-256-GCM authentication tag size appended to every encrypted chunk.
-pub const SSE_KMS_TAG_BYTES: usize = 16;
+pub(crate) const SSE_KMS_TAG_BYTES: usize = 16;
 /// Maximum ciphertext chunk size (`SSE_KMS_CHUNK_BYTES + SSE_KMS_TAG_BYTES`).
-pub const SSE_KMS_CIPHER_CHUNK_BYTES: usize = SSE_KMS_CHUNK_BYTES + SSE_KMS_TAG_BYTES;
+pub(crate) const SSE_KMS_CIPHER_CHUNK_BYTES: usize = SSE_KMS_CHUNK_BYTES + SSE_KMS_TAG_BYTES;
 
 pub(crate) fn chunk_count(plaintext_len: u64) -> u64 {
     if plaintext_len == 0 {

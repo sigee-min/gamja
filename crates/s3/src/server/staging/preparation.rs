@@ -41,7 +41,7 @@ impl Preparation {
         };
         if let Some(charge) = charge {
             let (sender, mut receiver) = mpsc::channel::<Bytes>(1);
-            let request = crate::server::hold_request();
+            let request = crate::server::request_trace();
             let result = tokio::spawn(async move {
                 // The task retains the charge even if the HTTP body is canceled.
                 let _charge = charge;

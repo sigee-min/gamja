@@ -22,7 +22,5 @@ pub use contracts::stream_admission::{PlaneAdmissionHook, PlaneThrottleError};
 pub use kms::{GeneratedDataKey, SseKmsPort};
 pub use server::{
     BranchResolver, Config, Gateway, HttpMiddleware, MemoryReserve, MiddlewareDecision,
-    MiddlewareError, PersistentState, RequestMeta, RequestScope, S3AdmissionConfig, S3LimitsConfig,
-    S3MultipartConfig, S3SecurityConfig, current_request_scope, with_request_scope_async,
-    with_request_scope_sync,
+    MiddlewareError, PersistentState, RequestMeta, RequestScope, current_request_scope,
 };

@@ -9,13 +9,10 @@ mod router;
 pub(crate) mod staging;
 pub(crate) mod util;
 
-pub use config::{
-    BranchResolver, Config, MemoryReserve, PersistentState, PutMemoryReserve, S3AdmissionConfig,
-    S3LimitsConfig, S3MultipartConfig, S3SecurityConfig,
-};
+pub use config::{BranchResolver, Config, MemoryReserve, PersistentState};
 pub use middleware::{
     HttpMiddleware, MiddlewareDecision, MiddlewareError, RequestMeta, RequestScope,
-    current_request_scope, with_request_scope_async, with_request_scope_sync,
+    current_request_scope,
 };
 
 use std::{
@@ -40,9 +37,9 @@ use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, Semaphore};
 pub(crate) use http::{ClientTransportMeta, static_xml_error};
 pub(crate) use middleware::{
     bind_request_identity, capture_request_principal, capture_request_scope,
-    with_request_principal_sync,
+    with_request_principal_sync, with_request_scope_sync,
 };
-pub(crate) use request::{hold as hold_request, trace as request_trace};
+pub(crate) use request::trace as request_trace;
 pub(crate) use staging::{Quota, StagedBody};
 pub(crate) use util::{internal, random_id, safe_id};
 
@@ -60,9 +57,8 @@ pub(super) async fn with_publication_kind<F: std::future::Future>(
 pub(crate) fn storage_task<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
-    let request = hold_request();
+    let trace = request_trace();
     let upload = request::UPLOAD.try_with(Clone::clone).ok();
-    let trace = request.as_ref().and_then(|io| io.trace.clone());
     let scope = middleware::capture_request_scope();
     let principal = middleware::capture_request_principal();
     let kind = contracts::s3_events::publication_kind()
@@ -71,7 +67,6 @@ pub(crate) fn storage_task<T: Send + 'static>(
     let queue = trace.as_ref().map(|trace| trace.span(Stage::StorageQueue));
     tokio::task::spawn_blocking(move || {
         drop(queue);
-        let _request = request;
         if let Some(trace) = &trace {
             trace.mark(Stage::WorkerStart);
         }
@@ -274,14 +269,12 @@ impl Gateway {
         let queue = trace.as_ref().map(|trace| trace.span(Stage::StorageQueue));
         let permit = self.acquire_worker(false).await?;
         drop(queue);
-        let slot = request::storage_slot().await?;
         let control = request::upload_control(self.state.config.limits.request_timeout);
         let cancel = control.cancel_on_drop();
         let result = request::UPLOAD
             .scope(control, async {
                 storage_task(move || {
                     let _permit = permit;
-                    let _slot = slot;
                     work()
                 })
                 .await

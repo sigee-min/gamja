@@ -13,7 +13,6 @@ pub(crate) use wire::extract_etag;
 
 use crate::{Gateway, authentication::authorize};
 use async_trait::async_trait;
-use contracts::events::{TraceCloudEvent, TraceEventData, TraceEventType};
 use contracts::notification::Document;
 use model::Result;
 use s3s::{S3Request, S3Response, S3Result, dto::*};
@@ -272,51 +271,5 @@ pub(crate) async fn emit_object_event(
         let _ = sink
             .dispatch_event(rule.queue_arn, bucket.to_owned(), body)
             .await;
-    }
-}
-
-/// Trace metadata prepared for a queued S3 notification.
-pub struct S3DispatchTrace(TraceEventData);
-
-impl S3DispatchTrace {
-    pub fn new(
-        owner_namespace: &str,
-        bucket: &str,
-        s3_event_name: &str,
-        function_arn: &str,
-        request_id: &str,
-        payload_digest: String,
-    ) -> Option<Self> {
-        let arn = contracts::authz::parse_arn(function_arn).ok()?;
-        let function_name = arn.resource.strip_prefix("function:")?.split(':').next()?;
-        if function_name.is_empty() {
-            return None;
-        }
-        let mut data = TraceEventData::for_function(
-            owner_namespace,
-            owner_namespace,
-            function_name,
-            TraceEventType::S3EventDispatched.default_status(),
-        );
-        data.function_arn = Some(arn.to_gamja_arn());
-        data.region = Some(arn.region);
-        data.bucket = Some(bucket.to_owned());
-        data.s3_event_name = Some(s3_event_name.to_owned());
-        if !request_id.is_empty() {
-            data.invocation_id = Some(request_id.to_owned());
-        }
-        data.payload_digest = Some(payload_digest);
-        Some(Self(data))
-    }
-
-    /// Stamp the event when the Function gateway accepts the dispatch.
-    pub fn accepted(self) -> TraceCloudEvent {
-        let subject = format!("{}/function/{}", self.0.namespace, self.0.function_name);
-        TraceCloudEvent::new(
-            "/gamja/s3/events",
-            TraceEventType::S3EventDispatched,
-            subject,
-            self.0,
-        )
     }
 }

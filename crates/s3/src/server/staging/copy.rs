@@ -2,13 +2,13 @@
 
 use std::{io::Write, sync::Arc};
 
-use contracts::{ObjectService, object_meta::ObjectMeta, puts::PutPreparation};
+use contracts::{ObjectService, object_meta::ObjectMeta};
 use md5::{Digest as _, Md5};
 use model::{DatasetId, ObjectCondition, ObjectInfo};
 use s3s::S3Result;
 use sha2::Sha256;
 
-use super::{PutBuffer, PutMemory, StagedBacking, StagedBody, reserve_buffered};
+use super::{StagedBacking, StagedBody, TargetPlan, plan_target};
 use crate::{
     Gateway,
     object::{encode_meta, now, storage_error},
@@ -90,52 +90,25 @@ impl Write for IngestWriter<'_> {
     }
 }
 
-enum TargetPlan {
-    Prepared(Box<dyn contracts::puts::PreparingPut>),
-    Buffered(PutBuffer),
-    Stream,
-}
-
-fn plan_target(
-    state: &crate::server::State,
-    service: &Arc<dyn ObjectService>,
-    dataset: DatasetId,
-    key: &str,
+fn read_range_hashed<W: Write>(
+    storage: &dyn ObjectService,
+    object: &ObjectInfo,
+    offset: u64,
     length: u64,
-    allow_native: bool,
-) -> S3Result<TargetPlan> {
-    let Some(len_usize) = usize::try_from(length)
-        .ok()
-        .filter(|&n| n > 0 && n as u64 <= state.config.limits.max_object_bytes)
-    else {
-        return Ok(TargetPlan::Stream);
-    };
-    if let Some(prep) = service
-        .clone()
-        .prepare_put(dataset, key, len_usize)
-        .map_err(storage_error)?
-    {
-        match prep {
-            PutPreparation::Ingest(put) => return Ok(TargetPlan::Prepared(put)),
-            PutPreparation::Buffered(plan) if len_usize <= contracts::MAX_BUFFERED_PUT_BYTES => {
-                if !plan.matches(dataset, key, len_usize) {
-                    return Err(storage_error(model::Error::Corruption(
-                        "prepared PUT belongs to another request".into(),
-                    )));
-                }
-                if let Some(buf) = PutBuffer::with_capacity(len_usize, PutMemory::Owner(plan)) {
-                    return Ok(TargetPlan::Buffered(buf));
-                }
-            }
-            PutPreparation::Buffered(_) => {}
-        }
+    target: &mut W,
+    map_err: fn(model::Error) -> s3s::S3Error,
+) -> S3Result<([u8; 16], [u8; 32], u32)> {
+    let mut writer = HashingLimitedWriter::new(target, length);
+    storage
+        .get_range(object, offset, length, &mut writer)
+        .map_err(map_err)?;
+    if writer.remaining != 0 {
+        return Err(s3s::s3_error!(
+            InternalError,
+            "Storage returned truncated data"
+        ));
     }
-    if len_usize <= contracts::MAX_BUFFERED_PUT_BYTES
-        && let Some(buf) = reserve_buffered(&state.config, len_usize, allow_native)
-    {
-        return Ok(TargetPlan::Buffered(buf));
-    }
-    Ok(TargetPlan::Stream)
+    Ok(writer.finish_hashes())
 }
 
 impl Gateway {
@@ -166,8 +139,8 @@ impl Gateway {
         }
 
         let parts = &self.state.config.multipart.persistent_state.parts;
-        match plan_target(&self.state, parts, dataset, &part_key, length, false)? {
-            TargetPlan::Prepared(mut put) => {
+        match plan_target(&self.state.config, parts, dataset, &part_key, length)? {
+            TargetPlan::Prepared { mut put, .. } => {
                 let state = self.state.clone();
                 let (put, hashes) = self
                     .blocking(move || {
@@ -176,18 +149,14 @@ impl Gateway {
                             remaining: length,
                             control: contracts::upload::UploadControl::current(),
                         };
-                        let mut writer = HashingLimitedWriter::new(&mut ingest, length);
-                        state
-                            .storage
-                            .get_range(&object, offset, length, &mut writer)
-                            .map_err(upload_error)?;
-                        if writer.remaining != 0 {
-                            return Err(s3s::s3_error!(
-                                InternalError,
-                                "Storage returned truncated data"
-                            ));
-                        }
-                        let hashes = writer.finish_hashes();
+                        let hashes = read_range_hashed(
+                            state.storage.as_ref(),
+                            &object,
+                            offset,
+                            length,
+                            &mut ingest,
+                            upload_error,
+                        )?;
                         Ok((put, hashes))
                     })
                     .await?;
@@ -199,18 +168,14 @@ impl Gateway {
                 let state = self.state.clone();
                 let (buffer, hashes) = self
                     .blocking(move || {
-                        let mut writer = HashingLimitedWriter::new(&mut buffer.data, length);
-                        state
-                            .storage
-                            .get_range(&object, offset, length, &mut writer)
-                            .map_err(storage_error)?;
-                        if writer.remaining != 0 {
-                            return Err(s3s::s3_error!(
-                                InternalError,
-                                "Storage returned truncated data"
-                            ));
-                        }
-                        let hashes = writer.finish_hashes();
+                        let hashes = read_range_hashed(
+                            state.storage.as_ref(),
+                            &object,
+                            offset,
+                            length,
+                            &mut buffer.data,
+                            storage_error,
+                        )?;
                         Ok((buffer, hashes))
                     })
                     .await?;
@@ -273,14 +238,13 @@ impl Gateway {
         }
 
         match plan_target(
-            &self.state,
+            &self.state.config,
             &self.state.storage,
             destination,
             &target_key,
             length,
-            true,
         )? {
-            TargetPlan::Prepared(mut put) => {
+            TargetPlan::Prepared { mut put, .. } => {
                 let state = self.state.clone();
                 let put = self
                     .blocking(move || {
@@ -305,7 +269,7 @@ impl Gateway {
                 let verified = contracts::puts::VerifiedPut {
                     condition: expected,
                     metadata: encoded_meta,
-                    hold: Box::new(crate::server::hold_request()),
+                    hold: Box::new(crate::server::request_trace()),
                 };
                 put.publish(verified, self).await.map_err(storage_error)?;
                 Ok(modified)
@@ -313,17 +277,14 @@ impl Gateway {
             TargetPlan::Buffered(mut buffer) => {
                 let state = self.state.clone();
                 self.blocking(move || {
-                    let mut writer = HashingLimitedWriter::new(&mut buffer.data, length);
-                    state
-                        .storage
-                        .get_range(&source, 0, length, &mut writer)
-                        .map_err(storage_error)?;
-                    if writer.remaining != 0 {
-                        return Err(s3s::s3_error!(
-                            InternalError,
-                            "Storage returned truncated data"
-                        ));
-                    }
+                    let _ = read_range_hashed(
+                        state.storage.as_ref(),
+                        &source,
+                        0,
+                        length,
+                        &mut buffer.data,
+                        storage_error,
+                    )?;
                     buffer
                         .publish(
                             state.storage.as_ref(),

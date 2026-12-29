@@ -298,7 +298,7 @@ impl Gateway {
             let input = contracts::puts::VerifiedPut {
                 condition: expected,
                 metadata: encode_meta(&metadata)?,
-                hold: Box::new((staged, crate::server::hold_request())),
+                hold: Box::new((staged, crate::server::request_trace())),
             };
             return session
                 .publish(input, self)
