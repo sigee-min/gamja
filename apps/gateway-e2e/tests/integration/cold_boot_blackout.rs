@@ -1,56 +1,34 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::{
-    cluster::{free_port, prepare, sign_and_write_leaf},
+    cluster::{prepare, sign_and_write_leaf, sign_leaf_bytes},
+    common::auth_helpers::parse_sts_xml_credentials,
     enrolled::enrolled_pair,
+    stack_support::{id_vault_cluster_cfg, wait_until},
 };
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::controller::PeerRole;
 use gamja_controller::ControllerNode;
-use gamja_id::{
-    IdVaultNode, NodePhase,
-    config::{BootstrapSettings, IdVaultAppConfig},
-};
+use gamja_id::{IdVaultNode, NodePhase, config::IdVaultAppConfig};
+use gateway_kit::http::test_support::cluster_peer_http_client;
 use model::{
     Result,
-    time::{format_rfc3339_utc, now_secs},
+    time::{format_amz_date, now_secs},
 };
-use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop};
+use pki::CaAuthority;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    path::Path,
-    time::{Duration, Instant},
-};
-use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest, Method, TlsMode};
+use std::{net::Ipv4Addr, path::Path, time::Duration};
+use transport::http_client::{HttpClient, HttpRequest, Method};
 
 fn edge_client(ca: &CaAuthority, serial: u64) -> Result<HttpClient> {
-    let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
-    let leaf = ca.sign_leaf(&LeafCertSpec {
-        serial,
-        role: PeerRole::Edge,
-        node_id: "edge-data-itest",
-        dns_names: &[],
-        ip_addrs: &[],
-        pubkey_sec1: &kp.pubkey_sec1,
-        ttl_secs: LEAF_CERT_TTL_SECS,
-        now_unix_secs: now_secs(),
-    })?;
-    let cfg = pki::tls::client_http_mtls_config(
-        leaf.cert_pem.as_bytes(),
-        kp.key_pem.as_bytes(),
+    let (cert, key) = sign_leaf_bytes(ca, serial, PeerRole::Edge, "edge-data-itest")?;
+    Ok(cluster_peer_http_client(
+        &cert,
+        &key,
         ca.cert_pem().as_bytes(),
-    )?;
-    let mut cfg = (*cfg).clone();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    HttpClient::new(HttpClientConfig {
-        https_only: false,
-        tls: TlsMode::Custom(std::sync::Arc::new(cfg)),
-        ..HttpClientConfig::default()
-    })
-    .map_err(|e| model::Error::backend_message(e.to_string()))
+    ))
 }
 
 async fn http_call(
@@ -93,40 +71,6 @@ async fn post_json(
     .await
 }
 
-fn make_id_cfg(
-    ctrl_seed: String,
-    id_pki: std::path::PathBuf,
-    node_id: &str,
-    auto_unseal_key: Option<String>,
-    shamir: (u8, u8),
-    admin_token: &str,
-) -> (SocketAddr, IdVaultAppConfig) {
-    let bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("b");
-    let metrics_bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("mb");
-    let cfg = IdVaultAppConfig {
-        base: gateway_kit::BaseConfig {
-            metrics_bind: Some(metrics_bind),
-            bootstrap: Some(BootstrapSettings {
-                controller_seeds: vec![ctrl_seed],
-                pki_dir: Some(id_pki),
-                node_id: Some(node_id.to_owned()),
-                ..BootstrapSettings::default()
-            }),
-            ..gateway_kit::BaseConfig::with_bind(bind)
-        },
-        issuer: format!("https://localhost:{}", bind.port()),
-        region: "us-east-1".to_owned(),
-        auto_unseal_key,
-        auto_unseal_key_file: None,
-        shamir_threshold: shamir.0,
-        shamir_shares: shamir.1,
-        admin_token: Some(admin_token.to_owned()),
-        allow_loopback_webhooks: true,
-        ..IdVaultAppConfig::default()
-    };
-    (bind, cfg)
-}
-
 /// The normal Service only publishes endpoints whose readiness probe succeeds.
 /// Check both probes (and liveness) against each real replica, not a simulated seal flag.
 async fn assert_replica_probes(client: &HttpClient, node: &IdVaultNode, ready: u16) -> Result<()> {
@@ -167,13 +111,13 @@ async fn verify_resealed_replica_is_excluded(
     replica_cfg.base.bind = (Ipv4Addr::LOCALHOST, 0).into();
     replica_cfg.base.metrics_bind = Some((Ipv4Addr::LOCALHOST, 0).into());
     let replica = IdVaultNode::start(replica_cfg).await?;
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while replica.phase() != NodePhase::Ready {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("second auto-unseal replica must converge");
+    wait_until(
+        Duration::from_secs(20),
+        Duration::from_millis(100),
+        "second auto-unseal replica must converge",
+        async || replica.phase() == NodePhase::Ready,
+    )
+    .await;
     assert_replica_probes(client, primary, 200).await?;
     assert_replica_probes(client, &replica, 200).await?;
 
@@ -220,13 +164,6 @@ async fn verify_resealed_replica_is_excluded(
     replica.shutdown().await
 }
 
-fn amz_date_now() -> String {
-    format_rfc3339_utc(now_secs())
-        .chars()
-        .filter(|c| *c != '-' && *c != ':')
-        .collect()
-}
-
 #[tokio::test]
 async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -236,13 +173,15 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
     let client = edge_client(&ca, 102)?;
 
     // Step 1: Start `gamja-id` FIRST (total control/agent blackout!)
-    let (id_bind, id_cfg) = make_id_cfg(
+    let (id_bind, id_cfg) = id_vault_cluster_cfg(
         ctrl_seed.clone(),
         id_pki,
         "id-vault-1",
+        "us-east-1",
+        None,
         Some("11".repeat(32)),
-        (1, 1),
-        "adm-blackout-tok",
+        Some((1, 1)),
+        Some("adm-blackout-tok"),
     );
     let id_node = IdVaultNode::start(id_cfg.clone()).await?;
     let id_base = format!("https://localhost:{}", id_node.http_addr().port());
@@ -267,20 +206,18 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
 
     // Step 3: Start `gamja-agent` THIRD (cluster converges -> id-vault Ready!)
     let agents = enrolled_pair(dir.path(), &ca, &ctrl_seed, &ctrl_node)?;
-    let dl = Instant::now() + Duration::from_secs(20);
-    let mut converged = false;
-    while Instant::now() < dl {
-        if get_status(&client, &format!("{id_base}/readyz")).await? == 200 {
-            converged = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        converged,
-        "gamja-id failed to converge; phase={:?}",
-        id_node.phase()
-    );
+    wait_until(
+        Duration::from_secs(20),
+        Duration::from_millis(100),
+        "gamja-id failed to converge",
+        async || {
+            get_status(&client, &format!("{id_base}/readyz"))
+                .await
+                .unwrap()
+                == 200
+        },
+    )
+    .await;
     assert_eq!(id_node.phase(), NodePhase::Ready);
     assert_eq!(
         get_status(&client, &format!("{metrics_base}/readyz")).await?,
@@ -371,29 +308,18 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
     )
     .await?;
     assert_eq!(sts_st, 200);
-    let el = xmltree::Element::parse(sts_b.as_slice()).expect("xml");
-    let creds = el
-        .get_child("AssumeRoleWithWebIdentityResult")
-        .and_then(|r| r.get_child("Credentials"))
-        .expect("creds");
-    let field = |name: &str| {
-        creds
-            .get_child(name)
-            .and_then(|e| e.get_text())
-            .expect(name)
-            .into_owned()
-    };
+    let creds = parse_sts_xml_credentials(sts_b.as_slice());
     let (ak, sk, st) = (
-        field("AccessKeyId"),
-        field("SecretAccessKey"),
-        field("SessionToken"),
+        creds.access_key_id,
+        creds.secret_access_key.expose_secret().to_owned(),
+        creds.session_token.unwrap().expose_secret().to_owned(),
     );
     assert!(
         auth::sts::is_sts_access_key(&ak),
         "expected 20-char ASIA key, got {ak}"
     );
 
-    let (date, host_val) = (amz_date_now(), id_bind.to_string());
+    let (date, host_val) = (format_amz_date(now_secs()), id_bind.to_string());
     let signed_aws = async |service: &str, target: &str, body: Value| -> Result<(u16, Vec<u8>)> {
         let bytes = serde_json::to_vec(&body).expect("body");
         let auth = sign_v4(
@@ -494,19 +420,24 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
     let ctrl_node = ControllerNode::start(ctrl_cfg)?;
     let agents = enrolled_pair(dir.path(), &ca, &ctrl_seed, &ctrl_node)?;
 
-    let (_, cfg) = make_id_cfg(
+    let (_, cfg) = id_vault_cluster_cfg(
         ctrl_seed,
         id_pki,
         "id-vault-shamir",
+        "us-east-1",
         None,
-        (2, 3),
-        "shamir-admin-token",
+        None,
+        Some((2, 3)),
+        Some("shamir-admin-token"),
     );
     let node = IdVaultNode::start(cfg).await?;
-    let dl = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < dl && node.phase() == NodePhase::Bootstrapping {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until(
+        Duration::from_secs(20),
+        Duration::from_millis(100),
+        "gamja-id shamir bootstrap",
+        async || node.phase() != NodePhase::Bootstrapping,
+    )
+    .await;
     assert_eq!(node.phase(), NodePhase::Sealed);
 
     let client = edge_client(&ca, 202)?;

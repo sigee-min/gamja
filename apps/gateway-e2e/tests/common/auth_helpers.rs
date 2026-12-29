@@ -1,14 +1,24 @@
-//! Shared IAM/STS key minting and SigV4 connect-token presigning for gateway-e2e.
+//! Shared IAM/STS key minting, SigV4 helpers, lease binding, and XML parsing for gateway-e2e.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use auth::{
     Authority,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
-    sigv4::{SIGV4_ALGORITHM, derive_signing_key, sha256_hex},
+    sigv4::{SIGV4_ALGORITHM, derive_signing_key, sha256_hex, sign_request},
     static_key::CreateStaticKeyRequest,
     sts::assume::AssumeRoleRequest,
 };
-use model::{encoding::uri_encode, time::format_amz_date};
+use contracts::{
+    headers::STACK_MUTATION,
+    stack_rpc::{Lease, StackTarget, publication},
+};
+use model::{
+    Error,
+    encoding::uri_encode,
+    time::{format_amz_date, now_secs},
+};
+use std::net::SocketAddr;
+use transport::{http_client::HttpRequest, public_client::credentials::Credentials};
 
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -89,6 +99,20 @@ pub async fn mint_akia_key_root(
         created.access_key,
         created.secret_access_key.expose_secret().to_owned(),
     )
+}
+
+pub async fn mint_akia_creds_root(
+    authority: &Authority,
+    name: &str,
+    policy_json: &str,
+) -> Credentials {
+    let (ak, sk) = mint_akia_key_root(authority, name, policy_json).await;
+    Credentials {
+        access_key_id: ak,
+        secret_access_key: sk.into(),
+        session_token: None,
+        expires_at: None,
+    }
 }
 
 pub async fn mint_akia_key_in_ns(
@@ -182,6 +206,23 @@ pub async fn mint_asia_sts_creds_in_ns(
     )
 }
 
+pub async fn mint_sts_creds_in_ns(
+    authority: &Authority,
+    namespace: &str,
+    role_name: &str,
+    policy_json: &str,
+    session_name: &str,
+) -> Credentials {
+    let (ak, sk, tok) =
+        mint_asia_sts_creds_in_ns(authority, namespace, role_name, policy_json, session_name).await;
+    Credentials {
+        access_key_id: ak,
+        secret_access_key: sk.into(),
+        session_token: Some(tok.into()),
+        expires_at: None,
+    }
+}
+
 pub fn create_oidc_role_in_ns(
     authority: &Authority,
     namespace: &str,
@@ -269,4 +310,104 @@ pub fn presign_connect_token(
     let k_signing = derive_signing_key(secret_key, short_date, region, service);
     let sig = model::hex::encode(&model::crypto::hmac_sha256(&*k_signing, sts.as_bytes()));
     format!("{scheme_prefix}{host_port}/?{canonical_qs}&X-Amz-Signature={sig}")
+}
+
+pub async fn bind_public_lease(
+    authority: &Authority,
+    creds: &Credentials,
+    region: &str,
+    target: &StackTarget,
+    lease: &Lease,
+) -> model::Result<Lease> {
+    let session = authority
+        .signing_session(&creds.access_key_id)
+        .await?
+        .expect("signing session");
+    let principal = session.authz_principal().expect("authz principal");
+    let mut public_lease = lease.clone();
+    public_lease.token = publication::Publication {
+        session: publication::SigningSession::verified(&creds.access_key_id)?,
+        account: principal.namespace(),
+        arn: principal.arn(),
+        userid: principal.userid(),
+        region,
+        target,
+        destroy: false,
+    }
+    .issue(lease, &lease.token)?;
+    Ok(public_lease)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn signed_stack_http_request(
+    method: http::Method,
+    addr: SocketAddr,
+    path: &str,
+    region: &str,
+    origin: Option<&str>,
+    stack_header: &str,
+    body: bytes::Bytes,
+    creds: &Credentials,
+) -> model::Result<HttpRequest> {
+    let host = addr.to_string();
+    let mut signed = http::Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .header("host", &host)
+        .header(STACK_MUTATION, stack_header);
+    if let Some(origin) = origin {
+        signed = signed.header("origin", origin);
+    }
+    let mut signed = signed.body(body.clone()).unwrap();
+    sign_request(&mut signed, creds, region, "iam", now_secs())?;
+
+    let url = format!("https://{addr}{path}");
+    let mut req = match method {
+        http::Method::GET => HttpRequest::get(url),
+        http::Method::POST => HttpRequest::post(url),
+        other => panic!("unsupported method {other}"),
+    };
+    for (name, value) in signed.headers() {
+        let key = name.as_str();
+        if key.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        req = req
+            .header(key, value.to_str().unwrap())
+            .map_err(Error::backend)?;
+    }
+    req = req
+        .header("x-forwarded-proto", "https")
+        .map_err(Error::backend)?;
+    if !body.is_empty() {
+        req = req
+            .header("content-type", "application/json")
+            .map_err(Error::backend)?
+            .body(body.to_vec());
+    }
+    Ok(req)
+}
+
+pub fn xml_child_text(root: &xmltree::Element, path: &[&str]) -> String {
+    let mut cur = root;
+    for tag in path {
+        cur = cur
+            .get_child(*tag)
+            .unwrap_or_else(|| panic!("missing XML element <{tag}>"));
+    }
+    cur.get_text().expect("XML element text").into_owned()
+}
+
+pub fn parse_sts_xml_credentials(body: &[u8]) -> Credentials {
+    let xml = xmltree::Element::parse(body).expect("parse STS XML");
+    let creds = xml
+        .get_child("AssumeRoleWithWebIdentityResult")
+        .and_then(|r| r.get_child("Credentials"))
+        .expect("STS Credentials element");
+    Credentials {
+        access_key_id: xml_child_text(creds, &["AccessKeyId"]),
+        secret_access_key: xml_child_text(creds, &["SecretAccessKey"]).into(),
+        session_token: Some(xml_child_text(creds, &["SessionToken"]).into()),
+        expires_at: None,
+    }
 }

@@ -25,7 +25,6 @@ use pki::now_secs;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
-use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
 
 #[tokio::test]
 async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
@@ -2662,9 +2661,11 @@ async fn enrolled_agent_answers_first_catalog_write_and_saturating_sends() {
     })
     .unwrap();
     let (cert, key) =
-        ConsoleCluster::sign_leaf_bytes(&cluster.ca, 202, PeerRole::Agent, "rdb").unwrap();
-    let mtls = AgentPoolConfig::mtls(cluster.ca.cert_pem().as_bytes(), &cert, &key).unwrap();
-    let connect = |addr| AgentPool::direct(AgentEndpoint::direct(addr), mtls.clone()).unwrap();
+        crate::cluster::sign_leaf_bytes(&cluster.ca, 202, PeerRole::Agent, "rdb").unwrap();
+    let connect = |addr| {
+        crate::cluster::direct_agent_pool(addr, cluster.ca.cert_pem().as_bytes(), &cert, &key)
+            .unwrap()
+    };
     let pool = connect(cluster.agent.rpc_addr());
     let rdb = Arc::new(pool.rdb_client().unwrap());
     let sqs = pool.sqs_client().unwrap();

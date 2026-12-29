@@ -1,6 +1,10 @@
 //! Shared multi-pod `K >= 4` E2E harness for `gamja-gw-kvstore` (`:6379` TLS RESP2/RESP3 + `:9090` probes).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::{
+    cluster::{direct_agent_pool, tls_client_connector, write_cluster_leaf},
+    stack_support::open_id_vault_authority,
+};
 use auth::{Authority, test_support::MockOidcIdp};
 use bytes::BytesMut;
 use contracts::{
@@ -21,10 +25,7 @@ use kvstore::{
     },
 };
 use model::fs::atomic_write;
-use rustls::{
-    ClientConfig, RootCertStore,
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
-};
+use rustls::pki_types::ServerName;
 use serde_json::json;
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
 use tempfile::TempDir;
@@ -33,10 +34,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     task::{JoinHandle, JoinSet},
 };
-use tokio_rustls::TlsConnector;
-use transport::{
-    AgentEndpoint, AgentPool, AgentPoolConfig, BootstrapSettings, bootstrap::write_pki_files_atomic,
-};
+use transport::{AgentPool, BootstrapSettings};
 
 /// Local stand-in for the shared Edge TCP endpoint. It binds independently of
 /// either gateway pod, forwarding client TLS unchanged to the test TLS listener.
@@ -132,9 +130,8 @@ impl LiveKvStoreStack {
         let ca = ClusterTestPki::new();
         let ca_pem = ca.ca_pem().as_bytes().to_vec();
 
-        let (ac, ak) = ca.leaf_bytes(PeerRole::Agent, "agent-kv-k4");
         let agent_tls_dir = dir.path().join("agent-pki");
-        write_pki_files_atomic(&agent_tls_dir, &ca_pem, &ac, &ak).unwrap();
+        write_cluster_leaf(&ca, &agent_tls_dir, PeerRole::Agent, "agent-kv-k4").unwrap();
 
         let agent_toml = dir.path().join("agent.toml");
         let cfg_text = format!(
@@ -167,48 +164,35 @@ impl LiveKvStoreStack {
             .start()
             .await;
 
-        let (ic, ik) = ca.leaf_bytes(PeerRole::IdVault, "id-vault-kv");
-        let id_pool = AgentPool::direct(
-            AgentEndpoint::direct(rpc_addr),
-            AgentPoolConfig::mtls(&ca_pem, &ic, &ik).unwrap(),
-        )
-        .unwrap();
-        let mut id_auth_cfg = auth::OriginAuthFileSettings {
-            allow_insecure_loopback: true,
-            ..Default::default()
-        }
-        .to_auth_config()
-        .unwrap();
-        id_auth_cfg.providers.seed_workload_oidc_issuers =
-            vec![oidc.workload_issuer_config("kvstore-e2e-idp", &["gamja-kvstore"])];
-        if enable_admin {
-            id_auth_cfg.providers.bootstrap_admin_password =
-                Some("kvstore-test-admin-pw".to_owned().into());
-        }
-        let (id_authority, _) =
-            gateway_kit::open_gateway_authority(&id_pool, 120, |tables| async move {
-                Authority::new(tables, id_auth_cfg).await
+        let (id_pool, id_authority, _, _) =
+            open_id_vault_authority(rpc_addr, &ca, "id-vault-kv", |cfg| {
+                cfg.providers.seed_workload_oidc_issuers =
+                    vec![oidc.workload_issuer_config("kvstore-e2e-idp", &["gamja-kvstore"])];
+                if enable_admin {
+                    cfg.providers.bootstrap_admin_password =
+                        Some("kvstore-test-admin-pw".to_owned().into());
+                }
             })
-            .await
-            .unwrap();
+            .await;
 
         // Provision GatewayKvstore mTLS identity + ServerTls cert/key + Edge client cert.
-        let (gc, gk) = ca.leaf_bytes(PeerRole::GatewayKvstore, "gw-kvstore-a");
         let gw_tls_dir = dir.path().join("gw-kv-pki");
-        write_pki_files_atomic(&gw_tls_dir, &ca_pem, &gc, &gk).unwrap();
-        let gw_pool = AgentPool::direct(
-            AgentEndpoint::direct(rpc_addr),
-            AgentPoolConfig::mtls(&ca_pem, &gc, &gk).unwrap(),
-        )
-        .unwrap();
+        let (gc, gk) =
+            write_cluster_leaf(&ca, &gw_tls_dir, PeerRole::GatewayKvstore, "gw-kvstore-a").unwrap();
+        let gw_pool = direct_agent_pool(rpc_addr, &ca_pem, &gc, &gk).unwrap();
 
         let server_cert_path = dir.path().join("resp-server.crt");
         let server_key_path = dir.path().join("resp-server.key");
         atomic_write(&server_cert_path, &gc, None).unwrap();
         atomic_write(&server_key_path, &gk, None).unwrap();
 
-        let (cc, ck) = ca.leaf_bytes(PeerRole::Console, "console-kv-e2e");
-        write_pki_files_atomic(&dir.path().join("console-pki"), &ca_pem, &cc, &ck).unwrap();
+        write_cluster_leaf(
+            &ca,
+            &dir.path().join("console-pki"),
+            PeerRole::Console,
+            "console-kv-e2e",
+        )
+        .unwrap();
         let (edge_cert_pem, edge_key_pem) = ca.leaf_bytes(PeerRole::Edge, "gamja-edge-kv");
         let (wrong_role_cert_pem, wrong_role_key_pem) =
             ca.leaf_bytes(PeerRole::GatewayS3, "wrong-role");
@@ -460,20 +444,7 @@ pub struct RespTestClient<S> {
 
 impl RespTestClient<tokio_rustls::client::TlsStream<TcpStream>> {
     pub async fn connect_server_tls(addr: SocketAddr, ca_pem: &[u8]) -> Self {
-        let roots = root_store(ca_pem);
-        let cfg = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let tcp = TcpStream::connect(addr).await.unwrap();
-        let _ = tcp.set_nodelay(true);
-        let server_name = ServerName::try_from("localhost").unwrap();
-        let tls = TlsConnector::from(Arc::new(cfg))
-            .connect(server_name, tcp)
-            .await
-            .unwrap();
-        Self::new(tls)
+        Self::connect_tls(addr, ca_pem, None).await
     }
 
     pub async fn connect_edge_mtls(
@@ -482,21 +453,18 @@ impl RespTestClient<tokio_rustls::client::TlsStream<TcpStream>> {
         cert_pem: &[u8],
         key_pem: &[u8],
     ) -> Self {
-        let roots = root_store(ca_pem);
-        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .unwrap();
-        let key = PrivateKeyDer::from_pem_slice(key_pem).unwrap();
-        let cfg = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(certs, key)
-            .unwrap();
+        Self::connect_tls(addr, ca_pem, Some((cert_pem, key_pem))).await
+    }
+
+    async fn connect_tls(
+        addr: SocketAddr,
+        ca_pem: &[u8],
+        client_auth: Option<(&[u8], &[u8])>,
+    ) -> Self {
         let tcp = TcpStream::connect(addr).await.unwrap();
         let _ = tcp.set_nodelay(true);
         let server_name = ServerName::try_from("localhost").unwrap();
-        let tls = TlsConnector::from(Arc::new(cfg))
+        let tls = tls_client_connector(ca_pem, client_auth)
             .connect(server_name, tcp)
             .await
             .unwrap();
@@ -583,14 +551,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RespTestClient<S> {
         .await
         .unwrap_or(false)
     }
-}
-
-fn root_store(ca_pem: &[u8]) -> RootCertStore {
-    let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(ca_pem) {
-        roots.add(cert.unwrap()).unwrap();
-    }
-    roots
 }
 
 pub use crate::common::auth_helpers::{create_oidc_role_in_ns, mint_akia_key_in_ns};

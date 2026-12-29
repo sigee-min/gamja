@@ -579,14 +579,6 @@ async fn tenant_token(stack: &LiveKvStoreStack, ns: &str) -> String {
     })
 }
 
-async fn wait_until(what: &str, mut cond: impl AsyncFnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !cond().await {
-        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 fn is_resp_error(v: &RespValue) -> bool {
     matches!(v, RespValue::SimpleError(_) | RespValue::BulkError(_))
 }
@@ -621,9 +613,12 @@ async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
     assert!(
         is_resp_error(&c3.read_frame().await.unwrap()) && c3.wait_eof(Duration::from_secs(2)).await
     );
-    wait_until("closed session released", async || {
-        budget.used() == 2 * gamja_gateway::kvstore::PREAUTH_MIN_CONN_CHARGE
-    })
+    crate::stack_support::wait_until(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        "closed session released",
+        async || budget.used() == 2 * gamja_gateway::kvstore::PREAUTH_MIN_CONN_CHARGE,
+    )
     .await;
     assert_eq!(c1.cmd(&["AUTH", "u", &tok]).await, RespValue::ok());
     assert_eq!(
@@ -645,7 +640,13 @@ async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(closed, "pre-auth session must close at auth deadline");
-    wait_until("all pre-auth charges released", async || budget.used() == 0).await;
+    crate::stack_support::wait_until(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        "all pre-auth charges released",
+        async || budget.used() == 0,
+    )
+    .await;
     assert_eq!(c1.cmd(&["GET", "after-auth"]).await, RespValue::bulk("1"));
     stack.shutdown().await;
 }

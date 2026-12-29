@@ -919,17 +919,11 @@ async fn catalog_fixture() {
     use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
     const ADMIN: &str = "arn:gamja:secretsmanager:us-east-1:root:secret:admin";
     const ROLE: &str = "arn:gamja:secretsmanager:us-east-1:root:secret:app";
-    use model::time::Clock;
-    struct CatalogClock(AtomicU64);
-    impl Clock for CatalogClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
+    use model::time::{Clock, ManualClock};
 
     struct Vault {
         version: Arc<AtomicUsize>,
-        clock: Arc<CatalogClock>,
+        clock: Arc<ManualClock>,
         lookup_ms: AtomicU64,
     }
     impl SecretResolver for Vault {
@@ -942,7 +936,7 @@ async fn catalog_fixture() {
             assert_eq!(arn, ADMIN);
             // The challenge carries the evidence issued before this lookup.
             let elapsed = self.lookup_ms.swap(0, Ordering::SeqCst);
-            self.clock.0.fetch_add(elapsed, Ordering::SeqCst);
+            self.clock.advance_ms(elapsed);
             Box::pin(async {
                 Ok(ResolvedDbSecret {
                     username: "postgres".into(),
@@ -979,7 +973,7 @@ async fn catalog_fixture() {
             })
         }
     }
-    let clock = Arc::new(CatalogClock(AtomicU64::new(now_secs() * 1000 + 999)));
+    let clock = ManualClock::arc(now_secs() * 1000 + 999);
     let stack = LiveRdbStack::start_with_clock(None, 4, None, None, clock.clone()).await;
     let authority = stack.authority();
     let (ak, sk) = mint_akia_key(

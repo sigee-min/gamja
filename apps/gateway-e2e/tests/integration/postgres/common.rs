@@ -2,10 +2,12 @@
 //! plus pure-Rust PostgreSQL v3 (`pgwire`) and AWS `RDSDataService` SigV4 test clients.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use auth::{
-    Authority,
-    authz::{ActorAuthority, UpsertNamespaceInput},
+use crate::{
+    cluster::{direct_agent_pool, edge_http1_connector, tls_client_connector, write_cluster_leaf},
+    common::auth_helpers::ensure_namespace,
+    stack_support::{StopTask, open_id_vault_authority},
 };
+use auth::Authority;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::{BufMut, BytesMut};
 use contracts::{controller::PeerRole, sqs::SqsPort};
@@ -13,10 +15,7 @@ use gamja_agent::{AgentConfig, AgentNode};
 use gamja_gateway::rdb::{PgTlsMode, PgTlsSettings, RdbGatewayConfig, RdbGatewayNode};
 use gateway_kit::http::test_support::ClusterTestPki;
 use pki::now_secs;
-use rustls::{
-    ClientConfig, RootCertStore,
-    pki_types::{CertificateDer, ServerName, pem::PemObject},
-};
+use rustls::pki_types::ServerName;
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -25,10 +24,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
 };
-use tokio_rustls::TlsConnector;
-use transport::{
-    AgentEndpoint, AgentPool, AgentPoolConfig, BootstrapSettings, bootstrap::write_pki_files_atomic,
-};
+use transport::{AgentPool, BootstrapSettings};
 
 pub struct LiveRdbStack {
     pub _dir: TempDir,
@@ -45,14 +41,9 @@ pub struct LiveRdbStack {
     pub id_vault_cert_pem: Vec<u8>,
     pub id_vault_key_pem: Vec<u8>,
     gw_tls_dir: PathBuf,
-    vault: Option<FixtureVault>,
+    vault: Option<StopTask>,
     pg_iam_ak: String,
     pg_iam_sk: String,
-}
-
-struct FixtureVault {
-    stop: tokio::sync::watch::Sender<bool>,
-    task: tokio::task::JoinHandle<model::Result<()>>,
 }
 
 impl LiveRdbStack {
@@ -92,11 +83,12 @@ impl LiveRdbStack {
         // cluster mTLS listener gw-rdb dials as `PeerRole::GatewayRdb`.
         let sm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sm_port = sm_listener.local_addr().unwrap().port();
-        let mut stack = Self::start_with_shards_and_tuning(
+        let mut stack = Self::start_with_clock(
             Some(format!("https://localhost:{sm_port}")),
             shards,
             memory,
             gc,
+            Arc::new(model::time::SystemClock),
         )
         .await;
         let sm_slot = gateway_kit::http::ClusterTlsReloader::new()
@@ -148,39 +140,12 @@ impl LiveRdbStack {
             handler,
         ));
 
-        stack.vault = Some(FixtureVault {
-            stop: sm_stop,
-            task,
-        });
+        stack.vault = Some(StopTask::new(sm_stop, task));
         stack
     }
 
     pub async fn start() -> Self {
-        Self::start_with_id_vault(None).await
-    }
-
-    pub async fn start_with_id_vault(id_vault_url: Option<String>) -> Self {
-        Self::start_with_shards(id_vault_url, 1).await
-    }
-
-    pub async fn start_with_shards(id_vault_url: Option<String>, shard_count: usize) -> Self {
-        Self::start_with_shards_and_tuning(id_vault_url, shard_count, None, None).await
-    }
-
-    pub async fn start_with_shards_and_tuning(
-        id_vault_url: Option<String>,
-        shard_count: usize,
-        memory_bytes: Option<usize>,
-        gc_interval_secs: Option<u64>,
-    ) -> Self {
-        Self::start_with_clock(
-            id_vault_url,
-            shard_count,
-            memory_bytes,
-            gc_interval_secs,
-            Arc::new(model::time::SystemClock),
-        )
-        .await
+        Self::start_with_clock(None, 1, None, None, Arc::new(model::time::SystemClock)).await
     }
 
     pub async fn start_with_clock(
@@ -196,9 +161,8 @@ impl LiveRdbStack {
         let ca = ClusterTestPki::new();
         let ca_pem = ca.ca_pem().as_bytes().to_vec();
 
-        let (ac, ak) = ca.leaf_bytes(PeerRole::Agent, "agent-rdb-e2e");
         let agent_tls_dir = dir.path().join("agent-pki");
-        write_pki_files_atomic(&agent_tls_dir, &ca_pem, &ac, &ak).unwrap();
+        write_cluster_leaf(&ca, &agent_tls_dir, PeerRole::Agent, "agent-rdb-e2e").unwrap();
 
         let agent_cfg = AgentConfig::from_env_with(|k| match k {
             "GAMJA_NODE_ID" => Some("agent-rdb-e2e".into()),
@@ -220,12 +184,16 @@ impl LiveRdbStack {
         assert_eq!(agent.microstore_router().shards().len(), shard_count);
         let rpc_addr = agent.rpc_addr();
 
-        let (gc, gk) = ca.leaf_bytes(PeerRole::GatewayRdb, "gw-rdb-e2e");
         let gw_tls_dir = dir.path().join("gw-rdb-pki");
-        write_pki_files_atomic(&gw_tls_dir, &ca_pem, &gc, &gk).unwrap();
+        write_cluster_leaf(&ca, &gw_tls_dir, PeerRole::GatewayRdb, "gw-rdb-e2e").unwrap();
 
-        let (cc, ck) = ca.leaf_bytes(PeerRole::Console, "console-rdb-e2e");
-        write_pki_files_atomic(&dir.path().join("console-pki"), &ca_pem, &cc, &ck).unwrap();
+        let (cc, ck) = write_cluster_leaf(
+            &ca,
+            &dir.path().join("console-pki"),
+            PeerRole::Console,
+            "console-rdb-e2e",
+        )
+        .unwrap();
 
         let (edge_cert_pem, edge_key_pem) = ca.leaf_bytes(PeerRole::Edge, "gamja-edge-e2e");
         let mut gw_cfg = RdbGatewayConfig {
@@ -247,42 +215,19 @@ impl LiveRdbStack {
         });
         gw_cfg.auth.allow_insecure_loopback = true;
         let (sc, sk) = ca.leaf_bytes(PeerRole::GatewaySqs, "gw-sqs-e2e");
-        let sqs_pool = AgentPool::direct(
-            AgentEndpoint::direct(rpc_addr),
-            AgentPoolConfig::mtls(&ca_pem, &sc, &sk).unwrap(),
-        )
-        .unwrap();
+        let sqs_pool = direct_agent_pool(rpc_addr, &ca_pem, &sc, &sk).unwrap();
 
-        let (ic, ik) = ca.leaf_bytes(PeerRole::IdVault, "id-vault-e2e");
-        let id_pool = AgentPool::direct(
-            AgentEndpoint::direct(rpc_addr),
-            AgentPoolConfig::mtls(&ca_pem, &ic, &ik).unwrap(),
-        )
-        .unwrap();
-        let id_auth_cfg = auth::OriginAuthFileSettings {
-            allow_insecure_loopback: true,
-            ..Default::default()
-        }
-        .to_auth_config()
-        .unwrap();
-        let (id_authority, _) =
-            gateway_kit::open_gateway_authority(&id_pool, 120, |tables| async move {
-                Authority::new(tables, id_auth_cfg).await
-            })
-            .await
-            .unwrap();
+        let (id_pool, id_authority, ic, ik) = Box::pin(open_id_vault_authority(
+            rpc_addr,
+            &ca,
+            "id-vault-e2e",
+            |_| {},
+        ))
+        .await;
         // The gateway opens its `Authority` read-only, so the credential authority (id-vault)
         // must have initialized the auth state first.
         let gw = RdbGatewayNode::start(gw_cfg).await.unwrap();
-        let _ = id_authority.authz_store().upsert_namespace(
-            &ActorAuthority::root(),
-            UpsertNamespaceInput {
-                namespace: "root".into(),
-                display_name: None,
-                description: None,
-                boundary_policy_json: None,
-            },
-        );
+        ensure_namespace(&id_authority, "root");
 
         let pg_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"rds-db:connect","Resource":"arn:aws:rds-db:us-east-1:root:dbuser:default/postgres"}]}"#;
         let (pg_iam_ak, pg_iam_sk) =
@@ -292,11 +237,7 @@ impl LiveRdbStack {
             _dir: dir,
             agent,
             gw,
-            console_pool: AgentPool::direct(
-                AgentEndpoint::direct(rpc_addr),
-                AgentPoolConfig::mtls(&ca_pem, &cc, &ck).unwrap(),
-            )
-            .unwrap(),
+            console_pool: direct_agent_pool(rpc_addr, &ca_pem, &cc, &ck).unwrap(),
             sqs_pool,
             id_pool,
             id_authority,
@@ -373,8 +314,7 @@ impl LiveRdbStack {
             .unwrap();
         self.gw.shutdown().await.unwrap();
         if let Some(vault) = self.vault {
-            vault.stop.send(true).unwrap();
-            vault.task.await.unwrap().unwrap();
+            vault.shutdown().await.unwrap();
         }
         drop(self.console_pool);
         drop(self.id_pool);
@@ -478,26 +418,7 @@ impl PgTestClient<tokio_rustls::client::TlsStream<TcpStream>> {
         tcp.read_exact(&mut reply).await?;
         assert_eq!(reply[0], b'S', "expected server to accept SSLRequest");
 
-        let mut roots = RootCertStore::empty();
-        for cert in CertificateDer::pem_slice_iter(ca_pem) {
-            roots.add(cert.unwrap()).unwrap();
-        }
-        let builder = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots);
-        let cfg = match client_auth {
-            Some((cert_pem, key_pem)) => {
-                let client_certs = pki::tls::parse_cert_chain(cert_pem).unwrap();
-                let client_key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem).unwrap();
-                builder
-                    .with_client_auth_cert(client_certs, client_key)
-                    .unwrap()
-            }
-            None => builder.with_no_client_auth(),
-        };
-        let connector = TlsConnector::from(Arc::new(cfg));
-        connector
+        tls_client_connector(ca_pem, client_auth)
             .connect(ServerName::try_from("localhost").unwrap(), tcp)
             .await
     }
@@ -925,16 +846,9 @@ pub async fn live_data_request(
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("Connection: close\r\n\r\n");
-    let material = pki::tls::ClusterPeerMaterial::from_pem(
-        &stack.edge_cert_pem,
-        &stack.edge_key_pem,
-        &stack.ca_pem,
-    )
-    .unwrap();
-    let mut cfg = (*material.client_config().unwrap()).clone();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let mut stream = TlsConnector::from(Arc::new(cfg))
+    let mut stream = edge_http1_connector(&stack.edge_cert_pem, &stack.edge_key_pem, &stack.ca_pem)
+        .unwrap()
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
         .unwrap();

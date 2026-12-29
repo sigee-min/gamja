@@ -1,20 +1,20 @@
-//! Shared signed-stack gateway fixture primitives reused across `data_gateways` and `stack_triggers`.
-#![allow(dead_code)]
+//! Shared signed-stack, gateway bootstrap, IdVault config, polling, and server-task primitives.
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
-use super::cluster::LeafIssuer;
-use auth::authz::{ActorAuthority, UpsertRoleInput};
+use super::cluster::{LeafIssuer, direct_agent_pool, free_port};
 use contracts::{
     controller::PeerRole,
     table::{
-        PlatformTableClient,
+        EnsurePlatformTableSpec, PlatformTableClient,
         platform_specs::{
             auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec,
             shield_quarantine_spec,
         },
     },
 };
+use gamja_id::config::{BootstrapSettings as IdBootstrapSettings, IdVaultAppConfig};
+use gateway_kit::http::test_support::ClusterTestPki;
 use model::time::Clock;
-use serde_json::json;
 use stack::{
     engine::ResourceGraph,
     lower::{MainTarget, lower},
@@ -24,6 +24,7 @@ use stack_client::StackRegistryClient;
 use std::{
     io::Write,
     net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::SeqCst},
@@ -32,13 +33,60 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use transport::{
-    AgentEndpoint, AgentPool, AgentPoolConfig,
+    AgentPool,
     http_client::{Bytes, HttpClient, HttpClientConfig},
     public_client::{
         PublicApiError, PublicClient, RequestSigner,
         credentials::{CredentialError, CredentialProvider, Credentials},
     },
 };
+
+/// Watch-channel shutdown handle for a background `serve_api_http` / gateway task.
+pub struct StopTask {
+    stop: watch::Sender<bool>,
+    task: Option<JoinHandle<model::Result<()>>>,
+}
+
+impl StopTask {
+    pub fn new(stop: watch::Sender<bool>, task: JoinHandle<model::Result<()>>) -> Self {
+        Self {
+            stop,
+            task: Some(task),
+        }
+    }
+
+    pub async fn shutdown(mut self) -> model::Result<()> {
+        let _ = self.stop.send(true);
+        if let Some(task) = self.task.take() {
+            task.await
+                .map_err(|e| model::Error::backend_message(e.to_string()))??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StopTask {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Poll `cond` every `interval` until it returns `true` or `timeout` elapses.
+pub async fn wait_until(
+    timeout: Duration,
+    interval: Duration,
+    what: &str,
+    mut cond: impl AsyncFnMut() -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !cond().await {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(interval).await;
+    }
+}
 
 pub struct StaticCreds(pub Credentials);
 
@@ -73,8 +121,8 @@ impl Clock for FixtureClock {
     }
 }
 
-pub struct RegistrySigner {
-    pub clocks: Vec<Arc<FixtureClock>>,
+struct RegistrySigner {
+    clocks: Vec<Arc<FixtureClock>>,
 }
 
 impl RequestSigner for RegistrySigner {
@@ -120,113 +168,153 @@ pub fn ensure_auth_tables(platform: &PlatformTableClient) -> model::Result<()> {
     Ok(())
 }
 
-/// Create a static key + IAM role with `inline_policy_json` and return assumed-role STS credentials.
-pub async fn mint_sts_with_policy(
-    authority: &auth::Authority,
-    admin_cookie: &str,
-    admin_csrf: &str,
-    name: &str,
-    description: &str,
-    inline_policy_json: String,
-) -> model::Result<Credentials> {
-    let key = authority
-        .create_static_key(
-            admin_cookie,
-            admin_csrf,
-            auth::static_key::CreateStaticKeyRequest {
-                name: name.into(),
-                description: description.into(),
-                namespace: None,
-                role_arn: None,
-                policy_json: Some(
-                    json!({
-                        "Version": "2012-10-17",
-                        "Statement": [{
-                            "Effect": "Allow",
-                            "Action": contracts::iam_actions::sts::ASSUME_ROLE,
-                            "Resource": "*"
-                        }]
-                    })
-                    .to_string(),
-                ),
-                expires_at: None,
-            },
-        )
-        .await?;
-    let role_arn = contracts::authz::Arn::iam_role("root", name).to_gamja_arn();
-    authority.authz_store().upsert_role(
-        &ActorAuthority::root(),
-        UpsertRoleInput {
-            namespace: "root".into(),
-            name: name.into(),
-            description: None,
-            trust_policy_json: json!({
-                "Version": "2012-10-17",
-                "Statement": [{
-                    "Effect": "Allow",
-                    "Principal": "*",
-                    "Action": contracts::iam_actions::sts::ASSUME_ROLE
-                }]
-            })
-            .to_string(),
-            inline_policy_json: Some(inline_policy_json),
-            attached_policies: vec![],
-            permission_boundary: None,
-            max_session_secs: 3600,
-            allow_console_admin: false,
-            enabled: true,
-        },
-    )?;
-    let session = authority.signing_session(&key.access_key).await?.unwrap();
-    let sts = authority
-        .assume_role_with_session(
-            &key.access_key,
-            &session,
-            auth::sts::assume::AssumeRoleRequest {
-                role_arn: &role_arn,
-                role_session_name: name,
-                duration_seconds: Some(900),
-                ..Default::default()
-            },
-        )
-        .await?
-        .credentials;
-    Ok(Credentials {
-        access_key_id: sts.access_key_id,
-        secret_access_key: sts.secret_access_key,
-        session_token: Some(sts.session_token.into()),
-        expires_at: Some(sts.expiration),
-    })
+/// Open a direct controller mTLS table client on `agent_addr`, ensure auth tables, and start `Authority`.
+pub async fn bootstrap_agent_authority(
+    agent_addr: SocketAddr,
+    pki: &LeafIssuer<'_>,
+    node_id: &str,
+    origin: &str,
+    password: &str,
+    extra_tables: &[EnsurePlatformTableSpec],
+) -> model::Result<(
+    transport::DirectPeerPool,
+    PlatformTableClient,
+    Arc<auth::Authority>,
+)> {
+    let (cert, key) = pki.material(PeerRole::Controller, node_id)?;
+    let controller = transport::DirectPeerPool::new_mtls(pki.ca_bytes(), &cert, &key)?;
+    let platform = PlatformTableClient::from_unified(Arc::new(
+        controller
+            .table_client(agent_addr, Duration::from_secs(30))?
+            .with_platform(),
+    ));
+    ensure_auth_tables(&platform)?;
+    if !extra_tables.is_empty() {
+        platform.ensure_tables(extra_tables)?;
+    }
+    let mut auth_cfg = auth::Config::new(origin)?;
+    auth_cfg.network.allow_insecure_loopback = true;
+    auth_cfg.providers.bootstrap_admin_password = Some(password.to_owned().into());
+    let authority = auth::Authority::new(platform.clone(), auth_cfg).await?;
+    Ok((controller, platform, authority))
 }
 
-/// Create a static key + IAM role with `actions` and return assumed-role STS credentials.
-pub async fn mint_operator_sts(
-    authority: &auth::Authority,
-    admin: &auth::ConsoleSession,
-    name: &str,
-    actions: &str,
-) -> model::Result<Credentials> {
-    mint_sts_with_policy(
-        authority,
-        &admin.cookie,
-        &admin.csrf_token,
-        name,
-        "stack e2e",
-        json!({
-            "Version": "2012-10-17",
-            "Statement": [{"Effect": "Allow", "Action": actions, "Resource": "*"}]
+/// Open a direct `PeerRole::IdVault` pool on `agent_addr` and initialize a gateway `Authority`.
+pub async fn open_id_vault_authority(
+    agent_addr: SocketAddr,
+    pki: &ClusterTestPki,
+    node_id: &str,
+    configure: impl FnOnce(&mut auth::Config),
+) -> (AgentPool, Arc<auth::Authority>, Vec<u8>, Vec<u8>) {
+    let (ic, ik) = pki.leaf_bytes(PeerRole::IdVault, node_id);
+    let id_pool = direct_agent_pool(agent_addr, pki.ca_pem().as_bytes(), &ic, &ik).unwrap();
+    let mut id_auth_cfg = auth::OriginAuthFileSettings {
+        allow_insecure_loopback: true,
+        ..Default::default()
+    }
+    .to_auth_config()
+    .unwrap();
+    configure(&mut id_auth_cfg);
+    let (id_authority, _) =
+        gateway_kit::open_gateway_authority(&id_pool, 120, |tables| async move {
+            auth::Authority::new(tables, id_auth_cfg).await
         })
-        .to_string(),
-    )
-    .await
+        .await
+        .unwrap();
+    (id_pool, id_authority, ic, ik)
+}
+
+/// Configure a direct-agent gateway's `BaseConfig` and `OriginAuthFileSettings` for loopback E2E tests.
+pub fn configure_direct_gateway(
+    base: &mut gateway_kit::BaseConfig,
+    auth: &mut auth::OriginAuthFileSettings,
+    bind: SocketAddr,
+    agent_addr: SocketAddr,
+    tls_dir: PathBuf,
+    origin: &str,
+) {
+    base.bind = bind;
+    base.metrics_bind = None;
+    base.bootstrap = Some(transport::BootstrapSettings {
+        agent_addr: Some(agent_addr.to_string()),
+        tls_dir: Some(tls_dir),
+        ..Default::default()
+    });
+    auth.public_origin = origin.to_owned();
+    auth.allow_insecure_loopback = true;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn id_vault_cluster_cfg(
+    ctrl_seed: String,
+    pki_dir: PathBuf,
+    node_id: &str,
+    region: &str,
+    issuer: Option<String>,
+    auto_unseal_key: Option<String>,
+    shamir: Option<(u8, u8)>,
+    admin_token: Option<&str>,
+) -> (SocketAddr, IdVaultAppConfig) {
+    let bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("bind");
+    let metrics_bind: SocketAddr = format!("127.0.0.1:{}", free_port())
+        .parse()
+        .expect("metrics");
+    let mut cfg = IdVaultAppConfig {
+        base: gateway_kit::BaseConfig {
+            metrics_bind: Some(metrics_bind),
+            bootstrap: Some(IdBootstrapSettings {
+                controller_seeds: vec![ctrl_seed],
+                pki_dir: Some(pki_dir),
+                node_id: Some(node_id.to_owned()),
+                ..IdBootstrapSettings::default()
+            }),
+            ..gateway_kit::BaseConfig::with_bind(bind)
+        },
+        issuer: issuer.unwrap_or_else(|| format!("https://localhost:{}", bind.port())),
+        region: region.to_owned(),
+        auto_unseal_key,
+        auto_unseal_key_file: None,
+        admin_token: admin_token.map(str::to_owned),
+        allow_loopback_webhooks: true,
+        ..IdVaultAppConfig::default()
+    };
+    if let Some((threshold, shares)) = shamir {
+        cfg.shamir_threshold = threshold;
+        cfg.shamir_shares = shares;
+    }
+    (bind, cfg)
+}
+
+pub fn id_vault_direct_cfg(
+    agent_addr: SocketAddr,
+    tls_dir: &Path,
+    region: &str,
+    issuer: &str,
+    auto_unseal_key: Option<String>,
+) -> IdVaultAppConfig {
+    IdVaultAppConfig {
+        base: gateway_kit::BaseConfig {
+            metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            bootstrap: Some(IdBootstrapSettings {
+                agent_addr: Some(agent_addr.to_string()),
+                tls_dir: Some(tls_dir.to_path_buf()),
+                ..IdBootstrapSettings::default()
+            }),
+            ..gateway_kit::BaseConfig::with_bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        },
+        issuer: issuer.to_owned(),
+        region: region.to_owned(),
+        auto_unseal_key,
+        allow_loopback_webhooks: true,
+        ..IdVaultAppConfig::default()
+    }
 }
 
 /// Running loopback `IdVaultService` + `StackRegistryClient` for signed stack lease & registry calls.
 pub struct StackRegistryServer {
     pub client: StackRegistryClient,
     pub public_client: Arc<PublicClient>,
-    stop: watch::Sender<bool>,
-    task: Option<JoinHandle<model::Result<()>>>,
+    server: StopTask,
 }
 
 impl StackRegistryServer {
@@ -239,11 +327,7 @@ impl StackRegistryServer {
         clocks: Vec<Arc<FixtureClock>>,
         spec_bytes: &[u8],
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let (cert, key) = pki.material(PeerRole::IdVault, "stack-vault-1")?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(agent_addr),
-            AgentPoolConfig::mtls(pki.ca_bytes(), &cert, &key)?,
-        )?;
+        let pool = pki.direct_pool(agent_addr, PeerRole::IdVault, "stack-vault-1")?;
         let tables = Arc::new(pool.pooled_platform_table());
         let ids = id_vault::tables::ensure_vault_tables(tables.as_ref(), tables.as_ref())?;
         let vault = id_vault::IdVaultService::new(
@@ -289,25 +373,12 @@ impl StackRegistryServer {
         Ok(Self {
             client,
             public_client: registry,
-            stop,
-            task: Some(task),
+            server: StopTask::new(stop, task),
         })
     }
 
-    pub async fn shutdown(mut self) -> Result<(), Box<dyn std::error::Error>> {
-        let _ = self.stop.send(true);
-        if let Some(task) = self.task.take() {
-            task.await??;
-        }
+    pub async fn shutdown(self) -> Result<(), Box<dyn std::error::Error>> {
+        self.server.shutdown().await?;
         Ok(())
-    }
-}
-
-impl Drop for StackRegistryServer {
-    fn drop(&mut self) {
-        let _ = self.stop.send(true);
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
     }
 }

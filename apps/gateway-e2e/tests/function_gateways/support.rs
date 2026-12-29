@@ -90,15 +90,7 @@ const PREPOPULATED_BUCKETS: &[(&str, u64)] = &[
 
 struct SqsServer {
     addr: SocketAddr,
-    stop: watch::Sender<bool>,
-    task: JoinHandle<Result<()>>,
-}
-
-impl Drop for SqsServer {
-    fn drop(&mut self) {
-        let _ = self.stop.send(true);
-        self.task.abort();
-    }
+    _task: crate::common::stack_support::StopTask,
 }
 
 struct S3Server {
@@ -1128,7 +1120,10 @@ async fn spawn_real_sqs_gateway(
             }
         },
     ));
-    SqsServer { addr, stop, task }
+    SqsServer {
+        addr,
+        _task: crate::common::stack_support::StopTask::new(stop, task),
+    }
 }
 
 async fn admin_s3_key_in_namespace(authority: &Authority, namespace: &str) -> StaticKeyCreated {

@@ -1,9 +1,11 @@
 //! Signed operations through the ordinary gateway and agent constructors.
 #![cfg(test)]
 
-use crate::cluster::{self, LeafIssuer};
+use crate::cluster::{self, LeafIssuer, k4_cluster_agent_cfg};
+use crate::common::auth_helpers::mint_sts_creds_in_ns;
 use crate::stack_support::{
-    FixtureClock as FixtureTime, StackRegistryServer, ensure_auth_tables, lower_root_graph,
+    FixtureClock as FixtureTime, StackRegistryServer, bootstrap_agent_authority,
+    configure_direct_gateway, lower_root_graph,
 };
 use gamja_agent::test_support::replicated_pair;
 use replicated_pair::{K4ReplicatedAgentPair, k4_storage};
@@ -113,15 +115,9 @@ async fn make_ns_caller(
     role: &str,
     policy: Value,
 ) -> Arc<Caller> {
-    use crate::common::auth_helpers::mint_asia_sts_creds_in_ns;
-    let (ak, sk, tok) =
-        mint_asia_sts_creds_in_ns(authority, ns, role, &policy.to_string(), role).await;
-    Arc::new(Caller(Credentials {
-        access_key_id: ak,
-        secret_access_key: sk.into(),
-        session_token: Some(tok.into()),
-        expires_at: None,
-    }))
+    Arc::new(Caller(
+        mint_sts_creds_in_ns(authority, ns, role, &policy.to_string(), role).await,
+    ))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -155,36 +151,29 @@ stream = "newAndOldImages"
     let password = "Driver-Test-Admin-Password-1234!";
 
     let start_agent = |clock: Arc<FixtureTime>| -> TestResult<gamja_agent::AgentNode> {
-        let mut cfg = replicated_pair::k4_agent_cfg(
+        let cfg = k4_cluster_agent_cfg(
             "agent-1",
             "rack-a",
             &dir.path().join("data"),
             bind,
-            false,
             32,
-        );
-        cfg.security.tls_dir = None;
-        cfg.cluster = Some(toml::from_str(&format!(
-            "controller_seeds=[{seed:?}]\npki_dir={pki_agent:?}"
-        ))?);
+            &seed,
+            &pki_agent,
+        )?;
         Ok(gamja_agent::AgentNode::start_with_clock(cfg, clock)?)
     };
 
     let mut agent = start_agent(storage_clock.clone())?;
     let mut agent_addr = agent.rpc_addr();
-    let (cert, key) = pki.material(PeerRole::Controller, "ctrl-1")?;
-    let controller = transport::DirectPeerPool::new_mtls(pki.ca_bytes(), &cert, &key)?;
-    let platform = PlatformTableClient::from_unified(Arc::new(
-        controller
-            .table_client(agent_addr, Duration::from_secs(30))?
-            .with_platform(),
-    ));
-    ensure_auth_tables(&platform)?;
-    platform.ensure_tables(&[contracts::table::platform_specs::tx_decisions_spec()])?;
-    let mut auth_cfg = auth::Config::new(origin)?;
-    auth_cfg.network.allow_insecure_loopback = true;
-    auth_cfg.providers.bootstrap_admin_password = Some(password.to_owned().into());
-    let authority = auth::Authority::new(platform, auth_cfg).await?;
+    let (controller, _platform, authority) = bootstrap_agent_authority(
+        agent_addr,
+        &pki,
+        "ctrl-1",
+        origin,
+        password,
+        &[contracts::table::platform_specs::tx_decisions_spec()],
+    )
+    .await?;
     let acme_table_arn = contracts::authz::Arn::table(REGION, "acme", ACME_TABLE).to_gamja_arn();
     let acme_stream_arn_pat = format!("{acme_table_arn}/stream/*");
     let acme_caller = make_ns_caller(
@@ -718,19 +707,15 @@ async fn exercise(restart: Option<(&std::path::Path, bool)>, standalone: bool) -
     let pki = LeafIssuer::new(dir.path(), &ca_root, 300);
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let pki_agent = pki.write_leaf(PeerRole::Agent, "agent-1")?;
-    let mut cfg = replicated_pair::k4_agent_cfg(
+    let mut cfg = k4_cluster_agent_cfg(
         "agent-1",
         "rack-a",
         &dir.path().join("data"),
         bind,
-        false,
         32,
-    );
-    cfg.security.tls_dir = None;
-    cfg.cluster = Some(toml::from_str(&format!(
-        "controller_seeds=[{seed:?}]
-pki_dir={pki_agent:?}"
-    ))?);
+        &seed,
+        &pki_agent,
+    )?;
     if standalone {
         cfg.cluster = None;
         cfg.security.tls_dir = Some(pki_agent.clone());
@@ -763,20 +748,10 @@ pki_dir={pki_agent:?}"
             )?)
             .rpc_addr()
     };
-    let (cert, key) = pki.material(PeerRole::Controller, "ctrl-1")?;
-    let controller = transport::DirectPeerPool::new_mtls(pki.ca_bytes(), &cert, &key)?;
-    let platform = PlatformTableClient::from_unified(Arc::new(
-        controller
-            .table_client(addr, Duration::from_secs(30))?
-            .with_platform(),
-    ));
-    ensure_auth_tables(&platform)?;
     let origin = "http://127.0.0.1:9000";
     let password = "Driver-Test-Admin-Password-1234!";
-    let mut cfg = auth::Config::new(origin)?;
-    cfg.network.allow_insecure_loopback = true;
-    cfg.providers.bootstrap_admin_password = Some(password.to_owned().into());
-    let authority = auth::Authority::new(platform, cfg).await?;
+    let (_controller, _platform, authority) =
+        bootstrap_agent_authority(addr, &pki, "ctrl-1", origin, password, &[]).await?;
     let admin = authority
         .local_login(
             Ipv4Addr::LOCALHOST.into(),
@@ -802,15 +777,7 @@ pki_dir={pki_agent:?}"
             "gw-sqs-1",
         ),
     ] {
-        base.bind = bind;
-        base.metrics_bind = None;
-        base.bootstrap = Some(transport::BootstrapSettings {
-            agent_addr: Some(addr.to_string()),
-            tls_dir: Some(pki.write_leaf(role, name)?),
-            ..Default::default()
-        });
-        auth.public_origin = origin.into();
-        auth.allow_insecure_loopback = true;
+        configure_direct_gateway(base, auth, bind, addr, pki.write_leaf(role, name)?, origin);
     }
     let s3 = S3GatewayNode::start_with_clock(s3, gateway.clone()).await?;
     let table = TableGatewayNode::start_with_clock(table, gateway.clone()).await?;
@@ -912,12 +879,7 @@ pki_dir={pki_agent:?}"
             embedding::{EmbeddingProviderSpec, ProviderRequest},
         };
         use table::auto_rag::{DeterministicV1, Embedder};
-        use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
-        let (cert, key) = pki.material(PeerRole::Console, "console-search")?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(addr),
-            AgentPoolConfig::mtls(pki.ca_bytes(), &cert, &key)?,
-        )?;
+        let pool = pki.direct_pool(addr, PeerRole::Console, "console-search")?;
         let registry = pool.autorag_client()?;
         let spec = EmbeddingProviderSpec::deterministic("embed", 4, 17);
         let create = AutoRagRpcReq::Provider {
