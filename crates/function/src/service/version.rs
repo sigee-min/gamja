@@ -9,21 +9,27 @@ use crate::{
         validation::validate_description,
     },
     ports::FunctionRuntime,
-    record::{FunctionVersionRecord, VersionPublish, VersionRef, code_blob_key},
+    record::{FunctionVersionRecord, VersionPublish, VersionRef},
 };
 use model::time::now_ms;
 
 impl<R: FunctionRuntime> FunctionService<R> {
-    pub(super) async fn publish_committed(
+    pub(super) async fn committed_configuration(
         &self,
-        committed: &crate::record::FunctionRecord,
+        ns: &str,
+        name: &str,
+        committed: crate::record::FunctionRecord,
+        publish: bool,
     ) -> FunctionResult<FunctionConfiguration> {
+        if !publish {
+            return Ok(self.configuration(ns, name, None, committed.into()));
+        }
         self.publish_version(
             &committed.namespace,
             &committed.name,
             PublishVersionRequest {
-                revision_id: Some(committed.revision_id.clone()),
-                code_sha256: Some(committed.code.sha256_base64.clone()),
+                revision_id: Some(committed.revision_id),
+                code_sha256: Some(committed.code.sha256_base64),
                 description: None,
             },
         )
@@ -79,7 +85,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
             };
             let version_revision_id = crate::new_uuid_v4()?;
             let code = self
-                .store_bundle(code_blob_key(ns, name, &version_revision_id), bundle)
+                .bundles.put_bundle(ns, name, &version_revision_id, bundle)
                 .await?;
             let blob_key = code.blob_key.clone();
             let publish = VersionPublish {

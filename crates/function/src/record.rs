@@ -111,11 +111,6 @@ pub struct CodeArtifact {
     pub code_size: u64,
 }
 
-/// Blob key owned by the record revision that introduced it.
-pub(crate) fn code_blob_key(namespace: &str, function_name: &str, revision_id: &str) -> String {
-    format!("code/{namespace}/{function_name}/{revision_id}")
-}
-
 /// `$LATEST` state plus function-wide metadata, keyed by `(namespace, name)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionRecord {
