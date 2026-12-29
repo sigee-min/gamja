@@ -37,9 +37,8 @@ pub use quantizer::{
 };
 pub use rabitq4::RaBitQ4Quantizer;
 pub use sparse::{
-    BLOCK_SIZE, BlockMaxWandIndex, Bm25Params, HybridFuseHit, LinearNorm, SearchStats,
-    WandSearchScratch, rrf_fuse, rrf_fuse_detailed, tokenize_for_bm25, tokenize_unicode_cjk,
-    weighted_linear_fuse_with_norm,
+    Bm25Params, HybridFuseHit, LinearNorm, WandSearchScratch, rrf_fuse_detailed, tokenize_for_bm25,
+    tokenize_unicode_cjk, weighted_linear_fuse_with_norm,
 };
 pub use spfresh::cascade::CascadeStats;
 pub use spfresh::microbatch::{MicroBatchFusion, MicroBatchStats};

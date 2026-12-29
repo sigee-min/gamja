@@ -1,5 +1,5 @@
-//! Block-Max WAND query execution engine (`search_bm25_with_scratch`,
-//! `search_sparse_dot_with_scratch`) using reusable [`WandSearchScratch`] buffers.
+//! Block-Max WAND query execution engine over caller-supplied posting lists
+//! using reusable [`WandSearchScratch`] buffers.
 
 #![forbid(unsafe_code)]
 
@@ -7,8 +7,7 @@ use std::{cmp::Reverse, convert::Infallible};
 
 use super::{
     super::bm25::{BOUND_EPSILON, PostingBlock, PostingList, bm25_idf, bm25_tf},
-    BlockMaxWandIndex, CursorState, ScoredDoc, SearchStats, SparseScoreMode, WandSearchScratch,
-    coalesce_sparse_terms_into, merge_bm25_terms,
+    CursorState, ScoredDoc, SparseScoreMode, WandSearchScratch,
 };
 use crate::Result;
 
@@ -94,14 +93,13 @@ impl CursorState {
         }
     }
 
-    fn advance_to(&mut self, lists: &ListRefs<'_>, target_doc: u64, stats: &mut SearchStats) {
+    fn advance_to(&mut self, lists: &ListRefs<'_>, target_doc: u64) {
         if self.exhausted || self.doc_id >= target_doc {
             return;
         }
         let blocks = lists.blocks(self.list_idx);
         let skip = blocks[self.block_idx..].partition_point(|b| b.max_doc_id < target_doc);
         if skip > 0 {
-            stats.blocks_skipped += skip;
             self.block_idx += skip;
             self.pos_in_block = 0;
         }
@@ -178,80 +176,6 @@ fn eval_block_ub(block: &PostingBlock, term_scale: f32, mode: SparseScoreMode<'_
     }
 }
 
-impl BlockMaxWandIndex {
-    /// Executes exact Top-K BM25 retrieval using Block-Max WAND, reusing `scratch` buffers.
-    pub(crate) fn search_bm25_with_scratch<F: FnMut(u64) -> bool>(
-        &self,
-        query_terms: &[(u32, u32)],
-        top_k: usize,
-        filter: F,
-        scratch: &mut WandSearchScratch,
-    ) -> Result<Vec<(u64, f32)>> {
-        let doc_lens = self.doc_len_table();
-        self.search_bm25_with_table_and_scratch(query_terms, &doc_lens, top_k, filter, scratch)
-    }
-
-    /// Executes exact Top-K BM25 retrieval using Block-Max WAND with a prebuilt
-    /// [`super::DocLenTable`] (zero-hash dense fast-path) and reusable `scratch`.
-    pub fn search_bm25_with_table_and_scratch<F: FnMut(u64) -> bool>(
-        &self,
-        query_terms: &[(u32, u32)],
-        doc_lens: &super::DocLenTable,
-        top_k: usize,
-        filter: F,
-        scratch: &mut WandSearchScratch,
-    ) -> Result<Vec<(u64, f32)>> {
-        scratch.last_stats = SearchStats::default();
-        if top_k == 0 || self.doc_lens.is_empty() {
-            return Ok(Vec::new());
-        }
-        merge_bm25_terms(query_terms, &mut scratch.merged_bm25);
-        if scratch.merged_bm25.is_empty() {
-            return Ok(Vec::new());
-        }
-        let n = self.doc_lens.len() as u64;
-        let mode = SparseScoreMode::Bm25Table {
-            doc_lens,
-            avg_dl: self.avg_doc_len(),
-            params: self.params,
-            num_docs: n,
-        };
-        scratch.cursors.clear();
-        let mut lists = ListRefs::new();
-        for &(tid, qtf) in &scratch.merged_bm25 {
-            if let Some(list) = self.lists.get(&tid) {
-                let scale = bm25_idf(list.doc_freq, n) * (qtf as f32);
-                push_cursor(&mut lists, &mut scratch.cursors, list, scale, mode);
-            }
-        }
-        Ok(run_wand(&lists, mode, top_k, filter, scratch))
-    }
-
-    /// Executes exact Top-K sparse inner-product retrieval using Block-Max WAND, reusing `scratch`.
-    pub(crate) fn search_sparse_dot_with_scratch<F: FnMut(u64) -> bool>(
-        &self,
-        query_sv: &[(u32, f32)],
-        top_k: usize,
-        filter: F,
-        scratch: &mut WandSearchScratch,
-    ) -> Result<Vec<(u64, f32)>> {
-        scratch.last_stats = SearchStats::default();
-        coalesce_sparse_terms_into(query_sv.iter().copied(), &mut scratch.merged_dot)?;
-        if top_k == 0 || self.doc_lens.is_empty() || scratch.merged_dot.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mode = SparseScoreMode::Dot;
-        scratch.cursors.clear();
-        let mut lists = ListRefs::new();
-        for &(tid, qw) in &scratch.merged_dot {
-            if let Some(list) = self.lists.get(&tid) {
-                push_cursor(&mut lists, &mut scratch.cursors, list, qw, mode);
-            }
-        }
-        Ok(run_wand(&lists, mode, top_k, filter, scratch))
-    }
-}
-
 /// Executes Block-Max WAND over caller-supplied `(query_weight, PostingList)` pairs, reusing `scratch`.
 pub fn wand_search_lists_with_scratch<F: FnMut(u64) -> bool>(
     query_lists: &[(f32, &PostingList)],
@@ -260,7 +184,6 @@ pub fn wand_search_lists_with_scratch<F: FnMut(u64) -> bool>(
     filter: F,
     scratch: &mut WandSearchScratch,
 ) -> Vec<(u64, f32)> {
-    scratch.last_stats = SearchStats::default();
     if top_k == 0 || query_lists.is_empty() {
         return Vec::new();
     }
@@ -292,7 +215,6 @@ pub fn wand_search_lists_with_df_and_scratch<K: Ord>(
     rank_key: impl FnMut(u64) -> Result<K>,
     scratch: &mut WandSearchScratch<K>,
 ) -> Result<Vec<(K, f32)>> {
-    scratch.last_stats = SearchStats::default();
     if top_k == 0 || query_lists.is_empty() {
         return Ok(Vec::new());
     }
@@ -364,7 +286,6 @@ fn run_wand_ranked<K: Ord, E>(
     if scratch.heap.capacity() < top_k {
         scratch.heap.reserve(top_k);
     }
-    let mut stats = SearchStats::default();
     let cursors = &mut scratch.cursors;
 
     loop {
@@ -413,7 +334,7 @@ fn run_wand_ranked<K: Ord, E>(
                     .min(next_other)
                     .max(pivot_doc.saturating_add(1));
                 for cur in &mut cursors[..=p] {
-                    cur.advance_to(lists, jump_target, &mut stats);
+                    cur.advance_to(lists, jump_target);
                 }
                 continue;
             }
@@ -421,7 +342,7 @@ fn run_wand_ranked<K: Ord, E>(
 
         if cursors[0].doc_id < pivot_doc {
             for cur in &mut cursors[..p] {
-                cur.advance_to(lists, pivot_doc, &mut stats);
+                cur.advance_to(lists, pivot_doc);
             }
             continue;
         }
@@ -429,10 +350,8 @@ fn run_wand_ranked<K: Ord, E>(
         if filter(pivot_doc) {
             let mut doc_score = 0.0f32;
             for cur in &cursors[..=p] {
-                stats.postings_visited += 1;
                 doc_score += cur.current_score(lists, mode);
             }
-            stats.docs_scored += 1;
             if !heap_full || !doc_score.total_cmp(&threshold).is_lt() {
                 let cand = ScoredDoc {
                     score: doc_score,
@@ -452,7 +371,6 @@ fn run_wand_ranked<K: Ord, E>(
         }
     }
 
-    scratch.last_stats = stats;
     scratch.scored_buf.clear();
     scratch.scored_buf.extend(scratch.heap.drain().map(|r| r.0));
     scratch.scored_buf.sort_by(|a, b| b.cmp(a));

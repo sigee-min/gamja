@@ -15,7 +15,6 @@ use table::{engine::TableEngine, workers::SpfreshMaintainer};
 use vector::{
     DistanceMetric as VecMetric, PayloadFieldType as VecPayloadType, PayloadIndex,
     PayloadValue as VecPayloadVal, QuantizerKind as VecQuantKind, RawEncoding,
-    sparse::{BlockMaxWandIndex, tokenize_for_bm25},
     spfresh::{
         CentroidDirectory, InMemoryPostingStorage, SpfreshConfig, VectorUpsert, apply_mutations,
     },
@@ -357,13 +356,7 @@ pub fn populate_dense_table(
     engine: &TableEngine,
     tid: TableId,
     corpus: &DenseCorpus,
-) -> Result<(
-    BlockMaxWandIndex,
-    PayloadIndex,
-    CentroidDirectory,
-    InMemoryPostingStorage,
-)> {
-    let mut wand = BlockMaxWandIndex::with_default_bm25();
+) -> Result<(PayloadIndex, CentroidDirectory, InMemoryPostingStorage)> {
     let mut payload_idx = PayloadIndex::new();
     payload_idx.define_field("tier", VecPayloadType::Keyword)?;
     payload_idx.define_field("score", VecPayloadType::Numeric)?;
@@ -387,8 +380,6 @@ pub fn populate_dense_table(
             item.insert("score".into(), AttributeValue::N(i.to_string()));
             ops.push(BatchWriteOp::Put(item));
 
-            let (tfs, dl) = tokenize_for_bm25(&corpus.bodies[i]);
-            wand.upsert_bm25_doc(i as u64, &tfs, dl)?;
             payload_idx.upsert_doc(
                 i as u32,
                 &[
@@ -419,7 +410,7 @@ pub fn populate_dense_table(
         .collect();
     let outcome = apply_mutations(&dir, &mut storage, &upserts, &[])?;
     storage.apply(&outcome);
-    Ok((wand, payload_idx, outcome.directory, storage))
+    Ok((payload_idx, outcome.directory, storage))
 }
 
 pub struct MultiVecCorpus {
