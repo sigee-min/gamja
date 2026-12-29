@@ -73,7 +73,7 @@ pub(crate) fn commit_in(
     Ok(object)
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub fn lookup_object_publication(
+    pub(crate) fn lookup_object_publication(
         &self,
         request: &PublicationRequest,
     ) -> Result<Option<ObjectInfo>> {

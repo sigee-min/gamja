@@ -28,9 +28,9 @@ impl std::error::Error for Error {}
 
 impl Error {
     /// [`FilesError::Conflict`] detail carried by [`Error::Conflict`].
-    pub const CONFLICT_MESSAGE: &'static str = "filesystem version conflict";
+    const CONFLICT_MESSAGE: &'static str = "filesystem version conflict";
     /// [`FilesError::Invalid`] detail carried by [`Error::Invalid`].
-    pub const INVALID_MESSAGE: &'static str = "invalid filesystem argument";
+    const INVALID_MESSAGE: &'static str = "invalid filesystem argument";
     /// [`FilesError::Resource`] detail carried by [`Error::Resource`].
     pub const RESOURCE_MESSAGE: &'static str = "filesystem resource exhausted";
 }
@@ -142,13 +142,13 @@ impl Node {
 }
 
 #[derive(Clone, Copy)]
-pub struct TreeEntry<'a> {
+pub(crate) struct TreeEntry<'a> {
     pub parent: u64,
     pub name: &'a str,
     pub condition: EntryCondition,
 }
 #[derive(Clone, Copy)]
-pub struct TreeEdit<'a> {
+pub(crate) struct TreeEdit<'a> {
     pub source: TreeEntry<'a>,
     pub target: TreeEntry<'a>,
     pub epoch: u64,

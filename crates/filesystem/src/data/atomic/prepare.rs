@@ -30,21 +30,6 @@ impl From<Error> for WriteGroupError<Error> {
     }
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub fn prepare_batch(
-        &self,
-        inode: u64,
-        writes: &[(u64, &[u8])],
-    ) -> Result<Option<PreparedBatch>> {
-        let mut group = [(0, 0, &[][..]); MAX_BATCH_BLOCKS];
-        let Some(entries) = group.get_mut(..writes.len()) else {
-            return Ok(None);
-        };
-        for (entry, &(offset, bytes)) in entries.iter_mut().zip(writes) {
-            *entry = (inode, offset, bytes);
-        }
-        self.prepare_write_group(entries)
-    }
-
     /// Prepare full, nonoverlapping blocks under this filesystem's single Dataset authority.
     /// No inode, recovery, or writer guard crosses encoding.
     pub fn prepare_write_group(
@@ -120,21 +105,13 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 
     pub fn publish_prepared(&self, prepared: PreparedBatch) -> Result<Vec<usize>> {
-        self.publish_prepared_checked(prepared, |_| Ok(()))
-    }
-
-    pub fn publish_prepared_checked(
-        &self,
-        prepared: PreparedBatch,
-        mut check: impl FnMut(&FileAttributes) -> Result<()>,
-    ) -> Result<Vec<usize>> {
-        self.publish_prepared_group_checked(prepared, |_, attrs| check(attrs))
+        self.publish_prepared_group_checked(prepared, |_, _| Ok(()))
             .map_err(WriteGroupError::into_error)
     }
 
     /// The callback runs for each distinct inode before publishing any payload. It must be
     /// pure: never acquire protocol/state locks or perform I/O.
-    pub fn publish_prepared_group_checked(
+    pub(crate) fn publish_prepared_group_checked(
         &self,
         mut prepared: PreparedBatch,
         mut check: impl FnMut(u64, &FileAttributes) -> Result<()>,

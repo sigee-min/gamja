@@ -8,12 +8,10 @@ use ::model::{DatasetId, Error, ObjectCondition, ObjectMutation, Result};
 use contracts::{
     ObjectService,
     branch::{AsOfPoint, BranchId, BranchSelector},
+    branch_cow::{branch_obj_key, encode_deleted_object_entry, encode_receipt_entry_meta},
     object_condition::{ETagCondition, ObjectCondition as HttpPrecondition, PreconditionError},
 };
 use std::sync::Arc;
-
-use super::branch_codec::dataset_obj_key;
-pub use super::branch_codec::{decode_branch_object_key, encode_branch_object_key};
 
 /// Synchronous branch overlay operations backed by `pool::branch::BranchOverlayView`.
 pub trait ObjectBranchView: Send + Sync {
@@ -47,8 +45,6 @@ pub trait ObjectBranchStore: Send + Sync {
         branch_id: &BranchId,
         as_of: Option<AsOfPoint>,
     ) -> Result<Arc<dyn ObjectBranchView>>;
-
-    fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64>;
 }
 
 /// Branch-aware object adapter combining a base [`ObjectService`] (`main`) with [`ObjectBranchStore`].
@@ -64,14 +60,6 @@ impl BranchedObjectService {
             inner,
             branch_store,
         }
-    }
-
-    pub fn inner(&self) -> &Arc<dyn ObjectService> {
-        &self.inner
-    }
-
-    pub fn branch_store(&self) -> &Arc<dyn ObjectBranchStore> {
-        &self.branch_store
     }
 
     pub(super) fn open_branch_view(
@@ -144,8 +132,8 @@ impl BranchedObjectService {
         };
         write::ensure_mutable_branch(sel)?;
         let info = self.head_object_branch(dataset, source, Some(sel))?;
-        let src_okey = validate_branch_key(dataset, source)?;
-        let dst_okey = validate_branch_key(dataset, destination)?;
+        let src_okey = branch_obj_key(dataset, source)?;
+        let dst_okey = branch_obj_key(dataset, destination)?;
         if src_okey == dst_okey {
             return Ok(());
         }
@@ -154,10 +142,8 @@ impl BranchedObjectService {
                 "branch rename requires a blob receipt reference".into(),
             ));
         };
-        let meta_hdr = super::branch_codec::encode_receipt_entry_meta(
-            info.modified_unix_seconds,
-            &info.application_metadata,
-        )?;
+        let meta_hdr =
+            encode_receipt_entry_meta(info.modified_unix_seconds, &info.application_metadata)?;
         let view = self.open_branch_view(sel)?;
         let value = contracts::branch_cow::encode_receipt_payload(
             &receipt,
@@ -166,7 +152,7 @@ impl BranchedObjectService {
         )?;
         view.edit(
             &[
-                (&src_okey, &super::branch_codec::encode_deleted_entry()),
+                (&src_okey, &encode_deleted_object_entry()),
                 (&dst_okey, &value),
             ],
             &|raw| {
@@ -190,8 +176,4 @@ pub(super) fn resolve_non_main_selector(
         return None;
     }
     selector
-}
-
-pub(super) fn validate_branch_key(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
-    dataset_obj_key(dataset, key)
 }

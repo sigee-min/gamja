@@ -1,27 +1,9 @@
-//! Codec and key envelopes for object branches.
+//! Codec and key parsing for object branches.
 
-use ::model::{
-    DatasetId, Error, MAX_META_BYTES, ObjectInfo, ObjectReference, PreparedReceipt, Result,
-};
-use contracts::{
-    branch::BranchSelector,
-    branch_cow::{
-        BRANCH_OBJ_PREFIX, BRANCH_OBJ_RECORD_MAGIC, BRANCH_OBJ_TAG_DELETED, branch_obj_key,
-        branch_obj_prefix, encode_deleted_object_entry, encode_object_preimage_bytes,
-    },
-};
+use ::model::{DatasetId, Error, MAX_META_BYTES, ObjectInfo, PreparedReceipt, Result};
+use contracts::branch_cow::{BRANCH_OBJ_PREFIX, BRANCH_OBJ_RECORD_MAGIC, BRANCH_OBJ_TAG_DELETED};
 
 const TAG_DELETED: u8 = BRANCH_OBJ_TAG_DELETED;
-
-/// Encode `(selector, key)` via [`BranchSelector::encode_envelope`].
-pub fn encode_branch_object_key(selector: &BranchSelector, key: &str) -> Result<String> {
-    selector.encode_envelope(key)
-}
-
-/// Decode a branch-prefixed key envelope via [`BranchSelector::decode_envelope`].
-pub fn decode_branch_object_key(raw_key: &str) -> Result<Option<(BranchSelector, &str)>> {
-    BranchSelector::decode_envelope(raw_key)
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BranchObjectEntry {
@@ -31,14 +13,6 @@ pub enum BranchObjectEntry {
         application_metadata: Vec<u8>,
         receipt: PreparedReceipt,
     },
-}
-
-pub(crate) fn dataset_obj_prefix(dataset: DatasetId) -> Vec<u8> {
-    branch_obj_prefix(dataset)
-}
-
-pub(crate) fn dataset_obj_key(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
-    branch_obj_key(dataset, key)
 }
 
 /// Parse `\x82obj/<dataset_id_be>/<key>` into `(DatasetId, &str)`.
@@ -53,37 +27,6 @@ pub fn parse_dataset_obj_key(raw: &[u8]) -> Option<(DatasetId, &str)> {
         return None;
     }
     Some((ds, key))
-}
-
-pub(crate) fn encode_deleted_entry() -> Vec<u8> {
-    encode_deleted_object_entry()
-}
-
-/// Encode the internal KV branch key (`\x82obj/<dataset_be8>/<key>`) for an object.
-pub fn encode_branch_object_key_bytes(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
-    branch_obj_key(dataset, key)
-}
-
-/// Encode an object's pre-mutation state for `\x82branch_hist/` COW history:
-/// - `None` (object did not exist before the `main` write) -> [`BranchObjectEntry::Deleted`]
-/// - `Some(info)` (existing blob object overwritten/deleted on `main`) -> receipt + metadata header
-pub fn encode_object_preimage(info: Option<&ObjectInfo>) -> Result<Vec<u8>> {
-    let Some(info) = info else {
-        return encode_object_preimage_bytes(None);
-    };
-    let ObjectReference::Blob(receipt) = &info.reference else {
-        return Err(Error::InvalidArgument(
-            "COW branch pre-image requires a native blob object".into(),
-        ));
-    };
-    encode_object_preimage_bytes(Some((receipt, &info.application_metadata)))
-}
-
-pub(crate) fn encode_receipt_entry_meta(
-    modified_secs: Option<u64>,
-    application_metadata: &[u8],
-) -> Result<Vec<u8>> {
-    contracts::branch_cow::encode_receipt_entry_meta(modified_secs, application_metadata)
 }
 
 pub fn decode_branch_entry(raw: &[u8]) -> Result<BranchObjectEntry> {

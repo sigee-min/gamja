@@ -8,7 +8,7 @@ const MAX_READ_BLOCKS: usize = MAX_IO.div_ceil(BLOCK_BYTES) + 1;
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Account a local read-plan owner against the native Store, without another cache/budget.
-    pub fn reserve_read_plan(&self, bytes: usize) -> Result<Option<Box<dyn Send>>> {
+    pub(crate) fn reserve_read_plan(&self, bytes: usize) -> Result<Option<Box<dyn Send>>> {
         let store = self.database.raw_store();
         let mut lease = store.reserve_memory(bytes)?;
         let retained = bytes

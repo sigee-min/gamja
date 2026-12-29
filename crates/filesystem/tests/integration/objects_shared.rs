@@ -1,5 +1,5 @@
 use super::objects_support::*;
-use contracts::files::{FileKind, FileSetAttributes};
+use contracts::files::{FileKind, FileSetAttributes, FilesHandlePort, FilesNamespaceReadPort};
 
 use filesystem::objects::FileObjects;
 
@@ -115,7 +115,7 @@ fn shared_fs_view_hash_invalidation_aba_replacement_listing_and_reopen() {
     let ObjectReference::File(r) = &old.reference else {
         panic!()
     };
-    fs.open_inode(r.inode).unwrap();
+    FilesHandlePort::open(fs.as_ref(), r.inode).unwrap();
     assert!(
         objs.put_object(
             DATASET,
@@ -143,7 +143,7 @@ fn shared_fs_view_hash_invalidation_aba_replacement_listing_and_reopen() {
     let mut rb = [0u8; 3];
     assert!(nr.inode != r.inode && fs.read(r.inode, 0, &mut rb).unwrap() == 3 && &rb == b"old");
     assert_eq!(read_all(&objs, "rep").unwrap(), b"new");
-    fs.close_inode(r.inode).unwrap();
+    FilesHandlePort::close(fs.as_ref(), r.inode).unwrap();
 
     // 3. Lexical listing across prefixes + path-alias rejection + reopen durability.
     let keys = ["a/x", "a-", "a.", "b", "a--/q"];
@@ -179,10 +179,17 @@ fn shared_fs_view_hash_invalidation_aba_replacement_listing_and_reopen() {
     }
 
     let persisted = put_any(&objs, "dir/persisted", b"persisted", b"attrs");
-    let export = fs.export_id().unwrap();
+    let export = FilesNamespaceReadPort::export_info(fs.as_ref())
+        .unwrap()
+        .export_id;
     drop((objs, fs));
     let fs = reopen_fs(dir.path());
-    assert_eq!(fs.export_id().unwrap(), export);
+    assert_eq!(
+        FilesNamespaceReadPort::export_info(fs.as_ref())
+            .unwrap()
+            .export_id,
+        export
+    );
     assert_eq!(
         FileObjects::new(fs)
             .unwrap()

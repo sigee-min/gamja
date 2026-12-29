@@ -17,8 +17,6 @@ type CopyRange<B> = fn(
     u64,
     &mut dyn Write,
 ) -> ::model::Result<()>;
-type WholeBody<B> =
-    fn(&Arc<B>, volume::kv::Snapshot, PreparedReceipt) -> ::model::Result<Box<dyn ReadBody>>;
 type FrameRange<B> = fn(
     &B,
     &volume::kv::Snapshot,
@@ -33,14 +31,14 @@ pub(crate) struct NativeReads<B> {
     frames: FrameRange<B>,
 }
 
-pub struct PinnedObject {
+pub(crate) struct PinnedObject {
     pub attributes: FileAttributes,
     pub hash: Option<ChunkId>,
     pub metadata: Vec<u8>,
     pub body: Box<dyn ReadBody>,
 }
 
-pub type NativeObjectHead = (FileAttributes, Option<ChunkId>, Vec<u8>);
+pub(crate) type NativeObjectHead = (FileAttributes, Option<ChunkId>, Vec<u8>);
 
 struct Body<B> {
     transaction: volume::kv::ReadTransaction,
@@ -58,19 +56,14 @@ struct Body<B> {
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Pool assembly supplies same-root Blob reads only for its local raw owner.
-    pub fn with_native_reads(
-        mut self,
-        copy: CopyRange<B>,
-        _whole: WholeBody<B>,
-        frames: FrameRange<B>,
-    ) -> Self {
+    pub fn with_native_reads(mut self, copy: CopyRange<B>, frames: FrameRange<B>) -> Self {
         self.adapters.native_reads = Some(NativeReads { copy, frames });
         self
     }
 }
 
 impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
-    pub fn pin_object(&self, validated_key: &str) -> Result<Option<PinnedObject>> {
+    pub(crate) fn pin_object(&self, validated_key: &str) -> Result<Option<PinnedObject>> {
         self.require_approval_healthy()?;
         let Some(native) = &self.adapters.native_reads else {
             return Ok(None);
@@ -88,7 +81,10 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
     }
 
     /// Select the same native version as a pinned object read, without preparing its body.
-    pub fn head_native_object(&self, validated_key: &str) -> Result<Option<NativeObjectHead>> {
+    pub(crate) fn head_native_object(
+        &self,
+        validated_key: &str,
+    ) -> Result<Option<NativeObjectHead>> {
         self.require_approval_healthy()?;
         if self.adapters.native_reads.is_none() {
             return Ok(None);
