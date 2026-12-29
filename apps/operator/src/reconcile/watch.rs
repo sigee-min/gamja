@@ -168,10 +168,15 @@ impl RelatedWatchTracker {
             .is_live_namespace(&self.namespace, self.epoch)
     }
 
-    fn clear_continuations(&mut self) {
-        self.catchup_more = false;
-        self.diff = None;
-        self.target = None;
+    fn step_catchup(&mut self, batch: &mut RefBatch<'_>) -> bool {
+        let Some(more) =
+            self.inventory
+                .take_init_catchup(&self.namespace, self.epoch, self.rel, batch)
+        else {
+            return false;
+        };
+        self.catchup_more = more;
+        true
     }
 
     fn step_target(&mut self, batch: &mut RefBatch<'_>) -> bool {
@@ -295,15 +300,7 @@ impl RelatedWatchTracker {
                 } else {
                     self.initialized = true;
                     self.committed = next;
-                    let Some(more) = self.inventory.take_init_catchup(
-                        &self.namespace,
-                        self.epoch,
-                        self.rel,
-                        batch,
-                    ) else {
-                        return false;
-                    };
-                    self.catchup_more = more;
+                    return self.step_catchup(batch);
                 }
             }
             WatchEvent::Apply((name, meta)) => {
@@ -331,25 +328,23 @@ impl RelatedWatchTracker {
 
 enum PollOutcome {
     Ready,
-    Pending,
-    Ended,
+    Idle,
     Fenced,
+}
+
+enum WatchPhase {
+    Starting,
+    Active,
+    Ended,
 }
 
 struct TrackedWatcher {
     tracker: RelatedWatchTracker,
     stream: RelatedMetaStream,
-    starting: bool,
-    ended: bool,
+    phase: WatchPhase,
 }
 
 impl TrackedWatcher {
-    fn fence(&mut self, out: &mut VecDeque<ObjectRef<DynamicObject>>) -> PollOutcome {
-        self.tracker.clear_continuations();
-        out.clear();
-        PollOutcome::Fenced
-    }
-
     fn poll_next_ref(
         &mut self,
         cx: &mut Context<'_>,
@@ -367,54 +362,48 @@ impl TrackedWatcher {
                 return if self.tracker.is_live_namespace() {
                     PollOutcome::Ready
                 } else {
-                    self.fence(batch.out)
+                    PollOutcome::Fenced
                 };
             }
             if batch.budget.exhausted() {
                 cx.waker().wake_by_ref();
-                return PollOutcome::Pending;
+                return PollOutcome::Idle;
             }
             if self.tracker.catchup_more {
-                let Some(more) = self.tracker.inventory.take_init_catchup(
-                    &self.tracker.namespace,
-                    self.tracker.epoch,
-                    self.tracker.rel,
-                    &mut batch,
-                ) else {
-                    return self.fence(batch.out);
-                };
-                self.tracker.catchup_more = more;
+                if !self.tracker.step_catchup(&mut batch) {
+                    return PollOutcome::Fenced;
+                }
                 continue;
             }
             if self.tracker.target.is_some() {
                 if !self.tracker.step_target(&mut batch) {
-                    return self.fence(batch.out);
+                    return PollOutcome::Fenced;
                 }
                 continue;
             }
             if self.tracker.diff.is_some() {
                 if !self.tracker.is_live_namespace() {
-                    return self.fence(batch.out);
+                    return PollOutcome::Fenced;
                 }
                 self.tracker.step_diff(batch.budget);
                 continue;
             }
             match self.stream.as_mut().poll_next(cx) {
-                Poll::Pending => return PollOutcome::Pending,
+                Poll::Pending => return PollOutcome::Idle,
                 Poll::Ready(None) => {
-                    self.starting = false;
-                    return PollOutcome::Ended;
+                    self.phase = WatchPhase::Ended;
+                    return PollOutcome::Idle;
                 }
                 Poll::Ready(Some(event)) => {
                     if !self.tracker.is_live_namespace() {
-                        return self.fence(batch.out);
+                        return PollOutcome::Fenced;
                     }
                     batch.budget.units -= 1;
                     if matches!(&event, Ok(WatchEvent::InitDone) | Err(_)) {
-                        self.starting = false;
+                        self.phase = WatchPhase::Active;
                     }
                     if !self.tracker.handle_event(event, &mut batch) {
-                        return self.fence(batch.out);
+                        return PollOutcome::Fenced;
                     }
                 }
             }
@@ -505,10 +494,6 @@ pub(super) struct NamespaceWatchPair {
 }
 
 impl NamespaceWatchPair {
-    fn is_starting(&self) -> bool {
-        self.watchers.iter().any(|w| w.starting)
-    }
-
     fn poll_next_ref(
         &mut self,
         cx: &mut Context<'_>,
@@ -517,7 +502,6 @@ impl NamespaceWatchPair {
     ) -> (Option<ObjectRef<DynamicObject>>, bool) {
         if let Some(item) = self.pending_refs.pop_front() {
             if !self.watchers[0].tracker.is_live_namespace() {
-                self.pending_refs.clear();
                 return (None, true);
             }
             return (Some(item), false);
@@ -529,17 +513,21 @@ impl NamespaceWatchPair {
                 break;
             }
             let w = &mut self.watchers[idx];
-            if w.ended {
+            if matches!(w.phase, WatchPhase::Ended) {
                 continue;
             }
             match w.poll_next_ref(cx, gvk, budget, &mut self.pending_refs) {
                 PollOutcome::Ready => return (self.pending_refs.pop_front(), false),
                 PollOutcome::Fenced => return (None, true),
-                PollOutcome::Ended => w.ended = true,
-                PollOutcome::Pending => {}
+                PollOutcome::Idle => {}
             }
         }
-        (None, self.watchers.iter().all(|w| w.ended))
+        (
+            None,
+            self.watchers
+                .iter()
+                .all(|w| matches!(w.phase, WatchPhase::Ended)),
+        )
     }
 }
 
@@ -604,8 +592,7 @@ impl NamespaceWatchScheduler {
                 target: None,
             },
             stream,
-            starting: true,
-            ended: false,
+            phase: WatchPhase::Starting,
         }
     }
 
@@ -681,61 +668,34 @@ impl NamespaceWatchScheduler {
         budget: &mut PollBudget,
     ) -> Option<ObjectRef<DynamicObject>> {
         let start = self.starting_cursor.clone();
+        let start = start.as_deref();
+        let wrap = start.map(|k| (Bound::Unbounded, Bound::Included(k)));
         let mut hit = None;
         let mut finished = Vec::new();
-        let mut promoted = Vec::new();
-        let mut step = |ns: &String, pair: &mut NamespaceWatchPair, budget: &mut PollBudget| {
-            let was_starting = pair.is_starting();
-            let before = *budget;
-            let (item, dead) = pair.poll_next_ref(cx, &self.gvk, budget);
-            let used = budget.units < before.units || budget.refs < before.refs;
-            if dead {
-                finished.push((ns.clone(), pair.epoch));
-            } else if was_starting && !pair.is_starting() {
-                promoted.push((ns.clone(), pair.epoch));
-            }
-            if item.is_some() || used {
-                self.starting_cursor = Some(ns.clone());
-            }
-            item
-        };
-        for (ns, pair) in self
-            .starting
-            .range_mut::<str, _>(after_cursor(start.as_deref()))
-        {
-            if let Some(item) = step(ns, pair, budget) {
-                hit = Some(item);
-                break;
-            }
-            if budget.exhausted() {
-                break;
-            }
-        }
-        if hit.is_none()
-            && !budget.exhausted()
-            && let Some(k) = start.as_deref()
-        {
-            for (ns, pair) in self
-                .starting
-                .range_mut::<str, _>((Bound::Unbounded, Bound::Included(k)))
-            {
-                if let Some(item) = step(ns, pair, budget) {
-                    hit = Some(item);
-                    break;
+        'scan: for bounds in std::iter::once(after_cursor(start)).chain(wrap) {
+            for (ns, pair) in self.starting.range_mut::<str, _>(bounds) {
+                let before = *budget;
+                let (item, dead) = pair.poll_next_ref(cx, &self.gvk, budget);
+                if dead
+                    || !pair
+                        .watchers
+                        .iter()
+                        .any(|w| matches!(w.phase, WatchPhase::Starting))
+                {
+                    finished.push((ns.clone(), dead));
                 }
-                if budget.exhausted() {
-                    break;
+                if item.is_some() || budget.units < before.units || budget.refs < before.refs {
+                    self.starting_cursor = Some(ns.clone());
+                }
+                if item.is_some() || budget.exhausted() {
+                    hit = item;
+                    break 'scan;
                 }
             }
         }
-        for (ns, epoch) in finished {
-            if self.starting.get(&ns).is_some_and(|p| p.epoch == epoch) {
-                self.starting.remove(&ns);
-            }
-        }
-        for (ns, epoch) in promoted {
-            if self.starting.get(&ns).is_some_and(|p| p.epoch == epoch)
-                && let Some(pair) = self.starting.remove(&ns)
+        for (ns, dead) in finished {
+            if let Some(pair) = self.starting.remove(&ns)
+                && !dead
             {
                 let wake = Arc::clone(&pair.wake);
                 self.active.insert(ns, pair);
