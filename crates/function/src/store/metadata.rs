@@ -23,8 +23,7 @@ use crate::{
     FunctionError, FunctionResult,
     ports::{CleanupIntent, Page},
     record::{
-        AliasRecord, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionVersionRecord,
-        VersionPublish, VersionRef,
+        AliasRecord, CodeUpdate, FunctionRecord, FunctionVersionRecord, VersionPublish, VersionRef,
     },
 };
 
@@ -196,28 +195,47 @@ impl PlatformFunctionMetadataStore {
         retry_item_lock(|| self.client.tables().put_item(&request))
     }
 
-    fn mutate_latest<T>(
+    async fn mutate_latest<T, F>(
         &self,
-        key: &FunctionKey,
+        namespace: &str,
+        name: &str,
         expected: Option<&str>,
-        transition: impl Fn(&mut FunctionRecord) -> FunctionResult<T>,
-    ) -> FunctionResult<(FunctionRecord, T)> {
-        self.retry(|| {
-            let previous = self.require_function(key)?;
-            if let Some(expected) = expected {
-                previous.record.check_revision(expected)?;
-            }
-            let mut record = previous.record.clone();
-            let result = transition(&mut record)?;
-            let item = self.function_item(key.parent(self), &record)?;
-            let committed = self.put(
-                &self.functions,
-                item,
-                previous.cas(&previous.record.revision_id),
-            )?;
-            Ok(committed.then_some((record, result)))
+        transition: F,
+    ) -> FunctionResult<(FunctionRecord, T)>
+    where
+        T: Send + 'static,
+        F: Fn(
+                &Self,
+                &FunctionKey,
+                &mut FunctionRecord,
+            ) -> FunctionResult<(Option<TransactWriteAction>, T)>
+            + Send
+            + 'static,
+    {
+        let key = FunctionKey::new(namespace, name);
+        let expected = expected.map(str::to_owned);
+        self.blocking(move |store| {
+            store.retry(|| {
+                let previous = store.require_function(&key)?;
+                if let Some(expected) = &expected {
+                    previous.record.check_revision(expected)?;
+                }
+                let condition = previous.cas(&previous.record.revision_id);
+                let mut record = previous.record;
+                let (child, result) = transition(&store, &key, &mut record)?;
+                let item = store.function_item(key.parent(&store), &record)?;
+                let committed = match child {
+                    Some(action) => {
+                        store.transact(vec![action], store.functions.put(item, Some(condition)))?
+                    }
+                    None => store.put(&store.functions, item, condition)?,
+                };
+                Ok(committed.then_some((record, result)))
+            })
         })
+        .await
     }
+
     pub async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()> {
         self.blocking(move |store| {
             let key = store.functions.key(&record.namespace, &record.name);
@@ -265,48 +283,36 @@ impl PlatformFunctionMetadataStore {
         namespace: &str,
         name: &str,
         update: CodeUpdate,
-        expected_revision_id: &str,
+        expected: &str,
     ) -> FunctionResult<(FunctionRecord, CleanupIntent)> {
-        let key = FunctionKey::new(namespace, name);
-        let expected = expected_revision_id.to_owned();
-        self.blocking(move |store| {
-            store.retry(|| {
-                let previous = store.require_function(&key)?;
-                previous.record.check_revision(&expected)?;
-                let mut record = previous.record.clone();
+        self.mutate_latest(
+            namespace,
+            name,
+            Some(expected),
+            move |store, key, record| {
+                let intent = key
+                    .code_cleanup_intent(update.revision_id.clone(), record.code.blob_key.clone());
                 record.apply_code(update.clone());
-                let intent = key.code_cleanup_intent(
-                    record.revision_id.clone(),
-                    previous.record.code.blob_key.clone(),
-                );
-                Ok(store
-                    .transact(
-                        vec![store.enqueue_cleanup(&intent)?],
-                        store.replace_parent(&key, &previous, &record)?,
-                    )?
-                    .then_some((record, intent)))
-            })
-        })
+                Ok((Some(store.enqueue_cleanup(&intent)?), intent))
+            },
+        )
         .await
     }
 
-    pub(crate) async fn update_function_configuration(
+    pub(crate) async fn update_latest(
         &self,
         namespace: &str,
         name: &str,
-        update: ConfigurationUpdate,
-        expected_revision_id: &str,
+        expected: Option<&str>,
+        change: impl Fn(&mut FunctionRecord) -> FunctionResult<()> + Send + 'static,
     ) -> FunctionResult<FunctionRecord> {
-        let key = FunctionKey::new(namespace, name);
-        let expected = expected_revision_id.to_owned();
-        self.blocking(move |store| {
-            let (record, ()) = store.mutate_latest(&key, Some(&expected), |record| {
-                record.apply_configuration(update.clone());
-                Ok(())
-            })?;
-            Ok(record)
-        })
-        .await
+        let (record, ()) = self
+            .mutate_latest(namespace, name, expected, move |_, _, record| {
+                change(record)?;
+                Ok((None, ()))
+            })
+            .await?;
+        Ok(record)
     }
 
     pub(crate) async fn publish_version(
@@ -314,32 +320,26 @@ impl PlatformFunctionMetadataStore {
         namespace: &str,
         name: &str,
         publish: VersionPublish,
-        expected_revision_id: &str,
+        expected: &str,
     ) -> FunctionResult<FunctionVersionRecord> {
-        let key = FunctionKey::new(namespace, name);
-        let expected = expected_revision_id.to_owned();
-        self.blocking(move |store| {
-            store.retry(|| {
-                let previous = store.require_function(&key)?;
-                previous.record.check_revision(&expected)?;
-                let mut next = previous.record.clone();
-                let version = next.apply_publish(publish.clone())?;
-                let table = &store.versions;
-                let committed = store.transact(
-                    vec![table.put(
-                        table.item(
-                            key.version(&store, version.version),
-                            &version,
-                            &version.revision_id,
-                        )?,
-                        Some(table.existence(false)),
-                    )],
-                    store.replace_parent(&key, &previous, &next)?,
-                )?;
-                Ok(committed.then_some(version))
-            })
-        })
-        .await
+        let (_, version) = self
+            .mutate_latest(
+                namespace,
+                name,
+                Some(expected),
+                move |store, key, record| {
+                    let version = record.apply_publish(publish.clone())?;
+                    let table = &store.versions;
+                    let item = table.item(
+                        key.version(store, version.version),
+                        &version,
+                        &version.revision_id,
+                    )?;
+                    Ok((Some(table.put(item, Some(table.existence(false)))), version))
+                },
+            )
+            .await?;
+        Ok(version)
     }
 
     pub(crate) async fn get_version(
@@ -439,38 +439,6 @@ impl PlatformFunctionMetadataStore {
                     (),
                 ))
             })
-        })
-        .await
-    }
-
-    pub(crate) async fn tag_resource(
-        &self,
-        namespace: &str,
-        name: &str,
-        tags: BTreeMap<String, String>,
-    ) -> FunctionResult<()> {
-        let key = FunctionKey::new(namespace, name);
-        self.blocking(move |store| {
-            store.mutate_latest(&key, None, |record| record.apply_tags(tags.clone()))?;
-            Ok(())
-        })
-        .await
-    }
-
-    pub(crate) async fn untag_resource(
-        &self,
-        namespace: &str,
-        name: &str,
-        tag_keys: &[String],
-    ) -> FunctionResult<()> {
-        let key = FunctionKey::new(namespace, name);
-        let tag_keys = tag_keys.to_vec();
-        self.blocking(move |store| {
-            store.mutate_latest(&key, None, |record| {
-                record.remove_tags(&tag_keys);
-                Ok(())
-            })?;
-            Ok(())
         })
         .await
     }
