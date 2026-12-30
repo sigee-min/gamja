@@ -1,8 +1,8 @@
 //! Event source mapping (SQS, TableStream, Schedule) observation, inputs, and RPCs.
 
 use super::super::{
-    Data, Dependencies, Mutation, Result, api, expect_published, failed, invalid, json_wire, queue,
-    recovered, table, text,
+    Data, Dependencies, Mutation, Result, Wire, api, expect_published, failed, invalid, json_wire,
+    queue, recovered, table, text,
 };
 use super::spec::{self, DEFAULT_DLQ, SourceKind};
 use contracts::{
@@ -38,10 +38,14 @@ async fn describe_table_stream(
     )))
 }
 
-async fn get(data: &Data, uuid: &str, account: &str) -> Result<Option<Value>> {
-    let req = Request::get(format!("{ESM_PATH}/{uuid}"))
+fn mapping_request(uuid: &str) -> Result<Wire> {
+    Request::get(format!("{ESM_PATH}/{uuid}"))
         .body(Bytes::new())
-        .map_err(failed)?;
+        .map_err(failed)
+}
+
+async fn get(data: &Data, uuid: &str, account: &str) -> Result<Option<Value>> {
+    let req = mapping_request(uuid)?;
     let arn = data
         .arn(account, ResourceKind::Trigger, uuid)
         .to_gamja_arn();
@@ -210,75 +214,19 @@ fn body(node: &ResourceNode, create: Option<(&str, &str)>) -> Result<Vec<u8>> {
     canonical_json_bytes(&payload).map_err(failed)
 }
 
-enum EsmOp<'a> {
-    Create(Vec<u8>),
-    Update(String, Vec<u8>),
-    Recover(&'a str, Vec<u8>),
-    Delete(String),
-}
-
-async fn rpc(
+async fn send(
     data: &Data,
-    node: &ResourceNode,
-    fn_name: String,
-    op: EsmOp<'_>,
-    dependencies: Dependencies,
-    operation: &Digest,
     fence: &dyn MutationFence,
+    uuid: Option<&str>,
+    mutation: Mutation<'_>,
 ) -> Result<ServiceReply> {
-    let (action, payload, request, arn_kind, arn_name) = match op {
-        EsmOp::Create(body) => (
-            Action::Create,
-            body.clone(),
-            json_wire(Request::post(ESM_PATH), body)?,
-            ResourceKind::Function,
-            fn_name.clone(),
-        ),
-        EsmOp::Update(id, body) => (
-            Action::Update(id.clone()),
-            body.clone(),
-            json_wire(Request::put(format!("{ESM_PATH}/{id}")), body)?,
-            ResourceKind::Trigger,
-            id,
-        ),
-        EsmOp::Recover(uuid, create_body) => (
-            Action::Recover,
-            create_body,
-            Request::get(format!("{ESM_PATH}/{uuid}"))
-                .body(Bytes::new())
-                .map_err(failed)?,
-            ResourceKind::Trigger,
-            uuid.to_owned(),
-        ),
-        EsmOp::Delete(id) => (
-            Action::Delete(id.clone()),
-            Vec::new(),
-            Request::delete(format!("{ESM_PATH}/{id}"))
-                .body(Bytes::new())
-                .map_err(failed)?,
-            ResourceKind::Trigger,
-            id,
-        ),
+    let (kind, name) = match uuid {
+        Some(id) => (ResourceKind::Trigger, id),
+        None => (ResourceKind::Function, mutation.name.as_str()),
     };
-    let arn = data
-        .arn(&fence.target().account, arn_kind, &arn_name)
-        .to_gamja_arn();
-    data.send_reply(
-        Mutation {
-            kind: Kind::EventSourceMapping,
-            logical: &node.addr.logical,
-            name: fn_name,
-            action,
-            operation,
-            revision: None,
-            dependencies,
-            payload: Some(&payload),
-            request,
-        },
-        fence,
-        |e, perm| api(e, perm, arn),
-    )
-    .await
+    let arn = data.arn(&fence.target().account, kind, name).to_gamja_arn();
+    data.send_reply(mutation, fence, |e, perm| api(e, perm, arn))
+        .await
 }
 
 pub(super) async fn review(
@@ -381,15 +329,39 @@ pub(super) async fn mutate(
 ) -> Result<PhysicalId> {
     let (fn_name, source_arn, deps) =
         resolve_inputs(data, node, bindings, &fence.target().account).await?;
-    let create = existing_id
-        .is_none()
-        .then_some((fn_name.as_str(), source_arn.as_str()));
-    let payload = body(node, create)?;
-    let op = match existing_id {
-        Some(id) => EsmOp::Update(id.0.clone(), payload),
-        None => EsmOp::Create(payload),
+    let (action, request) = match existing_id {
+        Some(id) => (
+            Action::Update(id.0.clone()),
+            json_wire(
+                Request::put(format!("{ESM_PATH}/{}", id.0)),
+                body(node, None)?,
+            )?,
+        ),
+        None => (
+            Action::Create,
+            json_wire(
+                Request::post(ESM_PATH),
+                body(node, Some((&fn_name, &source_arn)))?,
+            )?,
+        ),
     };
-    let reply = rpc(data, node, fn_name, op, deps, operation, fence).await?;
+    let reply = send(
+        data,
+        fence,
+        existing_id.map(|id| id.0.as_str()),
+        Mutation {
+            kind: Kind::EventSourceMapping,
+            logical: &node.addr.logical,
+            name: fn_name,
+            action,
+            operation,
+            revision: None,
+            dependencies: deps,
+            payload: None,
+            request,
+        },
+    )
+    .await?;
     match existing_id {
         Some(e) => {
             expect_published(reply, &e.0)?;
@@ -420,14 +392,21 @@ pub(super) async fn recover_create(
     let expected_fn_arn = data
         .arn(&fence.target().account, ResourceKind::Function, &fn_name)
         .to_gamja_arn();
-    match rpc(
+    match send(
         data,
-        node,
-        fn_name,
-        EsmOp::Recover(&uuid, create_body),
-        deps,
-        operation,
         fence,
+        Some(&uuid),
+        Mutation {
+            kind: Kind::EventSourceMapping,
+            logical: &node.addr.logical,
+            name: fn_name,
+            action: Action::Recover,
+            operation,
+            revision: None,
+            dependencies: deps,
+            payload: Some(&create_body),
+            request: mapping_request(&uuid)?,
+        },
     )
     .await?
     {
@@ -471,14 +450,23 @@ pub(super) async fn delete(
         return Err(DriverError::Conflict);
     }
     expect_published(
-        rpc(
+        send(
             data,
-            node,
-            live_fn_name,
-            EsmOp::Delete(id.0.clone()),
-            Dependencies::from([("sourceArn".into(), live_source_arn)]),
-            operation,
             fence,
+            Some(&id.0),
+            Mutation {
+                kind: Kind::EventSourceMapping,
+                logical: &node.addr.logical,
+                name: live_fn_name,
+                action: Action::Delete(id.0.clone()),
+                operation,
+                revision: None,
+                dependencies: Dependencies::from([("sourceArn".into(), live_source_arn)]),
+                payload: None,
+                request: Request::delete(format!("{ESM_PATH}/{}", id.0))
+                    .body(Bytes::new())
+                    .map_err(failed)?,
+            },
         )
         .await?,
         &id.0,
