@@ -11,7 +11,7 @@ use crate::store::{
     snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
 use contracts::{
-    events::{CloudEvent, EventSeverity, HookDlqEntry, HookUpsertRequest},
+    events::{CloudEvent, EventSeverity, HookDlqEntry, HookEventSummary, HookUpsertRequest},
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
 };
 
@@ -70,13 +70,10 @@ pub(in crate::store) fn apply_upsert_hook(
     HOOK_CONFIGS_TABLE.put_into(&mut tbl, id.as_bytes(), &registration)?;
     drop(tbl);
 
-    let delta = SnapshotDelta {
-        ops: OpsSnapshotDelta {
-            hook_changes: vec![(id, Some(registration))],
-            ..OpsSnapshotDelta::default()
-        },
-        ..SnapshotDelta::default()
-    };
+    let delta = SnapshotDelta::from(OpsSnapshotDelta {
+        hook_changes: vec![(id, Some(registration))],
+        ..OpsSnapshotDelta::default()
+    });
     meta.domain_revisions.hooks = revision;
     let audit = super::commit_audit(tx, meta, audit)?;
     Ok((
@@ -100,13 +97,10 @@ pub(in crate::store) fn apply_delete_hook(
         return Err(ApplyRejection::not_found("hook not found").into());
     }
 
-    let delta = SnapshotDelta {
-        ops: OpsSnapshotDelta {
-            hook_changes: vec![(hook_id, None)],
-            ..OpsSnapshotDelta::default()
-        },
-        ..SnapshotDelta::default()
-    };
+    let delta = SnapshotDelta::from(OpsSnapshotDelta {
+        hook_changes: vec![(hook_id, None)],
+        ..OpsSnapshotDelta::default()
+    });
     meta.domain_revisions.hooks = revision;
     finish_audited_op(tx, meta, audit, delta)
 }
@@ -144,22 +138,12 @@ pub(in crate::store) fn apply_upsert_hook_dlq(
     tbl.insert(key, bytes.as_slice())?;
     ctx.dlq_bytes.set(total);
     drop(tbl);
-    meta.revision = meta.revision.saturating_add(1);
-    let delta = SnapshotDelta {
-        ops: OpsSnapshotDelta {
-            dlq_changes: vec![(entry.entry_id.clone(), Some(entry.map_event(Into::into)))],
-            dlq_bytes: Some(total),
-            ..OpsSnapshotDelta::default()
-        },
-        ..SnapshotDelta::default()
-    };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: None,
-        },
-        delta,
-    ))
+    finish_dlq_change(
+        meta,
+        total,
+        entry.entry_id.clone(),
+        Some(entry.map_event(Into::into)),
+    )
 }
 
 pub(in crate::store) fn apply_remove_hook_dlq(
@@ -177,15 +161,21 @@ pub(in crate::store) fn apply_remove_hook_dlq(
                 .ok_or_else(|| model::Error::Corruption("invalid hook byte accounting".into()))?,
         );
     }
+    finish_dlq_change(meta, ctx.dlq_bytes.get(), entry_id, None)
+}
+
+fn finish_dlq_change(
+    meta: &mut RaftMeta,
+    total: usize,
+    entry_id: String,
+    entry: Option<HookDlqEntry<HookEventSummary>>,
+) -> ApplyResult {
     meta.revision = meta.revision.saturating_add(1);
-    let delta = SnapshotDelta {
-        ops: OpsSnapshotDelta {
-            dlq_changes: vec![(entry_id, None)],
-            dlq_bytes: Some(ctx.dlq_bytes.get()),
-            ..OpsSnapshotDelta::default()
-        },
-        ..SnapshotDelta::default()
-    };
+    let delta = SnapshotDelta::from(OpsSnapshotDelta {
+        dlq_changes: vec![(entry_id, entry)],
+        dlq_bytes: Some(total),
+        ..OpsSnapshotDelta::default()
+    });
     Ok((
         ApplyOutcome::Ok {
             revision: meta.revision,
@@ -203,13 +193,10 @@ pub(in crate::store) fn apply_upsert_tenant_quota(
 ) -> ApplyResult {
     TENANT_QUOTAS_TABLE.put(tx, quota.tenant_id.as_bytes(), &quota)?;
 
-    let mut delta = SnapshotDelta {
-        ops: OpsSnapshotDelta {
-            upsert_quotas: vec![quota.clone()],
-            ..OpsSnapshotDelta::default()
-        },
-        ..SnapshotDelta::default()
-    };
+    let mut delta = SnapshotDelta::from(OpsSnapshotDelta {
+        upsert_quotas: vec![quota.clone()],
+        ..OpsSnapshotDelta::default()
+    });
     let sev = if quota.limits.hard_bytes > 0 && quota.limits.warn_at_pct >= 95 {
         EventSeverity::Warning
     } else {
@@ -250,10 +237,9 @@ pub(in crate::store) fn apply_upsert_ilm_policy(
             ..
         } = rule.action
         {
-            let Some(profile) = ({
-                let tbl = tx.open_table(crate::store::STORAGE_PROFILES_TABLE.def())?;
-                crate::store::STORAGE_PROFILES_TABLE.get_from(&tbl, target_id.as_bytes())?
-            }) else {
+            let Some(profile) =
+                crate::store::STORAGE_PROFILES_TABLE.get_write(tx, target_id.as_bytes())?
+            else {
                 return Err(ApplyRejection::not_found(format!(
                     "ILM rule '{}' references unknown storage profile '{target_id}'",
                     rule.id
@@ -274,13 +260,10 @@ pub(in crate::store) fn apply_upsert_ilm_policy(
     }
     ILM_POLICIES_TABLE.put(tx, policy.policy_id.as_bytes(), &policy)?;
 
-    let delta = SnapshotDelta {
-        ops: OpsSnapshotDelta {
-            upsert_ilm_policies: vec![policy],
-            ..OpsSnapshotDelta::default()
-        },
-        ..SnapshotDelta::default()
-    };
+    let delta = SnapshotDelta::from(OpsSnapshotDelta {
+        upsert_ilm_policies: vec![policy],
+        ..OpsSnapshotDelta::default()
+    });
     finish_audited_op(tx, meta, audit, delta)
 }
 
@@ -292,12 +275,9 @@ pub(in crate::store) fn apply_upsert_snapshot_schedule(
 ) -> ApplyResult {
     SNAPSHOT_SCHEDULES_TABLE.put(tx, schedule.schedule_id.as_bytes(), &schedule)?;
 
-    let delta = SnapshotDelta {
-        ops: OpsSnapshotDelta {
-            upsert_snapshot_schedules: vec![schedule],
-            ..OpsSnapshotDelta::default()
-        },
-        ..SnapshotDelta::default()
-    };
+    let delta = SnapshotDelta::from(OpsSnapshotDelta {
+        upsert_snapshot_schedules: vec![schedule],
+        ..OpsSnapshotDelta::default()
+    });
     finish_audited_op(tx, meta, audit, delta)
 }
