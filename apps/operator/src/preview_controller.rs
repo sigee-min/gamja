@@ -275,7 +275,8 @@ impl PreviewController {
         let already_applied =
             !was_expired && cr.obj.data["status"]["lastAppliedDigest"] == spec_digest;
         if !already_applied {
-            cr.set_outcome_condition(APPLYING, APPLYING).await?;
+            cr.save_status_with_outcome(json!({}), APPLYING, APPLYING)
+                .await?;
         }
 
         let resolver_opts = ResolverOptions {
