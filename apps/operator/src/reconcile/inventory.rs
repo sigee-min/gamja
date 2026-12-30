@@ -1,5 +1,6 @@
 //! Watch ownership inventory: committed CR snapshots, Secret reference edges,
 //! live namespace membership epochs, init catchup, staged relists, and per-CR retry backoff.
+//! State that lasts as long as one CR or one namespace membership lives on that record.
 
 use kube::{api::DynamicObject, core::ApiResource};
 use kube_runtime::reflector::ObjectRef;
@@ -8,7 +9,7 @@ use std::{
     ops::Bound,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -33,7 +34,6 @@ pub(super) enum RelatedKind {
 
 impl RelatedKind {
     pub(super) const ALL: [Self; 2] = [Self::Secret, Self::ConfigMap];
-    pub(super) const ALL_BITS: u8 = Self::Secret.bit() | Self::ConfigMap.bit();
 
     pub(super) const fn idx(self) -> usize {
         self as usize
@@ -52,12 +52,13 @@ pub(super) struct CrKey {
 }
 
 /// Committed watch ownership snapshot for one custom resource.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct CrEntry {
     pub(super) uid: String,
-    pub(super) birth_gen: u64,
     pub(super) secrets: BTreeSet<String>,
     pub(super) trigger_hash: Option<u64>,
+    /// Consecutive failed reconciles; shared by every snapshot of the same UID.
+    pub(super) failures: Arc<AtomicU32>,
 }
 
 impl CrEntry {
@@ -68,10 +69,18 @@ impl CrEntry {
     }
 }
 
+/// Init progress of one namespace membership epoch.
+#[derive(Debug, Default)]
+pub(super) struct NamespaceInit {
+    done: u8,
+    /// CRs (name to UID) to reconcile again once the related kind has listed.
+    catchup: [BTreeMap<String, String>; 2],
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct LiveNs {
     pub(super) epoch: u64,
-    pub(super) init: Arc<AtomicU8>,
+    pub(super) init: Arc<parking_lot::Mutex<NamespaceInit>>,
 }
 
 impl LiveNs {
@@ -79,15 +88,9 @@ impl LiveNs {
         *next_epoch = next_epoch.wrapping_add(1);
         Self {
             epoch: *next_epoch,
-            init: Arc::new(AtomicU8::new(0)),
+            init: Arc::default(),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct DelayEntry {
-    birth_gen: u64,
-    secs: u64,
 }
 
 type SecretRefs = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
@@ -240,16 +243,10 @@ fn update_secret_edges(
 pub(super) struct StagedRelist {
     base_gen: u64,
     next_ns_epoch: u64,
-    next_birth_gen: u64,
     committed: CrIndex,
     changed: BTreeMap<CrKey, DynamicObject>,
     live_namespaces: BTreeMap<String, LiveNs>,
     matched_existing_ns: usize,
-}
-
-struct NamespaceInitState {
-    epoch: u64,
-    catchup: [BTreeMap<String, String>; 2],
 }
 
 pub(super) fn defer_drop<T: Send + 'static>(value: T) {
@@ -258,62 +255,24 @@ pub(super) fn defer_drop<T: Send + 'static>(value: T) {
     }
 }
 
-fn prune_map_step<K: Ord + Clone, V>(
-    map: &mut BTreeMap<K, V>,
-    cursor: &mut Option<Option<K>>,
-    budget: &mut usize,
-    keep: impl Fn(&K, &V) -> bool,
-) {
-    let Some(pos) = cursor.as_mut() else {
-        return;
-    };
-    if *budget == 0 {
-        return;
-    }
-    let bound = match pos.as_ref() {
-        Some(k) => (Bound::Excluded(k), Bound::Unbounded),
-        None => (Bound::Unbounded, Bound::Unbounded),
-    };
-    let mut remove = Vec::new();
-    let mut last = None;
-    let mut exhausted = true;
-    for (k, v) in map.range(bound) {
-        if *budget == 0 {
-            exhausted = false;
-            break;
-        }
-        *budget -= 1;
-        last = Some(k.clone());
-        if !keep(k, v) {
-            remove.push(k.clone());
-        }
-    }
-    for k in remove {
-        map.remove(&k);
-    }
-    if exhausted {
-        *cursor = None;
-    } else {
-        *pos = last;
-    }
-}
-
 #[derive(Default)]
 pub(super) struct InventoryInner {
     generation: u64,
     next_ns_epoch: u64,
-    next_birth_gen: u64,
     committed: CrIndex,
     pub(super) live_namespaces: BTreeMap<String, LiveNs>,
-    ns_init: BTreeMap<String, NamespaceInitState>,
     dirty_namespaces: BTreeSet<String>,
     dirty_overflow: bool,
-    delays: BTreeMap<CrKey, DelayEntry>,
-    prune_delays: Option<Option<CrKey>>,
-    prune_ns_init: Option<Option<String>>,
 }
 
 impl InventoryInner {
+    /// The namespace membership, only while it is still the one that began at `epoch`.
+    fn live(&self, ns: &str, epoch: u64) -> Option<&LiveNs> {
+        self.live_namespaces
+            .get(ns)
+            .filter(|live| live.epoch == epoch)
+    }
+
     fn mark_dirty(&mut self, ns: &str) {
         if self.dirty_overflow || self.dirty_namespaces.contains(ns) {
             return;
@@ -341,16 +300,6 @@ impl InventoryInner {
         true
     }
 
-    fn clear_delay(&mut self, key: &CrKey, birth_gen: u64) {
-        if self
-            .delays
-            .get(key)
-            .is_some_and(|d| d.birth_gen == birth_gen)
-        {
-            self.delays.remove(key);
-        }
-    }
-
     fn apply_live(&mut self, key: CrKey, mut entry: CrEntry) -> (bool, bool) {
         let cur = self.committed.entries.get(&key);
         if cur.is_some_and(|cur| cur.same_snapshot(&entry)) {
@@ -358,13 +307,7 @@ impl InventoryInner {
         }
         let new_key = cur.is_none();
         if let Some(cur) = cur.filter(|cur| cur.uid == entry.uid) {
-            entry.birth_gen = cur.birth_gen;
-        } else {
-            if let Some(cur) = cur {
-                self.clear_delay(&key, cur.birth_gen);
-            }
-            self.next_birth_gen = self.next_birth_gen.wrapping_add(1);
-            entry.birth_gen = self.next_birth_gen;
+            entry.failures = Arc::clone(&cur.failures);
         }
         let ns_changed = new_key && self.activate_namespace(&key.namespace);
         self.committed.insert(key, entry);
@@ -373,15 +316,13 @@ impl InventoryInner {
     }
 
     fn delete_live(&mut self, key: &CrKey, uid: &str) -> bool {
-        let Some(old) = self.committed.remove(key, uid) else {
+        if self.committed.remove(key, uid).is_none() {
             return false;
-        };
-        self.clear_delay(key, old.birth_gen);
+        }
         self.generation = self.generation.wrapping_add(1);
         let removed = self.committed.namespace_empty(&key.namespace)
             && self.live_namespaces.remove(&key.namespace).is_some();
         if removed {
-            self.ns_init.remove(&key.namespace);
             self.mark_dirty(&key.namespace);
         }
         removed
@@ -417,7 +358,6 @@ impl WatchInventory {
         StagedRelist {
             base_gen: inner.generation,
             next_ns_epoch: inner.next_ns_epoch,
-            next_birth_gen: inner.next_birth_gen,
             committed: CrIndex::default(),
             changed: BTreeMap::new(),
             live_namespaces: BTreeMap::new(),
@@ -439,9 +379,9 @@ impl WatchInventory {
         }
         let prev = inner.committed.entries.get(&key);
         let changed = prev.is_none_or(|prev| !prev.same_snapshot(&entry));
-        let prev_birth_gen = prev
-            .filter(|prev| prev.uid == entry.uid)
-            .map(|prev| prev.birth_gen);
+        if let Some(prev) = prev.filter(|prev| prev.uid == entry.uid) {
+            entry.failures = Arc::clone(&prev.failures);
+        }
         let prev_live = if first_in_ns {
             inner.live_namespaces.get(&key.namespace).cloned()
         } else {
@@ -455,10 +395,6 @@ impl WatchInventory {
                 prev_live.unwrap_or_else(|| LiveNs::new(&mut staged.next_ns_epoch)),
             );
         }
-        entry.birth_gen = prev_birth_gen.unwrap_or_else(|| {
-            staged.next_birth_gen = staged.next_birth_gen.wrapping_add(1);
-            staged.next_birth_gen
-        });
         if changed {
             staged.changed.insert(key.clone(), obj);
         } else {
@@ -471,7 +407,7 @@ impl WatchInventory {
     pub(super) fn publish_relist(
         &self,
         staged: StagedRelist,
-    ) -> Option<(BTreeMap<CrKey, DynamicObject>, bool)> {
+    ) -> Option<BTreeMap<CrKey, DynamicObject>> {
         let mut inner = self.inner.write();
         if inner.generation != staged.base_gen {
             drop(inner);
@@ -482,51 +418,18 @@ impl WatchInventory {
         let ns_changed = staged.matched_existing_ns != staged.live_namespaces.len() || ns_dropped;
         inner.generation = staged.base_gen.wrapping_add(1);
         inner.next_ns_epoch = inner.next_ns_epoch.max(staged.next_ns_epoch);
-        inner.next_birth_gen = inner.next_birth_gen.max(staged.next_birth_gen);
         let old_committed = std::mem::replace(&mut inner.committed, staged.committed);
         let old_live_ns = std::mem::replace(&mut inner.live_namespaces, staged.live_namespaces);
         let old_dirty = ns_changed.then(|| {
             inner.dirty_overflow = true;
             std::mem::take(&mut inner.dirty_namespaces)
         });
-        if !inner.delays.is_empty() {
-            inner.prune_delays = Some(None);
-        }
-        if !inner.ns_init.is_empty() {
-            inner.prune_ns_init = Some(None);
-        }
-        let needs_prune = inner.prune_delays.is_some() || inner.prune_ns_init.is_some();
         drop(inner);
         if ns_changed {
             self.notify_membership();
         }
         defer_drop((old_committed, old_live_ns, old_dirty));
-        Some((staged.changed, needs_prune))
-    }
-
-    pub(super) fn step_prune(&self, mut budget: usize) -> bool {
-        let mut inner = self.inner.write();
-        let InventoryInner {
-            committed,
-            live_namespaces,
-            delays,
-            ns_init,
-            prune_delays,
-            prune_ns_init,
-            ..
-        } = &mut *inner;
-        prune_map_step(delays, prune_delays, &mut budget, |k, d| {
-            committed
-                .entries
-                .get(k)
-                .is_some_and(|cur| cur.birth_gen == d.birth_gen)
-        });
-        prune_map_step(ns_init, prune_ns_init, &mut budget, |ns, state| {
-            live_namespaces
-                .get(ns)
-                .is_some_and(|live| live.epoch == state.epoch)
-        });
-        prune_delays.is_some() || prune_ns_init.is_some()
+        Some(staged.changed)
     }
 
     pub(super) fn apply_live(&self, key: CrKey, entry: CrEntry) -> bool {
@@ -551,7 +454,8 @@ impl WatchInventory {
         let inner = self.inner.read();
         inner.committed.current(key, uid)?;
         let live = inner.live_namespaces.get(&key.namespace)?;
-        Some((live.epoch, live.init.load(Ordering::Relaxed)))
+        let done = live.init.lock().done;
+        Some((live.epoch, done))
     }
 
     pub(super) fn finish_reconcile_ok(
@@ -561,61 +465,27 @@ impl WatchInventory {
         (epoch, start_done): (u64, u8),
         watch_owned_secrets: bool,
     ) -> Option<bool> {
-        let mut inner = self.inner.write();
+        let inner = self.inner.write();
         let cur = inner.committed.current(key, uid)?;
-        let birth_gen = cur.birth_gen;
-        let has_secret_refs = !cur.secrets.is_empty();
-        inner.clear_delay(key, birth_gen);
-        if start_done == RelatedKind::ALL_BITS {
-            return Some(false);
-        }
-        let Some(live) = inner
-            .live_namespaces
-            .get(&key.namespace)
-            .filter(|live| live.epoch == epoch)
-        else {
+        cur.failures.store(0, Ordering::Relaxed);
+        let Some(live) = inner.live(&key.namespace, epoch) else {
             return Some(false);
         };
-        let cur_done = live.init.load(Ordering::Relaxed);
         let relevant = RelatedKind::ConfigMap.bit()
-            | if watch_owned_secrets || has_secret_refs {
+            | if watch_owned_secrets || !cur.secrets.is_empty() {
                 RelatedKind::Secret.bit()
             } else {
                 0
             };
         let missed = relevant & !start_done;
-        if missed == 0 {
-            return Some(false);
-        }
-        let already_finished = missed & cur_done;
-        let still_pending = missed & !cur_done;
-        if still_pending != 0 {
-            let needs_reset = inner
-                .ns_init
-                .get(&key.namespace)
-                .is_none_or(|s| s.epoch != epoch);
-            if needs_reset {
-                inner.ns_init.insert(
-                    key.namespace.clone(),
-                    NamespaceInitState {
-                        epoch,
-                        catchup: Default::default(),
-                    },
-                );
-            }
-            if let Some(state) = inner
-                .ns_init
-                .get_mut(&key.namespace)
-                .filter(|s| s.epoch == epoch)
-            {
-                for rel in RelatedKind::ALL {
-                    if still_pending & rel.bit() != 0 {
-                        state.catchup[rel.idx()].insert(key.name.clone(), uid.to_owned());
-                    }
-                }
+        let mut init = live.init.lock();
+        let still_pending = missed & !init.done;
+        for rel in RelatedKind::ALL {
+            if still_pending & rel.bit() != 0 {
+                init.catchup[rel.idx()].insert(key.name.clone(), uid.to_owned());
             }
         }
-        Some(already_finished != 0)
+        Some(missed & init.done != 0)
     }
 
     pub(super) fn take_init_catchup(
@@ -625,20 +495,10 @@ impl WatchInventory {
         rel: RelatedKind,
         batch: &mut RefBatch<'_>,
     ) -> Option<bool> {
-        let mut inner = self.inner.write();
-        let InventoryInner {
-            committed,
-            live_namespaces,
-            ns_init,
-            ..
-        } = &mut *inner;
-        let live = live_namespaces.get(ns).filter(|l| l.epoch == epoch)?;
-        let cur_done = live.init.load(Ordering::Relaxed) | rel.bit();
-        live.init.store(cur_done, Ordering::Relaxed);
-        let Some(state) = ns_init.get_mut(ns).filter(|s| s.epoch == epoch) else {
-            return Some(false);
-        };
-        let q = &mut state.catchup[rel.idx()];
+        let inner = self.inner.write();
+        let mut init = inner.live(ns, epoch)?.init.lock();
+        init.done |= rel.bit();
+        let q = &mut init.catchup[rel.idx()];
         while !batch.budget.exhausted() {
             let Some((name, uid)) = q.pop_first() else {
                 break;
@@ -648,15 +508,11 @@ impl WatchInventory {
                 namespace: ns.to_owned(),
                 name,
             };
-            if committed.current(&key, &uid).is_some() {
+            if inner.committed.current(&key, &uid).is_some() {
                 batch.push(ns, &key.name);
             }
         }
-        let has_more = !q.is_empty();
-        if cur_done == RelatedKind::ALL_BITS && state.catchup.iter().all(BTreeMap::is_empty) {
-            ns_init.remove(ns);
-        }
-        Some(has_more)
+        Some(!q.is_empty())
     }
 
     pub(super) fn take_secret_refs_batch(
@@ -668,13 +524,7 @@ impl WatchInventory {
         batch: &mut RefBatch<'_>,
     ) -> Option<(Option<String>, bool)> {
         let inner = self.inner.read();
-        if inner
-            .live_namespaces
-            .get(ns)
-            .is_none_or(|live| live.epoch != epoch)
-        {
-            return None;
-        }
+        inner.live(ns, epoch)?;
         let Some(crs) = inner
             .committed
             .secret_refs
@@ -703,11 +553,7 @@ impl WatchInventory {
     }
 
     pub(super) fn is_live_namespace(&self, ns: &str, epoch: u64) -> bool {
-        self.inner
-            .read()
-            .live_namespaces
-            .get(ns)
-            .is_some_and(|live| live.epoch == epoch)
+        self.inner.read().live(ns, epoch).is_some()
     }
 
     pub(super) fn take_namespace_updates<P>(
@@ -771,19 +617,12 @@ impl WatchInventory {
         sync.cursor.is_some() || inner.dirty_overflow || !inner.dirty_namespaces.is_empty()
     }
 
+    /// Exponential retry delay for this UID: 1 s doubling up to 300 s.
     pub(super) fn record_failure(&self, key: &CrKey, uid: &str) -> Option<Duration> {
-        let mut inner = self.inner.write();
-        let birth_gen = inner.committed.current(key, uid)?.birth_gen;
-        let d = inner
-            .delays
-            .entry(key.clone())
-            .or_insert(DelayEntry { birth_gen, secs: 1 });
-        if d.birth_gen != birth_gen {
-            *d = DelayEntry { birth_gen, secs: 1 };
-        }
-        let delay = Duration::from_secs(d.secs);
-        d.secs = (d.secs * 2).min(300);
-        Some(delay)
+        let inner = self.inner.write();
+        let cur = inner.committed.current(key, uid)?;
+        let failures = cur.failures.fetch_add(1, Ordering::Relaxed);
+        Some(Duration::from_secs((1u64 << failures.min(9)).min(300)))
     }
 
     pub(super) fn stop_all(&self) {
@@ -792,7 +631,6 @@ impl WatchInventory {
             inner.generation = inner.generation.wrapping_add(1);
             let had_live = !inner.live_namespaces.is_empty();
             inner.live_namespaces.clear();
-            inner.ns_init.clear();
             inner.mark_dirty_all();
             had_live
         };
