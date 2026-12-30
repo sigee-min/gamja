@@ -212,7 +212,7 @@ pub(crate) trait WireCodec: Sized {
 
 /// Bridge canonical `Serialize + DeserializeOwned` types onto `binary_serde` with boundary validation.
 macro_rules! serde_wire_codec {
-    ($($ty:ty $(=> $hook:ident)?),+ $(,)?) => {
+    ($($ty:ty $(=> $method:ident $(($field:ident))?)? $(|$value:ident, $limit:ident| $check:expr)?),+ $(,)?) => {
         $(
             impl $crate::table::codec::frame::WireCodec for $ty {
                 #[inline]
@@ -220,24 +220,24 @@ macro_rules! serde_wire_codec {
                     &self,
                     w: &mut $crate::table::codec::Writer<'_, B>,
                 ) -> model::Result<()> {
-                    $( $crate::table::codec::frame::serde_wire_codec!(@enc $hook, self, w); )?
+                    $( self.$method($(w.$field)?)?; )?
                     w.write_serde(self)
                 }
                 #[inline]
                 fn wire_decode(r: &mut $crate::table::codec::Reader<'_>) -> model::Result<Self> {
                     let val: Self = r.read_serde()?;
-                    $( $crate::table::codec::frame::serde_wire_codec!(@dec $hook, val, r); )?
+                    $( val.$method($(r.$field)?)?; )?
+                    $(
+                        let $value = &val;
+                        let $limit = r.max_item_bytes;
+                        let result: model::Result<()> = $check;
+                        result?;
+                    )?
                     Ok(val)
                 }
             }
         )+
     };
-    (@enc validate, $s:ident, $_w:ident) => { $s.validate()?; };
-    (@dec validate, $v:ident, $_r:ident) => { $v.validate()?; };
-    (@enc validate_limit, $s:ident, $w:ident) => { $s.validate_with_limit($w.max_item_bytes)?; };
-    (@dec validate_limit, $v:ident, $r:ident) => { $v.validate_with_limit($r.max_item_bytes)?; };
-    (@enc decode_validate_limit, $_s:ident, $_w:ident) => {};
-    (@dec decode_validate_limit, $v:ident, $r:ident) => { $v.validate_with_limit($r.max_item_bytes)?; };
 }
 
 impl<T: WireCodec> WireCodec for Box<T> {
