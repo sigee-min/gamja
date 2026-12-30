@@ -301,6 +301,7 @@ pub enum DeletionPolicy {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Scope<'a> {
     Unknown,
+    AnyCluster,
     Global,
     Cluster(&'a str),
 }
@@ -323,10 +324,6 @@ impl<'a> PhysicalIdentity<'a> {
         Self { kind, name, scope }
     }
 
-    pub(crate) fn known(self) -> Option<Self> {
-        (self.scope != Scope::Unknown).then_some(self)
-    }
-
     pub(crate) fn stored(kind: ResourceKind, item: &'a super::InventoryItem) -> Self {
         Self::new(
             kind,
@@ -341,24 +338,61 @@ impl<'a> PhysicalIdentity<'a> {
             .or_else(|| desired["cluster"].as_str());
         Self::new(kind, name, cluster)
     }
+}
 
-    /// Inventory cannot prove disjointness when either cluster is unresolved.
-    pub(crate) fn lookup<T>(self, names: &BTreeMap<Self, T>) -> Option<&T> {
-        match self.scope {
-            Scope::Global => names.get(&self),
-            Scope::Cluster(_) => names.get(&self).or_else(|| {
-                names.get(&Self {
-                    scope: Scope::Unknown,
-                    ..self
-                })
-            }),
-            // Unknown sorts before every cluster for this kind and name.
-            Scope::Unknown => names
-                .range(self..)
-                .next()
-                .filter(|(key, _)| key.kind == self.kind && key.name == self.name)
-                .map(|(_, value)| value),
+/// Two distinct witnesses suffice when a lookup excludes at most one address.
+#[derive(Default)]
+pub(crate) struct Owners<'a>([Option<&'a ResourceAddr>; 2]);
+
+impl<'a> Owners<'a> {
+    pub(crate) fn insert(&mut self, addr: &'a ResourceAddr) {
+        if self.0[0].is_none() {
+            self.0[0] = Some(addr);
+        } else if self.0[0] != Some(addr) && self.0[1].is_none() {
+            self.0[1] = Some(addr);
         }
+    }
+
+    pub(crate) fn other(&self, except: Option<&ResourceAddr>) -> Option<&'a ResourceAddr> {
+        self.0
+            .into_iter()
+            .flatten()
+            .find(|addr| Some(*addr) != except)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PhysicalOwners<'a>(BTreeMap<PhysicalIdentity<'a>, Owners<'a>>);
+
+impl<'a> PhysicalOwners<'a> {
+    pub(crate) fn insert(&mut self, key: PhysicalIdentity<'a>, addr: &'a ResourceAddr) {
+        self.0.entry(key).or_default().insert(addr);
+        if matches!(key.scope, Scope::Cluster(_)) {
+            self.0
+                .entry(PhysicalIdentity {
+                    scope: Scope::AnyCluster,
+                    ..key
+                })
+                .or_default()
+                .insert(addr);
+        }
+    }
+
+    pub(crate) fn find(
+        &self,
+        key: PhysicalIdentity<'_>,
+        except: Option<&ResourceAddr>,
+    ) -> Option<&'a ResourceAddr> {
+        let lookup = |scope| {
+            self.0
+                .get(&PhysicalIdentity { scope, ..key })?
+                .other(except)
+        };
+        lookup(key.scope).or_else(|| match key.scope {
+            Scope::Cluster(_) => lookup(Scope::Unknown),
+            Scope::Unknown => lookup(Scope::AnyCluster),
+            _ => None,
+        })
     }
 }
 

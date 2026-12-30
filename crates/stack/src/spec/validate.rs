@@ -696,9 +696,10 @@ pub fn validate_for_branch(
         let addr = &res.addr;
         let path = res.path.as_str();
         let meta = spec.resource_meta(addr.kind, &addr.logical);
-        if let Some(key) = PhysicalIdentity::new(addr.kind, meta.physical, meta.cluster).known() {
-            main_names.insert(key, path);
-        }
+        main_names.insert(
+            PhysicalIdentity::new(addr.kind, meta.physical, meta.cluster),
+            path,
+        );
         if meta.on_branch == OnBranch::Skip {
             continue;
         }
@@ -732,9 +733,7 @@ pub fn validate_for_branch(
     }
     let mut seen = BTreeMap::new();
     for (kind, suffixed, cluster, path) in &candidates {
-        let Some(key) = PhysicalIdentity::new(*kind, suffixed, *cluster).known() else {
-            continue;
-        };
+        let key = PhysicalIdentity::new(*kind, suffixed, *cluster);
         if let Some(other) = seen.insert(key, *path) {
             errors.push(SpecError::new(
                 path,
@@ -742,7 +741,7 @@ pub fn validate_for_branch(
                 format!("branch physical name `{suffixed}` collides with {other}"),
             ));
         }
-        if let Some(other) = key.lookup(&main_names)
+        if let Some(other) = main_names.get(&key)
             && other != path
         {
             errors.push(SpecError::new(

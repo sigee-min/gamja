@@ -139,7 +139,7 @@ pub(super) async fn describe(
     let mut prepared = node.clone();
     let d = &mut prepared.desired;
     if d.get("adminSecret").is_some() {
-        let cluster = d["cluster"].as_str().unwrap_or("default");
+        let cluster = text(&d["cluster"])?;
         if let Some(old) = review.record.and_then(|r| r.inventory().get(&node.addr))
             && old.context["cluster"] != cluster
         {

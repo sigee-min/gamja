@@ -476,6 +476,15 @@ fn preview_spec_validates_defaults_ttl_bounds_and_branch_rules() {
     }
     preview.stack = decode(input);
     validate_preview(&preview, "pr-1").unwrap();
+    for db in preview.stack.rdb.values_mut() {
+        db.cluster = None;
+    }
+    preview.stack.rdb.get_mut("west").unwrap().name = Some("east--pr-1".into());
+    let errors = validate_preview(&preview, "pr-1").unwrap_err();
+    for path in ["/stack/rdb/east", "/stack/rdb/west/roles/app"] {
+        assert_error(&errors, SpecErrorKind::InvalidName, path);
+    }
+    preview.stack.rdb.clear();
     let functions = &mut preview.stack.functions;
     let mut second = functions["ingest"].clone();
     second.name = Some("ingest--pr-1".into());

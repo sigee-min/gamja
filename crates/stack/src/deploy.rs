@@ -9,7 +9,7 @@ use crate::{
         apply::{BranchApplyContext, OwnedBranchTransition},
         canonical_json_digest,
         plan::BranchPlanContext,
-        types::PhysicalIdentity,
+        types::{PhysicalIdentity, PhysicalOwners},
     },
     lower::{TargetResolver, lower},
     outputs::Outputs,
@@ -612,16 +612,16 @@ fn assert_no_main_overlap<'a>(
     main: &DeploymentRecord,
     branch: impl Iterator<Item = Claim<'a>>,
 ) -> Result<(), DeployError> {
-    let mut names = BTreeMap::new();
+    let mut names = PhysicalOwners::default();
     let mut ids = BTreeSet::new();
     for claim in claims(main) {
-        names.insert(claim.identity, ());
+        names.insert(claim.identity, claim.addr);
         if let Some(id) = claim.id {
             ids.insert((claim.addr.kind, id));
         }
     }
     for claim in branch {
-        if claim.identity.lookup(&names).is_some()
+        if names.find(claim.identity, None).is_some()
             || claim
                 .id
                 .is_some_and(|id| ids.contains(&(claim.addr.kind, id)))

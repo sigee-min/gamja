@@ -977,21 +977,19 @@ async fn deploy_destroy_idempotency_crash_resume_and_main_overlap_guard() {
         plan_api().await,
         Err(DeployError::MainInventoryOverlap { .. })
     ));
+    let role = |context| JournalEntry::Committed {
+        addr: ResourceAddr::rdb_role("old", "app--pr-1").unwrap(),
+        context,
+        id: PhysicalId("role-id".into()),
+        physical: PhysicalName("app--pr-1".into()),
+        digest: Digest::default(),
+        deletion: DeletionPolicy::Delete,
+        adopted: false,
+        deps: vec![],
+        bindings: vec![],
+    };
     client
-        .journal_entry(
-            &target,
-            JournalEntry::Committed {
-                addr: ResourceAddr::rdb_role("old", "app--pr-1").unwrap(),
-                context: json!({"cluster":"north"}),
-                id: PhysicalId("role-id".into()),
-                physical: PhysicalName("app--pr-1".into()),
-                digest: Digest::default(),
-                deletion: DeletionPolicy::Delete,
-                adopted: false,
-                deps: vec![],
-                bindings: vec![],
-            },
-        )
+        .journal_entry(&target, role(json!({"cluster":"north"})))
         .await;
     let db = |name, cluster| {
         format!(
@@ -999,19 +997,31 @@ async fn deploy_destroy_idempotency_crash_resume_and_main_overlap_guard() {
         )
     };
     let roles = |cluster| remote(&(db("one", "cluster = 'east'") + &db("two", cluster)));
-    let same = roles("cluster = 'east'");
-    assert!(
-        validate_for_branch(&same, &branch)
-            .unwrap_err()
-            .iter()
-            .any(|e| e.kind == SpecErrorKind::InvalidName && e.path == "/rdb/two/roles/app")
-    );
-    let distinct = roles("cluster = 'west'");
-    let plan = plan_branch(&client, &distinct, &branch, "cli", &opts)
-        .await
-        .unwrap();
-    assert!(plan.errors.is_empty(), "{:?}", plan.errors);
-    for scope in ["cluster = 'north'", ""] {
+    let calls = client.calls.load(SeqCst);
+    for (first, second) in [
+        ("cluster = 'east'", "cluster = 'east'"),
+        ("", ""),
+        ("", "cluster = 'default'"),
+    ] {
+        let same = remote(&(db("one", first) + &db("two", second)));
+        assert!(
+            matches!(plan_branch(&client, &same, &branch, "cli", &opts).await,
+            Err(DeployError::Validation(errors)) if errors.iter().any(|e| e.kind == SpecErrorKind::InvalidName && e.path == "/rdb/two/roles/app"))
+        );
+    }
+    assert_eq!(client.calls.load(SeqCst), calls);
+    for distinct in [roles("cluster = 'west'"), roles("")] {
+        let plan = plan_branch(&client, &distinct, &branch, "cli", &opts)
+            .await
+            .unwrap();
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    }
+    for (scope, context) in [
+        ("cluster = 'north'", json!({"cluster":"north"})),
+        ("", json!({"cluster":"default"})),
+        ("cluster = 'west'", json!(null)),
+    ] {
+        client.journal_entry(&target, role(context)).await;
         assert!(
             matches!(deploy_branch(&client, &roles(scope), &branch, "cli", &opts).await,
             Err(DeployError::MainInventoryOverlap { addr, .. }) if addr.kind == ResourceKind::RdbRole)

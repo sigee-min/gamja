@@ -5,8 +5,8 @@ use crate::engine::error::{EngineError, PlanError};
 use crate::engine::graph::ResourceGraph;
 use crate::engine::state::{DeploymentRecord, InventoryItem};
 use crate::engine::types::{
-    Change, ChangeAction, ChangeReason, DeletionPolicy, FieldDiff, Live, PhysicalIdentity,
-    ResourceAddr,
+    Change, ChangeAction, ChangeReason, DeletionPolicy, FieldDiff, Live, Owners, PhysicalIdentity,
+    PhysicalOwners, ResourceAddr,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -20,16 +20,8 @@ pub(super) fn validate_unique_ownership(
     existing: &BTreeMap<ResourceAddr, InventoryItem>,
     errors: &mut Vec<PlanError>,
 ) {
-    fn check(addr: &ResourceAddr, other: &ResourceAddr, errors: &mut Vec<PlanError>) {
-        if other != addr {
-            errors.push(PlanError::PhysicalConflict {
-                addr: addr.clone(),
-                other: other.clone(),
-            });
-        }
-    }
     let mut ids = HashMap::with_capacity(record.inventory().len());
-    let mut names: BTreeMap<_, &ResourceAddr> = BTreeMap::new();
+    let mut names = PhysicalOwners::default();
     let stored = record
         .inventory()
         .iter()
@@ -50,13 +42,21 @@ pub(super) fn validate_unique_ownership(
         )
     });
     for (addr, key, id) in stored.chain(desired) {
+        let mut check = |other: Option<&ResourceAddr>| {
+            if let Some(other) = other {
+                errors.push(PlanError::PhysicalConflict {
+                    addr: addr.clone(),
+                    other: other.clone(),
+                });
+            }
+        };
         if let Some(id) = id {
-            check(addr, ids.entry((addr.kind, id)).or_insert(addr), errors);
+            let owners = ids.entry((addr.kind, id)).or_insert_with(Owners::default);
+            check(owners.other(Some(addr)));
+            owners.insert(addr);
         }
-        if let Some(&other) = key.lookup(&names) {
-            check(addr, other, errors);
-        }
-        names.entry(key).or_insert(addr);
+        check(names.find(key, Some(addr)));
+        names.insert(key, addr);
     }
 }
 

@@ -27,6 +27,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+impl<S: SecretReference> RdbDatabaseSpec<S> {
+    fn effective_cluster(&self) -> &str {
+        self.cluster.as_deref().unwrap_or("default")
+    }
+}
+
 /// Resolved spec metadata for one logical resource (nested sub-resources inherit parent fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResourceMeta<'a> {
@@ -140,7 +146,7 @@ impl StackSpec {
                 crate::engine::ResourceAddr::split_rdb_role(logical).unwrap_or(("", logical));
             let parent = self.rdb.get(db);
             return ResourceMeta {
-                cluster: parent.and_then(|d| d.cluster.as_deref()),
+                cluster: parent.map(RdbDatabaseSpec::effective_cluster),
                 physical: role,
                 has_override: false,
                 fifo: false,
@@ -166,7 +172,7 @@ impl StackSpec {
             }),
             K::Table => meta!(self.tables),
             K::RdbDatabase => self.rdb.get(logical).map(|db| {
-                cluster = db.cluster.as_deref();
+                cluster = Some(db.effective_cluster());
                 (db.name.as_deref(), false, db.on_branch, db.deletion_policy)
             }),
             K::KvCluster => meta!(self.kv),
