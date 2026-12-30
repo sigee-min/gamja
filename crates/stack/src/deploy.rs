@@ -438,18 +438,24 @@ async fn create_and_record_stack_branch(
             Ok(created)
         }
         Err(err) => {
-            if matches!(
-                err,
-                StackBranchError::StackExists(_)
-                    | StackBranchError::InvalidArgument(_)
-                    | StackBranchError::MemberNotFound { .. }
-                    | StackBranchError::Unauthorized(_)
-                    | StackBranchError::UnsupportedService(_)
-            ) {
-                let _ = client
-                    .journal_deployment(branch_target, lease, JournalEntry::StackBranchCleared)
-                    .await;
-            }
+            let refusal = match err {
+                StackBranchError::StackExists(_) => "StackExists",
+                StackBranchError::InvalidArgument(_) => "InvalidArgument",
+                StackBranchError::MemberNotFound { .. } => "MemberNotFound",
+                StackBranchError::Unauthorized(_) => "Unauthorized",
+                StackBranchError::UnsupportedService(_) => "UnsupportedService",
+                _ => return Err(DeployError::Branch(err)),
+            };
+            // Never include request data or free-form rejection details in cleanup errors.
+            client
+                .journal_deployment(branch_target, lease, JournalEntry::StackBranchCleared)
+                .await
+                .map_err(|error| match error {
+                    StateError::Storage(_) => StateError::Storage(format!(
+                        "failed to clear stack branch create intent after {refusal}"
+                    )),
+                    other => other,
+                })?;
             // Exact replay cannot return StackExists for our intent. Never adopt by name.
             if matches!(err, StackBranchError::StackExists(_)) {
                 if let Ok(Some(existing)) = client.get_stack_branch(&sb_name).await {
