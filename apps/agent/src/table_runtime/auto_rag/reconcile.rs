@@ -14,15 +14,14 @@ use super::{
 };
 use contracts::{
     auto_rag::{
-        AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, BucketAutoIndexJobRecord,
-        PolicyBinding, ReconcileBucketAutoIndexResp, bucket_auto_index_policy_id,
+        AutoRagEventKind, AutoRagPolicy, BucketAutoIndexJobRecord, PolicyBinding,
+        ReconcileBucketAutoIndexResp, bucket_auto_index_policy_id,
     },
     table::TableId,
     validation::validate_bucket_name,
 };
 use model::{DatasetId, Error, Result, io, time::now_ms};
 use std::{
-    cmp::Ordering,
     collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
@@ -35,13 +34,6 @@ const MAX_RECONCILE_STATES: usize = 16;
 const MAX_RECONCILE_ERROR_LEN: usize = 256;
 const RECONCILE_RETRY_BASE_MS: u64 = 1_000;
 pub(super) const DEFAULT_DISCOVERY_BUDGET: usize = 16;
-
-enum ReconcileDisposition {
-    NoWork,
-    IndexedDoc,
-    DeletedOrphan,
-    Failed(String),
-}
 
 enum ReconcileTurn {
     Paused,
@@ -374,6 +366,98 @@ impl ReconcileState {
             failed_keys: 0,
             first_error: None,
         }
+    }
+
+    fn repair_object(
+        &mut self,
+        ctx: &ReconcileContext<'_>,
+        object_key: String,
+        obj: Option<AutoRagListedObject>,
+    ) -> Result<()> {
+        let is_put = obj.is_some();
+        let mut evt = synthetic_object_event(
+            synthetic_event_id()?,
+            if is_put {
+                AutoRagEventKind::Put
+            } else {
+                AutoRagEventKind::Delete
+            },
+            &ctx.policy.source_bucket,
+            object_key,
+            obj,
+            now_ms(),
+            None,
+        );
+        // For offline readers without SourceAuthority, verify delete candidates are still
+        // absent or oversized so a live PUT arriving between slices is never deleted.
+        if !ctx.worker.has_source()
+            && (is_put || ctx.policy.matches_object(&evt.bucket, &evt.object_key))
+        {
+            match ctx.reader.read_object(
+                &evt.bucket,
+                &evt.object_key,
+                None,
+                ctx.policy.max_object_bytes,
+            ) {
+                Ok(Some(bytes)) if is_put => evt.payload = Some(bytes),
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) | Err(Error::NotFound) if is_put => return Ok(()),
+                Ok(None) | Err(Error::NotFound) => {}
+                Err(err) => {
+                    let outcome = ctx.worker.record_policy_failure(ctx.policy, &evt, &err)?;
+                    self.record_failure(outcome.error.unwrap_or_else(|| err.to_string()));
+                    return Ok(());
+                }
+            }
+        }
+
+        let generation = self.authority.generation;
+        let load = || {
+            ctx.worker.get_index_record_for_generation(
+                &ctx.policy.policy_id,
+                generation,
+                &evt.bucket,
+                &evt.object_key,
+            )
+        };
+        let prev = load()?;
+        let outcome = ctx.worker.process_event_for_generation(
+            ctx.policy,
+            &evt,
+            Some(self.authority.table_id),
+            generation,
+            true,
+        )?;
+        if !outcome.succeeded {
+            self.record_failure(
+                outcome
+                    .error
+                    .unwrap_or_else(|| format!("failed to reconcile {}", evt.object_key)),
+            );
+            return Ok(());
+        }
+        let count = if outcome.deleted_chunks > 0 {
+            &mut self.deleted_orphans
+        } else if outcome.indexed_chunks > 0 {
+            &mut self.enqueued_missing_or_stale
+        } else {
+            match (prev, load()?) {
+                (Some(_), None) => &mut self.deleted_orphans,
+                (None, Some(_)) => &mut self.enqueued_missing_or_stale,
+                (Some(a), Some(b))
+                    if a.derivation != b.derivation
+                        || a.committed != b.committed
+                        || a.source_etag != b.source_etag
+                        || a.source_chunk_hashes != b.source_chunk_hashes
+                        || a.chunk_item_keys != b.chunk_item_keys =>
+                {
+                    &mut self.enqueued_missing_or_stale
+                }
+                _ => return Ok(()),
+            }
+        };
+        *count = count.saturating_add(1);
+        Ok(())
     }
 
     fn record_failure(&mut self, err: String) {
@@ -779,55 +863,28 @@ impl AutoRagRuntime {
                 continue;
             }
 
-            let ord = match (state.source_buf.front(), state.idx_buf.front()) {
-                (None, None) => {
-                    return self.finish_reconcile_job(state, ctx.policy);
-                }
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (Some(b_obj), Some((i_key, _))) => b_obj.key.as_str().cmp(i_key.as_str()),
-            };
+            if state.source_buf.is_empty() && state.idx_buf.is_empty() {
+                return self.finish_reconcile_job(state, policy);
+            }
             if budget.keys_left == 0 {
                 return Ok(ReconcileTurn::Paused);
             }
             budget.keys_left -= 1;
 
-            let disposition = match ord {
-                Ordering::Less => {
-                    let Some(obj) = state.source_buf.pop_front() else {
-                        continue;
-                    };
-                    reconcile_entry(ctx, state, obj.key.clone(), Some(obj))?
+            // Consume the smaller key, advancing both streams on a tie.
+            if let Some((key, _)) = state
+                .idx_buf
+                .pop_front_if(|(key, _)| state.source_buf.front().is_none_or(|obj| *key < obj.key))
+            {
+                state.repair_object(ctx, key, None)?;
+            } else if let Some(obj) = state.source_buf.pop_front() {
+                if let Some((_, etag)) = state.idx_buf.pop_front_if(|(key, _)| *key == obj.key)
+                    && !worker.has_source()
+                    && etag.as_deref() == Some(obj.etag.as_str())
+                {
+                    continue;
                 }
-                Ordering::Greater => {
-                    let Some((key, _)) = state.idx_buf.pop_front() else {
-                        continue;
-                    };
-                    reconcile_entry(ctx, state, key, None)?
-                }
-                Ordering::Equal => {
-                    let (Some(obj), Some((_, i_etag))) =
-                        (state.source_buf.pop_front(), state.idx_buf.pop_front())
-                    else {
-                        continue;
-                    };
-                    if ctx.worker.has_source() || i_etag.as_deref() != Some(obj.etag.as_str()) {
-                        reconcile_entry(ctx, state, obj.key.clone(), Some(obj))?
-                    } else {
-                        ReconcileDisposition::NoWork
-                    }
-                }
-            };
-            match disposition {
-                ReconcileDisposition::IndexedDoc => {
-                    state.enqueued_missing_or_stale =
-                        state.enqueued_missing_or_stale.saturating_add(1);
-                }
-                ReconcileDisposition::DeletedOrphan => {
-                    state.deleted_orphans = state.deleted_orphans.saturating_add(1);
-                }
-                ReconcileDisposition::Failed(err) => state.record_failure(err),
-                ReconcileDisposition::NoWork => {}
+                state.repair_object(ctx, obj.key.clone(), Some(obj))?;
             }
         }
     }
@@ -890,104 +947,4 @@ impl AutoRagRuntime {
             reconciled_at_ms,
         }))
     }
-}
-
-fn reconcile_entry(
-    ctx: &ReconcileContext<'_>,
-    state: &ReconcileState,
-    object_key: String,
-    obj: Option<AutoRagListedObject>,
-) -> Result<ReconcileDisposition> {
-    let is_put = obj.is_some();
-    let mut evt = synthetic_object_event(
-        synthetic_event_id()?,
-        if is_put {
-            AutoRagEventKind::Put
-        } else {
-            AutoRagEventKind::Delete
-        },
-        &ctx.policy.source_bucket,
-        object_key,
-        obj,
-        now_ms(),
-        None,
-    );
-    // For offline readers without SourceAuthority, verify delete candidates are still
-    // absent or oversized so a live PUT arriving between slices is never deleted.
-    if !ctx.worker.has_source()
-        && (is_put || ctx.policy.matches_object(&evt.bucket, &evt.object_key))
-    {
-        match ctx.reader.read_object(
-            &evt.bucket,
-            &evt.object_key,
-            None,
-            ctx.policy.max_object_bytes,
-        ) {
-            Ok(Some(bytes)) if is_put => evt.payload = Some(bytes),
-            Ok(Some(_)) => return Ok(ReconcileDisposition::NoWork),
-            Ok(None) | Err(Error::NotFound) if is_put => return Ok(ReconcileDisposition::NoWork),
-            Ok(None) | Err(Error::NotFound) => {}
-            Err(err) => {
-                let outcome = ctx.worker.record_policy_failure(ctx.policy, &evt, &err)?;
-                return Ok(ReconcileDisposition::Failed(
-                    outcome.error.unwrap_or_else(|| err.to_string()),
-                ));
-            }
-        }
-    }
-    process_and_classify(
-        ctx.policy,
-        ctx.worker,
-        &evt,
-        state.authority.table_id,
-        state.authority.generation,
-    )
-}
-
-fn process_and_classify(
-    policy: &AutoRagPolicy,
-    worker: &AutoRagWorker,
-    evt: &AutoRagObjectEvent,
-    table_id: TableId,
-    generation: u64,
-) -> Result<ReconcileDisposition> {
-    let prev = worker.get_index_record_for_generation(
-        &policy.policy_id,
-        generation,
-        &evt.bucket,
-        &evt.object_key,
-    )?;
-    let outcome =
-        worker.process_event_for_generation(policy, evt, Some(table_id), generation, true)?;
-    if !outcome.succeeded {
-        return Ok(ReconcileDisposition::Failed(outcome.error.unwrap_or_else(
-            || format!("failed to reconcile {}", evt.object_key),
-        )));
-    }
-    if outcome.deleted_chunks > 0 {
-        return Ok(ReconcileDisposition::DeletedOrphan);
-    }
-    if outcome.indexed_chunks > 0 {
-        return Ok(ReconcileDisposition::IndexedDoc);
-    }
-    let after = worker.get_index_record_for_generation(
-        &policy.policy_id,
-        generation,
-        &evt.bucket,
-        &evt.object_key,
-    )?;
-    Ok(match (prev.as_ref(), after.as_ref()) {
-        (Some(_), None) => ReconcileDisposition::DeletedOrphan,
-        (None, Some(_)) => ReconcileDisposition::IndexedDoc,
-        (Some(a), Some(b))
-            if a.derivation != b.derivation
-                || a.committed != b.committed
-                || a.source_etag != b.source_etag
-                || a.source_chunk_hashes != b.source_chunk_hashes
-                || a.chunk_item_keys != b.chunk_item_keys =>
-        {
-            ReconcileDisposition::IndexedDoc
-        }
-        _ => ReconcileDisposition::NoWork,
-    })
 }
