@@ -248,6 +248,34 @@ impl Supervisor {
         }
     }
 
+    async fn release(&self, worker: &DrainingWorker, deadline: Option<Instant>) {
+        if !worker.release_lease {
+            return;
+        }
+        let slot = &worker.slot;
+        let release =
+            self.store
+                .release_esm_lease(&slot.namespace, &slot.uuid, &self.config.owner_id);
+        let (phase, outcome) = match deadline {
+            Some(end) => ("shutdown", tokio::time::timeout_at(end, release).await),
+            None => ("retirement", Ok(release.await)),
+        };
+        let category = match outcome {
+            Ok(Ok(())) => return,
+            Ok(Err(_)) => "metadata",
+            Err(_) => "deadline",
+        };
+        model::log::warn(
+            COMPONENT,
+            "ESM lease release unconfirmed",
+            &[
+                model::log::Field::str("uuid", &slot.uuid),
+                model::log::Field::str("phase", phase),
+                model::log::Field::str("category", category),
+            ],
+        );
+    }
+
     async fn shutdown_drain(&self, deadline: Instant, mut remaining: Vec<DrainingWorker>) {
         remaining.sort_by(|a, b| {
             (&a.slot.namespace, &a.slot.uuid).cmp(&(&b.slot.namespace, &b.slot.uuid))
@@ -273,27 +301,10 @@ impl Supervisor {
 
             if let Some(idx) = finished_idx {
                 let worker = remaining.remove(idx);
-                if worker.release_lease {
-                    if Instant::now() >= deadline {
-                        break 'drain;
-                    }
-                    let release_fut = self.store.release_esm_lease(
-                        &worker.slot.namespace,
-                        &worker.slot.uuid,
-                        &self.config.owner_id,
-                    );
-                    if tokio::time::timeout_at(deadline, release_fut)
-                        .await
-                        .is_err()
-                    {
-                        model::log::warn(
-                            COMPONENT,
-                            "timed out releasing ESM lease during shutdown",
-                            &[model::log::Field::str("uuid", &worker.slot.uuid)],
-                        );
-                        break 'drain;
-                    }
+                if Instant::now() >= deadline {
+                    break 'drain;
                 }
+                self.release(&worker, Some(deadline)).await;
             } else {
                 for worker in &mut remaining {
                     if Instant::now() >= deadline
@@ -326,18 +337,9 @@ impl Supervisor {
             .map(|(k, _)| k.clone())
             .collect();
         for key in finished {
-            if let Some(worker) = workers.draining.remove(&key) {
-                let _ = worker.slot.handle.await;
-                if worker.release_lease {
-                    let _ = self
-                        .store
-                        .release_esm_lease(
-                            &worker.slot.namespace,
-                            &worker.slot.uuid,
-                            &self.config.owner_id,
-                        )
-                        .await;
-                }
+            if let Some(mut worker) = workers.draining.remove(&key) {
+                let _ = (&mut worker.slot.handle).await;
+                self.release(&worker, None).await;
             }
         }
     }

@@ -13,7 +13,7 @@ use contracts::{
     },
     table::{PlatformTableClient, TablePort},
 };
-use contracts_test_support::{InlineOnly, MemObjects, MemTable};
+use contracts_test_support::{HookedTable, InlineOnly, MemObjects, MemTable};
 use function::{
     FunctionError, FunctionResult, FunctionService,
     aws::{
@@ -553,6 +553,20 @@ async fn ac2_standard_and_fifo_sqs_trigger_and_delete_on_success() {
     }
 }
 
+async fn check_takeover(store: &PlatformFunctionMetadataStore, uuid: &str, expiry: u64) {
+    for now_ms in [expiry - 1, expiry] {
+        let req = EsmLeaseRequest {
+            namespace: NS,
+            uuid,
+            owner: "b",
+            now_ms,
+            ttl_ms: 250,
+        };
+        let next = store.acquire_or_renew_esm_lease(req).await.unwrap();
+        assert_eq!(next.is_some(), now_ms == expiry);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn shutdown_during_discovery_or_renewal() {
     use tokio::time::{Instant, advance};
@@ -582,7 +596,7 @@ async fn shutdown_during_discovery_or_renewal() {
             entered.send(()).unwrap();
             let _ = blocked.lock().recv();
         };
-        let hook = contracts_test_support::HookedTable::new(table.clone());
+        let hook = HookedTable::new(table.clone());
         let hook = if renew {
             let puts = AtomicUsize::new(0);
             hook.on_put(move |port, req| {
@@ -633,19 +647,7 @@ async fn shutdown_during_discovery_or_renewal() {
         let lease = schedule::lease(&metadata).await;
         assert_eq!(lease.owner.as_deref(), forced.then_some("a"));
         if forced {
-            for now_ms in [lease.expires_at_ms - 1, lease.expires_at_ms] {
-                let next = metadata
-                    .acquire_or_renew_esm_lease(EsmLeaseRequest {
-                        namespace: NS,
-                        uuid: &uuid,
-                        owner: "b",
-                        now_ms,
-                        ttl_ms: 250,
-                    })
-                    .await
-                    .unwrap();
-                assert_eq!(next.is_some(), now_ms == lease.expires_at_ms);
-            }
+            check_takeover(&metadata, &uuid, lease.expires_at_ms).await;
         }
     }
 }
