@@ -12,11 +12,11 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::Poll,
     time::Duration,
 };
-use tokio::{sync::watch, task::JoinHandle, time::Instant};
-use tokio_util::sync::CancellationToken;
+use tokio::{sync::watch, time::Instant};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 const COMPONENT: &str = "gamja-function-esm";
 const ENABLED_PAGE_SIZE: usize = 100;
@@ -57,50 +57,12 @@ impl EsmSupervisorConfig {
     }
 }
 
-struct AbortOnDrop(Option<JoinHandle<()>>);
-
-impl AbortOnDrop {
-    fn new(handle: JoinHandle<()>) -> Self {
-        Self(Some(handle))
-    }
-
-    fn is_finished(&self) -> bool {
-        self.0.as_ref().is_none_or(JoinHandle::is_finished)
-    }
-
-    fn poll_join(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        let Some(handle) = self.0.as_mut() else {
-            return Poll::Ready(());
-        };
-        if Pin::new(handle).poll(cx).is_ready() {
-            self.0 = None;
-            return Poll::Ready(());
-        }
-        Poll::Pending
-    }
-
-    async fn join_mut(&mut self) {
-        if let Some(handle) = self.0.as_mut() {
-            let _ = handle.await;
-        }
-        self.0 = None;
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
 struct WorkerSlot {
     namespace: String,
     uuid: String,
     config_tx: watch::Sender<WorkerState>,
     lease_expires_at_ms: u64,
-    handle: AbortOnDrop,
+    handle: AbortOnDropHandle<()>,
 }
 
 enum LeaseRenewal {
@@ -124,7 +86,7 @@ struct DrainingWorker {
 pub struct EsmSupervisor {
     cancel: CancellationToken,
     shutdown_tx: watch::Sender<Option<Instant>>,
-    handle: AbortOnDrop,
+    handle: AbortOnDropHandle<()>,
 }
 
 impl EsmSupervisor {
@@ -153,7 +115,7 @@ impl EsmSupervisor {
         Self {
             cancel,
             shutdown_tx,
-            handle: AbortOnDrop::new(handle),
+            handle: AbortOnDropHandle::new(handle),
         }
     }
 
@@ -163,7 +125,7 @@ impl EsmSupervisor {
         let deadline = Instant::now() + timeout;
         self.shutdown_tx.send_replace(Some(deadline));
         self.cancel.cancel();
-        self.handle.join_mut().await;
+        let _ = (&mut self.handle).await;
     }
 }
 
@@ -350,7 +312,7 @@ impl Supervisor {
         // period for joins, then abort survivors on drop and leave leases to expire.
         let _ = tokio::time::timeout_at(deadline + FORCE_ABORT_GRACE, async {
             for worker in &mut remaining {
-                worker.slot.handle.join_mut().await;
+                let _ = (&mut worker.slot.handle).await;
             }
         })
         .await;
@@ -364,8 +326,8 @@ impl Supervisor {
             .map(|(k, _)| k.clone())
             .collect();
         for key in finished {
-            if let Some(mut worker) = workers.draining.remove(&key) {
-                worker.slot.handle.join_mut().await;
+            if let Some(worker) = workers.draining.remove(&key) {
+                let _ = worker.slot.handle.await;
                 if worker.release_lease {
                     let _ = self
                         .store
@@ -508,7 +470,7 @@ impl Supervisor {
                         uuid,
                         config_tx,
                         lease_expires_at_ms: expires_at,
-                        handle: AbortOnDrop::new(handle),
+                        handle: AbortOnDropHandle::new(handle),
                     },
                     cancel: worker_cancel,
                 },
@@ -533,7 +495,7 @@ impl Supervisor {
 async fn wait_any_worker(workers: &mut [DrainingWorker]) -> usize {
     std::future::poll_fn(|cx| {
         for (idx, worker) in workers.iter_mut().enumerate() {
-            if worker.slot.handle.poll_join(cx).is_ready() {
+            if Pin::new(&mut worker.slot.handle).poll(cx).is_ready() {
                 return Poll::Ready(idx);
             }
         }
