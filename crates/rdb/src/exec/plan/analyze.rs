@@ -9,7 +9,7 @@ use crate::{
         cast::{cast_value, compare_values, to_vector},
         eval_expr,
     },
-    sql::ast::{BinaryOp, Expr},
+    sql::ast::{BinaryOp, Expr, SelectStmt},
     storage::keys::{encode_order_key_into, order_value_min_len},
 };
 use branch::keys as bkeys;
@@ -344,9 +344,10 @@ const MAX_VECTOR_TOPK: usize = 1024;
 
 pub(super) fn try_plan_vector_topk(
     req: &PlanRequest<'_>,
+    stmt: &SelectStmt,
     col_idx: &mut ColumnIndex<'_>,
 ) -> RdbResult<Option<RdbAccessPlan>> {
-    let [first_order] = req.order_by else {
+    let [first_order] = stmt.order_by.as_slice() else {
         return Ok(None);
     };
     if first_order.desc {
@@ -386,8 +387,8 @@ pub(super) fn try_plan_vector_topk(
         return Ok(None);
     };
     let page = |c, e| eval_page_clause(c, e, req.session, req.params, req.region);
-    let limit = page(PageClause::Limit, req.limit)?;
-    let offset = page(PageClause::Offset, req.offset)?.unwrap_or(0);
+    let limit = page(PageClause::Limit, stmt.limit.as_ref())?;
+    let offset = page(PageClause::Offset, stmt.offset.as_ref())?.unwrap_or(0);
     let Some(limit) = limit.filter(|&l| l > 0) else {
         return Ok(None);
     };

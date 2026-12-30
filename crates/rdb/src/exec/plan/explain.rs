@@ -1,13 +1,10 @@
 //! `EXPLAIN` access-plan rendering backed by [`super::plan_table_access`] and [`super::plan_join_lookup`].
 
-use super::{PlanRequest, plan_join_lookup, plan_table_access};
+use super::{PlanRequest, PlanSource, plan_join_lookup, plan_table_access};
 use crate::{
     exec::{
         RdbEngine,
-        query::{
-            ResolvedRelation, base_plan_selection, relation_schema, select_allows_vector_topk,
-            validate_locking_stmt,
-        },
+        query::{ResolvedRelation, relation_schema, validate_locking_stmt},
     },
     sql::{
         Statement,
@@ -50,12 +47,7 @@ impl RdbEngine {
             tbl: &tbl,
             alias,
             indexes: &indexes,
-            selection,
-            projection: &[],
-            order_by: &[],
-            limit: None,
-            offset: None,
-            allow_vector_topk: false,
+            source: PlanSource::Modify(selection),
             session,
             params,
             region: &self.config.region,
@@ -109,12 +101,7 @@ impl RdbEngine {
                     tbl,
                     alias: Some(base_alias),
                     indexes,
-                    selection: base_plan_selection(sel),
-                    projection: &sel.projection,
-                    order_by: &sel.order_by,
-                    limit: sel.limit.as_ref(),
-                    offset: sel.offset.as_ref(),
-                    allow_vector_topk: select_allows_vector_topk(sel, session),
+                    source: PlanSource::Select(sel),
                     session,
                     params,
                     region: &self.config.region,

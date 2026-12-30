@@ -1,6 +1,7 @@
 //! Shared `UPDATE` and `DELETE` planning, scan, and row-mutation execution.
 
 use super::*;
+use crate::exec::plan::PlanSource;
 
 impl RdbEngine {
     pub(super) fn modify_rows(
@@ -20,12 +21,7 @@ impl RdbEngine {
             tbl: dctx.tbl,
             alias,
             indexes: dctx.indexes,
-            selection,
-            projection: &[],
-            order_by: &[],
-            limit: None,
-            offset: None,
-            allow_vector_topk: false,
+            source: PlanSource::Modify(selection),
             session: run.session,
             params: run.params,
             region: &self.config.region,

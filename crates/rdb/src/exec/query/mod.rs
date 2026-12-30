@@ -18,14 +18,14 @@ pub(crate) use page::{PageClause, eval_page_clause};
 use relation::{FilterState, PagePushdown, TableScanOpts, TableScanOutcome, resolve_as_of_clause};
 pub(crate) use relation::{ResolvedRelation, relation_schema};
 
-use super::{RdbEngine, transaction::StatementSession};
+use super::{RdbEngine, plan::PlanSource, transaction::StatementSession};
 use crate::{
     catalog::DatabaseMeta,
     expr::{
         BindScope, ColumnIndex, EvalContext, EvalRow, as_bool, bind_expr_columns,
         bind_expr_in_scope, cast::sql_key_eq, eval_expr,
     },
-    sql::ast::{Expr, JoinKind, SelectStmt},
+    sql::ast::{Expr, SelectStmt},
 };
 pub(super) use agg::bind_select;
 use agg::{KeyIndex, eval_select_rows, select_order_indices, stmt_has_agg};
@@ -66,12 +66,6 @@ pub(crate) fn columns_schema(alias: &str, cols: &[RdbColumnMeta]) -> RelationSch
             .collect(),
         cols.iter().map(|c| c.col_type.clone()).collect(),
     )
-}
-
-pub(crate) fn base_plan_selection(stmt: &SelectStmt) -> Option<&Expr> {
-    (!stmt.joins.iter().any(|j| j.kind == JoinKind::Right))
-        .then_some(stmt.selection.as_ref())
-        .flatten()
 }
 
 pub(super) struct SelectExecCtx<'a> {
@@ -182,7 +176,7 @@ impl RdbEngine {
         } else {
             let base_ref = &stmt.from[0];
             let base_opts = TableScanOpts {
-                plan_selection: base_plan_selection(stmt),
+                source: PlanSource::Select(stmt),
                 inline_filter: stmt
                     .joins
                     .is_empty()
@@ -192,7 +186,6 @@ impl RdbEngine {
                 sql_offset,
                 sql_limit,
                 result_cap: can_pushdown_single_table.then_some(result_cap).flatten(),
-                allow_vector_topk: select_allows_vector_topk(stmt, session),
             };
             let resolve = |tref: &crate::sql::ast::TableRef| {
                 self.resolve_table_ref(session, &db, tref, is_cte(&tref.name), locking)

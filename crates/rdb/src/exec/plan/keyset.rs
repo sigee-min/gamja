@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     catalog::TableMeta,
-    sql::ast::{BinaryOp, Expr, OrderByItem, SelectItem},
+    sql::ast::{BinaryOp, Expr, SelectItem, SelectStmt},
     storage::keys::table_row_prefix,
 };
 use branch::keys as bkeys;
@@ -97,16 +97,11 @@ impl ByteRange {
 /// Returns `true` iff `order_by` is an exact ascending match for `tbl.primary_key_cols`
 /// (same column order, every PK column non-nullable and order-preserving in `encode_order_key`)
 /// and no bare `ORDER BY` column is shadowed by an output alias in `projection`.
-pub(crate) fn order_by_matches_pk(
-    order_by: &[OrderByItem],
-    projection: &[SelectItem],
-    tbl: &TableMeta,
-    alias: Option<&str>,
-) -> bool {
-    if tbl.primary_key_cols.is_empty() || order_by.len() != tbl.primary_key_cols.len() {
+pub(crate) fn order_by_matches_pk(stmt: &SelectStmt, tbl: &TableMeta, alias: Option<&str>) -> bool {
+    if tbl.primary_key_cols.is_empty() || stmt.order_by.len() != tbl.primary_key_cols.len() {
         return false;
     }
-    order_by
+    stmt.order_by
         .iter()
         .zip(tbl.primary_key_cols.iter())
         .all(|(item, &pk_idx)| {
@@ -120,7 +115,7 @@ pub(crate) fn order_by_matches_pk(
                 &item.expr,
                 Expr::Column { table, name }
                     if !(table.is_none()
-                        && projection.iter().any(|p| matches!(
+                        && stmt.projection.iter().any(|p| matches!(
                             p,
                             SelectItem::Expr { alias: Some(a), .. } if a.eq_ignore_ascii_case(name)
                         )))

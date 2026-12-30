@@ -19,7 +19,7 @@ pub(crate) use scan::{ParentKeyLookup, fk_ref_reservation_key, is_pk_or_unique_i
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta},
     expr::ColumnIndex,
-    sql::ast::{Expr, OrderByItem, SelectItem},
+    sql::ast::{Expr, JoinKind, SelectStmt},
     storage::keys::{encode_order_key, index_prefix, table_row_prefix},
 };
 use analyze::{
@@ -99,18 +99,21 @@ impl RdbAccessPlan {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum PlanSource<'a> {
+    Select(&'a SelectStmt),
+    Modify(Option<&'a Expr>),
+    #[default]
+    JoinInput,
+}
+
 /// Inputs for selecting a physical [`RdbAccessPlan`] over a table.
 pub(crate) struct PlanRequest<'a> {
     pub(crate) root_db_id: u32,
     pub(crate) tbl: &'a TableMeta,
     pub(crate) alias: Option<&'a str>,
     pub(crate) indexes: &'a [IndexMeta],
-    pub(crate) selection: Option<&'a Expr>,
-    pub(crate) projection: &'a [SelectItem],
-    pub(crate) order_by: &'a [OrderByItem],
-    pub(crate) limit: Option<&'a Expr>,
-    pub(crate) offset: Option<&'a Expr>,
-    pub(crate) allow_vector_topk: bool,
+    pub(crate) source: PlanSource<'a>,
     pub(crate) session: &'a RdbSessionContext,
     pub(crate) params: &'a [RdbValue],
     pub(crate) region: &'a str,
@@ -118,14 +121,23 @@ pub(crate) struct PlanRequest<'a> {
 
 /// Select the lowest-cost [`RdbAccessPlan`] for `req`.
 pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPlan> {
+    let (selection, select) = match req.source {
+        PlanSource::Select(stmt) => {
+            let selection = if stmt.joins.iter().any(|j| j.kind == JoinKind::Right) {
+                None
+            } else {
+                stmt.selection.as_ref()
+            };
+            (selection, Some(stmt))
+        }
+        PlanSource::Modify(selection) => (selection, None),
+        PlanSource::JoinInput => return Ok(RdbAccessPlan::StreamingSeqScan),
+    };
     let mut col_idx = ColumnIndex::for_table_exact(&req.tbl.columns);
-    let mut bounds = req
-        .selection
+    let mut bounds = selection
         .map(|sel| extract_column_bounds(sel, req, &mut col_idx))
         .unwrap_or_default();
-    let pk_tuple_range = req
-        .selection
-        .and_then(|sel| extract_pk_tuple_bounds(sel, req, &mut bounds));
+    let pk_tuple_range = selection.and_then(|sel| extract_pk_tuple_bounds(sel, req, &mut bounds));
 
     let pk_range_plan = |r: ByteRange| RdbAccessPlan::PkRange {
         start_key: r.start_key,
@@ -179,7 +191,8 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
         // When ORDER BY matches PK ASC and a PK keyset/range bound exists, prefer PkRange over
         // non-unique secondary index lookups so LIMIT pushdown & sort elision stay active.
         if !unique
-            && order_by_matches_pk(req.order_by, req.projection, req.tbl, req.alias)
+            && let Some(stmt) = select
+            && order_by_matches_pk(stmt, req.tbl, req.alias)
             && let Some(r) = pk_range
         {
             return Ok(pk_range_plan(r));
@@ -249,9 +262,9 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
         }
     }
 
-    if req.allow_vector_topk
-        && req.selection.is_none()
-        && let Some(plan) = try_plan_vector_topk(req, &mut col_idx)?
+    if let Some(stmt) = select
+        && super::query::select_allows_vector_topk(stmt, req.session)
+        && let Some(plan) = try_plan_vector_topk(req, stmt, &mut col_idx)?
     {
         return Ok(plan);
     }
