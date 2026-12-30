@@ -63,9 +63,9 @@ fn extract_cr<C: WatchedController>(obj: &DynamicObject) -> Option<(CrKey, CrEnt
         },
         CrEntry {
             uid: obj.uid().unwrap_or_default(),
-            birth_gen: 0,
             secrets,
             trigger_hash: trigger_hash(obj),
+            failures: Default::default(),
         },
     ))
 }
@@ -863,7 +863,6 @@ struct PrimaryWatchStream<C: WatchedController, S> {
     stream: S,
     inventory: WatchInventory,
     phase: RelistPhase,
-    prune_pending: bool,
     _marker: std::marker::PhantomData<fn() -> C>,
 }
 
@@ -873,7 +872,6 @@ impl<C: WatchedController, S> PrimaryWatchStream<C, S> {
             stream,
             inventory,
             phase: RelistPhase::Idle,
-            prune_pending: false,
             _marker: std::marker::PhantomData,
         }
     }
@@ -920,12 +918,10 @@ impl<C: WatchedController, S> PrimaryWatchStream<C, S> {
             Ok(WatchEvent::InitDone) => {
                 if let RelistPhase::Receiving(staged) =
                     std::mem::replace(&mut self.phase, RelistPhase::Idle)
-                    && let Some((changed, needs_prune)) = self.inventory.publish_relist(*staged)
+                    && let Some(changed) = self.inventory.publish_relist(*staged)
+                    && !changed.is_empty()
                 {
-                    self.prune_pending |= needs_prune;
-                    if !changed.is_empty() {
-                        self.phase = RelistPhase::Emitting(changed);
-                    }
+                    self.phase = RelistPhase::Emitting(changed);
                 }
             }
             Ok(WatchEvent::Apply(obj)) => {
@@ -954,17 +950,7 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         if let Some(obj) = this.pop_emitting() {
-            if this.prune_pending {
-                this.prune_pending = this.inventory.step_prune(MAX_DIRTY_NAMESPACES - 1);
-            }
             return Poll::Ready(Some(Ok(obj)));
-        }
-        if this.prune_pending {
-            this.prune_pending = this.inventory.step_prune(MAX_DIRTY_NAMESPACES);
-            if this.prune_pending {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
         }
 
         let mut remaining = MAX_DIRTY_NAMESPACES;
@@ -976,10 +962,6 @@ where
                     remaining -= 1;
                     if let Some(obj) = this.handle_event(event).or_else(|| this.pop_emitting()) {
                         return Poll::Ready(Some(Ok(obj)));
-                    }
-                    if this.prune_pending {
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
                     }
                 }
             }
@@ -1141,7 +1123,6 @@ async fn run_controller_watch<C: WatchedController>(
 #[tokio::test]
 async fn namespace_watch_scheduler_releases_ready_queue_and_parent_waker_on_drop() {
     use super::inventory::LiveNs;
-    use std::sync::atomic::AtomicU8;
 
     struct Sentinel(std::sync::atomic::AtomicUsize);
     impl Wake for Sentinel {
@@ -1181,7 +1162,7 @@ async fn namespace_watch_scheduler_releases_ready_queue_and_parent_waker_on_drop
             ns.into(),
             LiveNs {
                 epoch,
-                init: Arc::new(AtomicU8::new(RelatedKind::ALL_BITS)),
+                init: Arc::default(),
             },
         );
         let pair = sched.make_pair(ns, epoch);

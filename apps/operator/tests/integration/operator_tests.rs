@@ -2300,6 +2300,11 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             );
             check_counts(&starts, 1, 1, "watch restarted on relist");
         }
+        // The failure count survives a relist: the pending +8s retry is followed by +16s, not +1s.
+        tokio::time::advance(Duration::from_millis(7900)).await;
+        expect_rec(&mut rec_rx, 500, "backoff after relist").await;
+        let early = tokio::time::timeout(Duration::from_millis(1500), rec_rx.recv()).await;
+        assert!(early.is_err(), "{kind} relist reset backoff");
 
         // 3. Interrupted relist discards staged tenant-b and keeps tenant-a alive for Secret events.
         err_next.store(1, Ordering::SeqCst);
