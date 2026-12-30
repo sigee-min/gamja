@@ -152,7 +152,6 @@ pub fn prepare_state_env(
     state_dir: &Path,
     stack: &mut StackState,
     workloads: &[ServiceSpec],
-    effective_node_ids: &BTreeMap<String, String>,
 ) -> Result<PreparedStateEnv> {
     let env_path = state_dir.join(ENV_FILE_NAME);
 
@@ -175,11 +174,7 @@ pub fn prepare_state_env(
     discard_staged_file(state_dir, stack)?;
     let managed_direct_tls = if stack.profile == StackProfile::Direct {
         Some(reconcile_direct_tls_material(
-            state_dir,
-            stack,
-            &env_file,
-            workloads,
-            effective_node_ids,
+            state_dir, stack, &env_file, workloads,
         )?)
     } else {
         None
