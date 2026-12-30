@@ -164,7 +164,6 @@ impl AutoRagRuntime {
         mut job: BucketAutoIndexJobRecord,
         page_limit: usize,
     ) -> Result<usize> {
-        let mut work = 0usize;
         let now = now_ms();
 
         let expected_epoch = self.policy_gate.read().1;
@@ -174,7 +173,7 @@ impl AutoRagRuntime {
                 self.finish_deletion(&job)?;
                 return Ok(1);
             }
-            return Ok(work);
+            return Ok(0);
         };
         self.check_binding(&policy)?;
         match self.recover_bucket_binding(&policy, &mut job)? {
@@ -190,7 +189,7 @@ impl AutoRagRuntime {
         }
 
         let retire = self.step_retired_generations(&mut job, now)?;
-        work = work.saturating_add(retire.work);
+        let mut work = retire.work;
         if retire.yielded {
             return Ok(work.max(1));
         }
@@ -204,148 +203,128 @@ impl AutoRagRuntime {
             self.drop_reconcile_state(&job.bucket);
             return Ok(work);
         };
-        let reader = Arc::clone(reader_arc.as_ref());
+        let reader = reader_arc.as_ref();
 
         // An interrupted page may have published targets without committing their
         // manifests and statistics. Leave the cursor untouched until the owner
         // resolves those intents, even on the last (possibly empty) page.
-        let gate_table = job
-            .pending_generation
-            .as_ref()
-            .map(|p| p.table_id)
-            .unwrap_or(job.active_table_id);
+        let (target, cursor) = match &job.pending_generation {
+            Some(pending) => (
+                (pending.table_id, pending.generation),
+                pending.cursor_after_key.as_deref(),
+            ),
+            None => (
+                (job.active_table_id, job.active_generation),
+                job.backfill_cursor_after_key.as_deref(),
+            ),
+        };
         if self
             .zero_egress_worker()
-            .has_pending_publications(gate_table)?
+            .has_pending_publications(target.0)?
         {
             self.drop_reconcile_state(&job.bucket);
             return Ok(work);
         }
 
-        // 2. Prioritize pending generation `n+1` reindex (writing to hidden table while `n` serves queries).
-        if let Some(mut pending) = job.pending_generation.clone() {
-            let page_sz = page_limit.clamp(1, MAX_OBJECT_BATCH);
-            let mut cursor = PolicyObjectCursor::new(&policy, pending.cursor_after_key.as_deref());
-            let page = cursor.next_page(reader.as_ref(), &policy, page_sz)?;
-            let worker = match self.worker_for_policy(&policy, expected_epoch) {
-                Ok(worker) => Arc::new(worker),
-                Err(Error::NotFound) if policy.provider_id.is_some() => {
-                    pending.failed = 1;
-                    job.pending_generation = Some(pending);
-                    job.updated_at_ms = now_ms();
-                    self.zero_egress_worker().put_bucket_job(&job)?;
-                    return Ok(work);
-                }
-                Err(err) => return Err(err),
-            };
-            let (ok_count, fail_count) = self.index_backfill_page(
+        if job.pending_generation.is_none() && job.backfill_done {
+            let slice_work = self.step_reconcile_slice_locked(
                 &policy,
-                &worker,
-                &reader,
-                page.objects,
-                (pending.table_id, pending.generation),
+                &job,
+                expected_epoch,
+                &reader_arc,
+                page_limit,
+                now,
             )?;
+            return Ok(work.saturating_add(slice_work));
+        }
+
+        let page = PolicyObjectCursor::new(&policy, cursor).next_page(
+            reader.as_ref(),
+            &policy,
+            page_limit,
+        )?;
+        let checkpoint = |job: &mut BucketAutoIndexJobRecord| {
+            job.updated_at_ms = now_ms();
+            self.zero_egress_worker().put_bucket_job(job)
+        };
+        let worker = match (
+            self.worker_for_policy(&policy, expected_epoch),
+            &mut job.pending_generation,
+        ) {
+            (Ok(worker), _) => Arc::new(worker),
+            (Err(Error::NotFound), Some(pending)) if policy.provider_id.is_some() => {
+                pending.failed = 1;
+                checkpoint(&mut job)?;
+                return Ok(work);
+            }
+            (Err(err), _) => return Err(err),
+        };
+        let has_objects = !page.objects.is_empty();
+        let (ok_count, fail_count) =
+            self.index_backfill_page(&policy, &worker, reader, page.objects, target)?;
+        if let Some(pending) = &mut job.pending_generation {
             if fail_count > 0 {
-                // Keep this page's checkpoint until all eligible objects are indexed.
-                // Matching ETags skip writes already committed by a partial attempt.
+                // Retry the same page. Matching ETags skip already committed writes.
                 if pending.failed != fail_count {
                     pending.failed = fail_count;
-                    job.pending_generation = Some(pending);
-                    job.updated_at_ms = now_ms();
-                    self.zero_egress_worker().put_bucket_job(&job)?;
+                    checkpoint(&mut job)?;
                 }
                 return Ok(work);
             }
             pending.failed = 0;
             pending.indexed = pending.indexed.saturating_add(ok_count);
-            work = work.saturating_add(ok_count as usize);
-            pending.cursor_after_key = page.cursor_after_key.or(pending.cursor_after_key);
+            pending.cursor_after_key = page.cursor_after_key;
             pending.pending = u64::from(page.has_more);
-            job.pending_generation = Some(pending.clone());
-            job.updated_at_ms = now_ms();
-            self.zero_egress_worker().put_bucket_job(&job)?;
-            if page.has_more {
-                return Ok(work.max(1));
-            }
+        } else {
+            job.backfill_indexed = job.backfill_indexed.saturating_add(ok_count);
+            job.backfill_failed = job.backfill_failed.saturating_add(fail_count);
+            job.backfill_cursor_after_key = page.cursor_after_key;
+            job.backfill_pending = u64::from(page.has_more);
+            job.backfill_done = !page.has_more;
+        }
+        checkpoint(&mut job)?;
+        work = work.saturating_add((ok_count + fail_count) as usize);
+        if page.has_more {
+            return Ok(work.max(1));
+        }
+        let Some(pending) = job.pending_generation.clone() else {
+            return Ok(work.max(usize::from(has_objects)));
+        };
 
-            // Dispatch cannot interleave between the final empty check and
-            // binding. Errors leave the marker durable and the old table live.
-            if !catch_up_page(&policy, &worker, reader.as_ref(), &pending, page_sz)? {
-                return Ok(work.max(1));
-            }
-
-            let table_name = TableName::parse(&job.target_table)?;
-            if self.enrolled && self.controller_binding(&job)?.retiring.is_some() {
-                return Ok(work);
-            }
-            // Readers hold this gate through embedding. Publish the name and
-            // job transition together with respect to those readers.
-            let _epoch_guard = self.policy_gate.write();
-            if self.policy_gate.epoch() != expected_epoch {
-                return Err(Error::conflict("policy changed during backfill"));
-            }
-            self.catalog_port().swap_table_generation(
-                &table_name,
-                job.active_table_id,
-                pending.table_id,
-                &|| self.generation_activation_time().max(job.activated_at),
-            )?;
-            if self.enrolled {
-                if !matches!(
-                    self.recover_bucket_binding(&policy, &mut job)?,
-                    BucketBinding::Recovered
-                ) {
-                    return Err(Error::conflict("swap did not activate expected generation"));
-                }
-            } else {
-                self.checkpoint_generation_swap(&mut job, pending)?;
-            }
+        let page_sz = page_limit.clamp(1, MAX_OBJECT_BATCH);
+        // Dispatch cannot interleave between the final empty check and
+        // binding. Errors leave the marker durable and the old table live.
+        if !catch_up_page(&policy, &worker, reader.as_ref(), &pending, page_sz)? {
             return Ok(work.max(1));
         }
 
-        // 3. Initial resumable backfill into active generation `0`.
-        if !job.backfill_done {
-            let mut cursor =
-                PolicyObjectCursor::new(&policy, job.backfill_cursor_after_key.as_deref());
-            let page = cursor.next_page(reader.as_ref(), &policy, page_limit)?;
-            let worker = Arc::new(self.worker_for_policy(&policy, expected_epoch)?);
-            let has_objects = !page.objects.is_empty();
-            let (ok_count, fail_count) = self.index_backfill_page(
-                &policy,
-                &worker,
-                &reader,
-                page.objects,
-                (job.active_table_id, job.active_generation),
-            )?;
-            job.backfill_indexed = job.backfill_indexed.saturating_add(ok_count);
-            job.backfill_failed = job.backfill_failed.saturating_add(fail_count);
-            work = work.saturating_add((ok_count + fail_count) as usize);
-
-            job.backfill_cursor_after_key = page.cursor_after_key.or(job.backfill_cursor_after_key);
-            job.backfill_pending = u64::from(page.has_more);
-            job.backfill_done = !page.has_more;
-            job.updated_at_ms = now_ms();
-            self.zero_egress_worker().put_bucket_job(&job)?;
-            return Ok(work.max(usize::from(!job.backfill_done || has_objects)));
+        let table_name = TableName::parse(&job.target_table)?;
+        if self.enrolled && self.controller_binding(&job)?.retiring.is_some() {
+            return Ok(work);
         }
-
-        // 4. Periodic 6h resumable reconciliation once backfill is complete.
-        let interval = self.reconcile_interval_ms();
-        let baseline = job.last_reconciled_ms.unwrap_or(job.updated_at_ms);
-        let periodic_due = interval > 0 && now.saturating_sub(baseline) >= interval;
-        let slice_work = self.step_reconcile_slice_locked(
-            &policy,
-            &mut job,
-            expected_epoch,
-            &reader_arc,
-            page_limit,
-            periodic_due,
-            now,
-            interval,
+        // Readers hold this gate through embedding. Publish the name and
+        // job transition together with respect to those readers.
+        let _epoch_guard = self.policy_gate.write();
+        if self.policy_gate.epoch() != expected_epoch {
+            return Err(Error::conflict("policy changed during backfill"));
+        }
+        self.catalog_port().swap_table_generation(
+            &table_name,
+            job.active_table_id,
+            pending.table_id,
+            &|| self.generation_activation_time().max(job.activated_at),
         )?;
-        work = work.saturating_add(slice_work);
-
-        Ok(work)
+        if self.enrolled {
+            if !matches!(
+                self.recover_bucket_binding(&policy, &mut job)?,
+                BucketBinding::Recovered
+            ) {
+                return Err(Error::conflict("swap did not activate expected generation"));
+            }
+        } else {
+            self.checkpoint_generation_swap(&mut job, pending)?;
+        }
+        Ok(work.max(1))
     }
 
     /// Recover a committed generation binding before relying on the job for writes.
