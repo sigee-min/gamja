@@ -60,6 +60,15 @@ pub(in crate::store) struct SnapshotDelta {
     pub(in crate::store) security: SecuritySnapshotDelta,
 }
 
+impl From<OpsSnapshotDelta> for SnapshotDelta {
+    fn from(ops: OpsSnapshotDelta) -> Self {
+        Self {
+            ops,
+            ..Self::default()
+        }
+    }
+}
+
 impl SnapshotDelta {
     pub(in crate::store) fn merge(&mut self, other: Self) {
         self.topology.merge(other.topology);

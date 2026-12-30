@@ -48,13 +48,10 @@ pub(in crate::store) fn apply_set_scrub_iops(
     SCRUB_IOPS_CODEC.put_into(&mut tbl, key.as_slice(), &config)?;
     drop(tbl);
 
-    let mut delta = SnapshotDelta {
-        ops: OpsSnapshotDelta {
-            upsert_scrub_iops: vec![config.clone()],
-            ..OpsSnapshotDelta::default()
-        },
-        ..SnapshotDelta::default()
-    };
+    let mut delta = SnapshotDelta::from(OpsSnapshotDelta {
+        upsert_scrub_iops: vec![config.clone()],
+        ..OpsSnapshotDelta::default()
+    });
     let evt = CloudEvent::new(
         format!(
             "scrub-iops-{}-{}",
@@ -87,13 +84,10 @@ pub(in crate::store) fn apply_set_rebalance_throttle(
     REBALANCE_THROTTLE_CODEC.put_into(&mut tbl, key.as_slice(), &config)?;
     drop(tbl);
 
-    let mut delta = SnapshotDelta {
-        ops: OpsSnapshotDelta {
-            upsert_rebalance_throttles: vec![config.clone()],
-            ..OpsSnapshotDelta::default()
-        },
-        ..SnapshotDelta::default()
-    };
+    let mut delta = SnapshotDelta::from(OpsSnapshotDelta {
+        upsert_rebalance_throttles: vec![config.clone()],
+        ..OpsSnapshotDelta::default()
+    });
     let evt = CloudEvent::new(
         format!("rebal-throttle-{}-{}", config.target, audit.timestamp_ms),
         format!("gamja-controller/{}", audit.actor),

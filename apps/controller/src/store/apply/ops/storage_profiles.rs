@@ -8,12 +8,11 @@ use crate::{
         AGENTS_TABLE, BUCKET_PROFILE_BINDINGS_TABLE, ILM_POLICIES_TABLE, STORAGE_PROFILES_TABLE,
         apply::{ApplyRejection, ApplyResult},
         commands::RaftMeta,
-        snapshot::{OpsSnapshotDelta, SnapshotDelta},
+        snapshot::OpsSnapshotDelta,
     },
 };
 use contracts::{
     agent::NodeState,
-    controller::AgentRecord,
     ops::{
         MIN_PROFILE_PROBE_BYTES, StorageProfile, StorageProfileBindRequest,
         StorageProfileDeleteRequest, StorageProfileUpsertRequest,
@@ -33,19 +32,13 @@ pub(in crate::store) fn verify_profile_against_inventory(
 ) -> Result<(), ApplyRejection> {
     profile.validate().map_err(ApplyRejection::invalid)?;
 
-    let agents: Vec<AgentRecord> = {
-        let tbl = tx.open_table(AGENTS_TABLE.def()).map_err(|e| {
-            ApplyRejection::new(
-                crate::store::commands::RejectedKind::Conflict,
-                e.to_string(),
-            )
-        })?;
-        AGENTS_TABLE.codec().scan(&tbl).map_err(|e| {
-            ApplyRejection::new(
-                crate::store::commands::RejectedKind::Conflict,
-                e.to_string(),
-            )
-        })?
+    let agents = {
+        let tbl = tx
+            .open_table(AGENTS_TABLE.def())
+            .map_err(|e| ApplyRejection::conflict(e.to_string()))?;
+        AGENTS_TABLE
+            .scan(&tbl)
+            .map_err(|e| ApplyRejection::conflict(e.to_string()))?
     };
 
     // Only enforce live inventory eligibility when agents are registered in the cluster.
@@ -145,36 +138,60 @@ pub(in crate::store) fn verify_profile_against_inventory(
     Ok(())
 }
 
+fn require_profile(tx: &volume::kv::WriteTransaction<'_>, id: &str) -> ApplyResult<StorageProfile> {
+    STORAGE_PROFILES_TABLE
+        .get_write(tx, id.as_bytes())?
+        .ok_or_else(|| {
+            ApplyRejection::not_found(format!("storage profile '{id}' not found")).into()
+        })
+}
+
+fn check_revision(
+    kind: &str,
+    id: &str,
+    expected: u64,
+    persisted: u64,
+) -> Result<(), ApplyRejection> {
+    if persisted != expected {
+        return Err(ApplyRejection::conflict(format!(
+            "stale {kind} revision for '{id}': expected {expected}, persisted {persisted}"
+        )));
+    }
+    Ok(())
+}
+
+fn finish_policy_change(
+    tx: &volume::kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    audit: AuditInput,
+    ops: OpsSnapshotDelta,
+) -> ApplyResult {
+    meta.domain_revisions.policy = meta.domain_revisions.policy.saturating_add(1);
+    finish_audited_op(tx, meta, audit, ops.into())
+}
+
 pub(in crate::store) fn apply_upsert_storage_profile(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     req: StorageProfileUpsertRequest,
     audit: AuditInput,
 ) -> ApplyResult {
-    let existing = {
-        let tbl = tx.open_table(STORAGE_PROFILES_TABLE.def())?;
-        STORAGE_PROFILES_TABLE.get_from(&tbl, req.profile.profile_id.as_bytes())?
-    };
-    let current_rev = existing.as_ref().map_or(0, |p| p.revision);
-    if current_rev != req.expected_revision {
-        return Err(ApplyRejection::conflict(format!(
-            "stale storage profile revision for '{}': expected {}, persisted {}",
-            req.profile.profile_id, req.expected_revision, current_rev
-        ))
-        .into());
-    }
+    let id = &req.profile.profile_id;
+    let existing = STORAGE_PROFILES_TABLE.get_write(tx, id.as_bytes())?;
+    check_revision(
+        "storage profile",
+        id,
+        req.expected_revision,
+        existing.map_or(0, |p| p.revision),
+    )?;
     verify_profile_against_inventory(tx, &req.profile)?;
 
-    STORAGE_PROFILES_TABLE.put(tx, req.profile.profile_id.as_bytes(), &req.profile)?;
-    meta.domain_revisions.policy = meta.domain_revisions.policy.saturating_add(1);
-    let delta = SnapshotDelta {
-        ops: OpsSnapshotDelta {
-            upsert_storage_profiles: vec![req.profile],
-            ..OpsSnapshotDelta::default()
-        },
-        ..SnapshotDelta::default()
+    STORAGE_PROFILES_TABLE.put(tx, id.as_bytes(), &req.profile)?;
+    let ops = OpsSnapshotDelta {
+        upsert_storage_profiles: vec![req.profile],
+        ..OpsSnapshotDelta::default()
     };
-    finish_audited_op(tx, meta, audit, delta)
+    finish_policy_change(tx, meta, audit, ops)
 }
 
 pub(in crate::store) fn apply_delete_storage_profile(
@@ -183,27 +200,17 @@ pub(in crate::store) fn apply_delete_storage_profile(
     req: StorageProfileDeleteRequest,
     audit: AuditInput,
 ) -> ApplyResult {
-    let Some(existing) = ({
-        let tbl = tx.open_table(STORAGE_PROFILES_TABLE.def())?;
-        STORAGE_PROFILES_TABLE.get_from(&tbl, req.profile_id.as_bytes())?
-    }) else {
-        return Err(ApplyRejection::not_found(format!(
-            "storage profile '{}' not found",
-            req.profile_id
-        ))
-        .into());
-    };
-    if existing.revision != req.expected_revision {
-        return Err(ApplyRejection::conflict(format!(
-            "stale storage profile revision for '{}': expected {}, persisted {}",
-            req.profile_id, req.expected_revision, existing.revision
-        ))
-        .into());
-    }
+    let existing = require_profile(tx, &req.profile_id)?;
+    check_revision(
+        "storage profile",
+        &req.profile_id,
+        req.expected_revision,
+        existing.revision,
+    )?;
 
     // Refuse deletion while any bucket incarnation binding references this profile.
     let bindings_tbl = tx.open_table(BUCKET_PROFILE_BINDINGS_TABLE.def())?;
-    for binding in BUCKET_PROFILE_BINDINGS_TABLE.codec().scan(&bindings_tbl)? {
+    for binding in BUCKET_PROFILE_BINDINGS_TABLE.scan(&bindings_tbl)? {
         if binding.profile_id == req.profile_id {
             return Err(ApplyRejection::conflict(format!(
                 "storage profile '{}' is referenced by bucket binding '{}' ({})",
@@ -216,7 +223,7 @@ pub(in crate::store) fn apply_delete_storage_profile(
 
     // Refuse deletion while any ILM lifecycle rule references this profile.
     let ilm_tbl = tx.open_table(ILM_POLICIES_TABLE.def())?;
-    for policy in ILM_POLICIES_TABLE.codec().scan(&ilm_tbl)? {
+    for policy in ILM_POLICIES_TABLE.scan(&ilm_tbl)? {
         for rule in &policy.rules {
             if let contracts::ops::IlmAction::TransitionCold {
                 target_profile_id: Some(ref target_id),
@@ -234,18 +241,12 @@ pub(in crate::store) fn apply_delete_storage_profile(
     }
     drop(ilm_tbl);
 
-    let mut tbl = tx.open_table(STORAGE_PROFILES_TABLE.def())?;
-    tbl.remove(req.profile_id.as_bytes())?;
-    drop(tbl);
-    meta.domain_revisions.policy = meta.domain_revisions.policy.saturating_add(1);
-    let delta = SnapshotDelta {
-        ops: OpsSnapshotDelta {
-            delete_storage_profiles: vec![req.profile_id],
-            ..OpsSnapshotDelta::default()
-        },
-        ..SnapshotDelta::default()
+    STORAGE_PROFILES_TABLE.delete(tx, req.profile_id.as_bytes())?;
+    let ops = OpsSnapshotDelta {
+        delete_storage_profiles: vec![req.profile_id],
+        ..OpsSnapshotDelta::default()
     };
-    finish_audited_op(tx, meta, audit, delta)
+    finish_policy_change(tx, meta, audit, ops)
 }
 
 pub(in crate::store) fn apply_bind_bucket_profile(
@@ -254,16 +255,7 @@ pub(in crate::store) fn apply_bind_bucket_profile(
     req: StorageProfileBindRequest,
     audit: AuditInput,
 ) -> ApplyResult {
-    let Some(profile) = ({
-        let tbl = tx.open_table(STORAGE_PROFILES_TABLE.def())?;
-        STORAGE_PROFILES_TABLE.get_from(&tbl, req.binding.profile_id.as_bytes())?
-    }) else {
-        return Err(ApplyRejection::not_found(format!(
-            "storage profile '{}' not found",
-            req.binding.profile_id
-        ))
-        .into());
-    };
+    let profile = require_profile(tx, &req.binding.profile_id)?;
     if profile.revision != req.binding.profile_revision {
         return Err(ApplyRejection::conflict(format!(
             "stale storage profile revision for '{}': requested {}, current {}",
@@ -274,32 +266,19 @@ pub(in crate::store) fn apply_bind_bucket_profile(
     // Recheck live cluster inventory eligibility & capacity on bind.
     verify_profile_against_inventory(tx, &profile)?;
 
-    let binding_key = bucket_binding_key(&req.binding.bucket_incarnation);
-    let existing = {
-        let tbl = tx.open_table(BUCKET_PROFILE_BINDINGS_TABLE.def())?;
-        BUCKET_PROFILE_BINDINGS_TABLE.get_from(&tbl, binding_key.as_bytes())?
-    };
-    let current_rev = existing.as_ref().map_or(0, |b| b.binding_revision);
-    if current_rev != req.expected_binding_revision {
-        return Err(ApplyRejection::conflict(format!(
-            "stale bucket binding revision for '{}': expected {}, persisted {}",
-            req.binding.bucket_incarnation, req.expected_binding_revision, current_rev
-        ))
-        .into());
-    }
+    let id = &req.binding.bucket_incarnation;
+    let existing = BUCKET_PROFILE_BINDINGS_TABLE.get_write(tx, id.as_bytes())?;
+    check_revision(
+        "bucket binding",
+        id,
+        req.expected_binding_revision,
+        existing.map_or(0, |b| b.binding_revision),
+    )?;
 
-    BUCKET_PROFILE_BINDINGS_TABLE.put(tx, binding_key.as_bytes(), &req.binding)?;
-    meta.domain_revisions.policy = meta.domain_revisions.policy.saturating_add(1);
-    let delta = SnapshotDelta {
-        ops: OpsSnapshotDelta {
-            upsert_bucket_bindings: vec![req.binding],
-            ..OpsSnapshotDelta::default()
-        },
-        ..SnapshotDelta::default()
+    BUCKET_PROFILE_BINDINGS_TABLE.put(tx, id.as_bytes(), &req.binding)?;
+    let ops = OpsSnapshotDelta {
+        upsert_bucket_bindings: vec![req.binding],
+        ..OpsSnapshotDelta::default()
     };
-    finish_audited_op(tx, meta, audit, delta)
-}
-
-pub(in crate::store) fn bucket_binding_key(bucket_incarnation: &str) -> String {
-    bucket_incarnation.to_owned()
+    finish_policy_change(tx, meta, audit, ops)
 }

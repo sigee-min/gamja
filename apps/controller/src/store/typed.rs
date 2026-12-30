@@ -166,6 +166,13 @@ impl<T> TypedStoreTable<T> {
         self.codec.get_from_read(&table, key)
     }
 
+    pub(super) fn get_write(&self, tx: &WriteTransaction<'_>, key: &[u8]) -> Result<Option<T>>
+    where
+        T: DeserializeOwned,
+    {
+        self.get_from(&tx.open_table(self.def())?, key)
+    }
+
     /// Read and decode a single key from an already-opened writable table.
     pub(crate) fn get_from(
         &self,
