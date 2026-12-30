@@ -442,7 +442,7 @@ fn branch_parsing_validation_lowering_outputs_and_plan_errors() {
 
 #[derive(Default)]
 struct Faults {
-    fail_before_create: bool,
+    create_error: Option<StackBranchError>,
     race_foreign: Option<String>,
     fail_journal_owned: bool,
     fail_apply: bool,
@@ -662,13 +662,10 @@ impl BranchDeployClient for InMemoryDeployClient {
         *self.last_create_req.lock() = Some(req.clone());
         let (fail, race) = {
             let mut f = self.faults.lock();
-            (
-                std::mem::take(&mut f.fail_before_create),
-                f.race_foreign.take(),
-            )
+            (f.create_error.take(), f.race_foreign.take())
         };
-        if fail {
-            return Err(StackBranchError::Internal("crash before create".into()));
+        if let Some(error) = fail {
+            return Err(error);
         }
         if let Some(foreign_id) = race {
             self.insert_branch(
@@ -1147,6 +1144,83 @@ async fn deploy_destroy_idempotency_crash_resume_and_main_overlap_guard() {
 }
 
 #[tokio::test]
+async fn refused_and_uncertain_creates_retry_from_the_record() {
+    let spec = validated(FIXTURE_SPEC);
+    let corrected = validated(&format!(
+        "{FIXTURE_SPEC}\n[tables.invoices]\npartitionKey = {{ name = \"id\", type = \"S\" }}\n"
+    ));
+    let branch = BranchName::parse("pr-1").unwrap();
+    let target = StackTarget::new(ACCOUNT, "shop", branch.registry_target());
+    let opts = ResolverOptions::default();
+    let foreign = "01JRACEDFOREIGN00000000002";
+    let mut hidden = Vec::new();
+    for reason in ["StackExists", "MemberNotFound", "Internal"] {
+        let client = InMemoryDeployClient::new();
+        client.deploy_main(&spec).await;
+        let missing = StackBranchError::MemberNotFound {
+            service: MemberService::S3,
+            resource: "assets".into(),
+        };
+        let ambiguous = StackBranchError::Internal("lost response".into());
+        match reason {
+            "StackExists" => client.faults.lock().race_foreign = Some(foreign.into()),
+            "MemberNotFound" => client.faults.lock().create_error = Some(missing.clone()),
+            _ => client.faults.lock().create_error = Some(ambiguous.clone()),
+        }
+        client.faults.lock().fail_journal_cleared = true;
+        let err = deploy_branch(&client, &spec, &branch, "cli", &opts)
+            .await
+            .unwrap_err();
+        let sent = client.last_create_req.lock().take().unwrap();
+        assert!(matches!(
+            client.recorded_binding(&target).await,
+            Some(StackBranchBinding::PendingCreate { .. })
+        ));
+        if reason == "Internal" {
+            assert_eq!(err, DeployError::Branch(ambiguous));
+        } else if !matches!(&err, DeployError::State(StateError::Storage(msg)) if msg.contains(reason) && !msg.contains(sent.creation_token.as_ref().unwrap()))
+        {
+            hidden.push(reason);
+        }
+        let main = client.deploy_main(&corrected).await;
+        if reason == "MemberNotFound" {
+            client.faults.lock().create_error = Some(missing.clone());
+        }
+        let retry = deploy_branch(&client, &corrected, &branch, "retry", &opts)
+            .await
+            .unwrap_err();
+        assert!(client.last_create_req.lock().take().unwrap() == sent);
+        if reason == "Internal" {
+            assert!(matches!(retry, DeployError::BranchMemberMismatch { .. }));
+            continue;
+        }
+        assert_eq!(client.recorded_binding(&target).await, None);
+        if reason == "StackExists" {
+            assert_ownership_err(
+                retry,
+                "shop--pr-1",
+                StackBranchOwnershipError::MissingRecordedStackId {
+                    live_stack_id: foreign.into(),
+                },
+            );
+            assert_eq!(client.branch_id("shop--pr-1"), foreign);
+        } else {
+            assert_eq!(retry, DeployError::Branch(missing));
+            deploy_branch(&client, &corrected, &branch, "cli", &opts)
+                .await
+                .unwrap();
+            let fresh = client.last_create_req.lock().take().unwrap();
+            assert!(fresh.creation_token != sent.creation_token);
+            assert_eq!(
+                fresh.members,
+                collect_branch_members(&corrected, &main).unwrap()
+            );
+        }
+    }
+    assert!(hidden.is_empty(), "{hidden:?}");
+}
+
+#[tokio::test]
 async fn stack_branch_ownership_fencing_and_pending_create_recovery() {
     let client = InMemoryDeployClient::new();
     let opts = ResolverOptions::default();
@@ -1154,7 +1228,6 @@ async fn stack_branch_ownership_fencing_and_pending_create_recovery() {
     let main_rec = client.deploy_main(&spec).await;
     let members = collect_branch_members(&spec, &main_rec).unwrap();
     let branch = BranchName::parse("pr-1").unwrap();
-    let branch_target = StackTarget::new(ACCOUNT, "shop", branch.registry_target());
 
     // Pre-existing foreign branch rejected by plan/deploy/destroy.
     let foreign_id = "01JFOREIGNBRANCH0000000001";
@@ -1182,20 +1255,6 @@ async fn stack_branch_ownership_fencing_and_pending_create_recovery() {
             .unwrap_err(),
         "shop--pr-1",
         missing_rec,
-    );
-    client.branches.lock().remove("shop--pr-1");
-
-    // Concurrent StackExists race refuses adoption.
-    let raced_id = "01JRACEDFOREIGN00000000002";
-    client.faults.lock().race_foreign = Some(raced_id.into());
-    assert_ownership_err(
-        deploy_branch(&client, &spec, &branch, "cli", &opts)
-            .await
-            .unwrap_err(),
-        "shop--pr-1",
-        StackBranchOwnershipError::MissingRecordedStackId {
-            live_stack_id: raced_id.into(),
-        },
     );
     client.branches.lock().remove("shop--pr-1");
 
@@ -1330,7 +1389,6 @@ async fn stack_branch_ownership_fencing_and_pending_create_recovery() {
             .unwrap()
             .deployment_deleted
     );
-    let _ = branch_target;
 }
 
 #[tokio::test]
