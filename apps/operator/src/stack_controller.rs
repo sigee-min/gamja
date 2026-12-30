@@ -126,7 +126,8 @@ impl WatchedController for StackController {
             && cr.obj.data["status"]["lastAppliedDigest"] == digest;
         cr.save_status(json!({"resources": counts})).await?;
         if drift_detected {
-            cr.set_outcome_condition(DRIFTED, DRIFTED).await?;
+            cr.save_status_with_outcome(json!({}), DRIFTED, DRIFTED)
+                .await?;
             if cr
                 .obj
                 .annotations()
@@ -141,7 +142,8 @@ impl WatchedController for StackController {
             || summary.spec_digest != graph.spec_digest().0
         {
             if !drift_detected {
-                cr.set_outcome_condition(APPLYING, APPLYING).await?;
+                cr.save_status_with_outcome(json!({}), APPLYING, APPLYING)
+                    .await?;
             }
             let opts = ApplyOptions {
                 holder: cr.uid.clone(),

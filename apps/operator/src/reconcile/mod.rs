@@ -306,7 +306,8 @@ impl<'a> CrRun<'a> {
         if let Err(err) = &result
             && !cr.superseded
         {
-            cr.set_outcome_condition(reason, &err.message).await?;
+            cr.save_status_with_outcome(json!({}), reason, &err.message)
+                .await?;
             cr.emit_event(reason, &err.message, true).await;
         }
         result
@@ -437,26 +438,22 @@ impl<'a> CrRun<'a> {
         self.save_status(json!({"secretVersions": versions})).await
     }
 
-    fn outcome_flags(&self, reason: &'static str) -> [bool; 3] {
+    /// Atomically patch additional status fields together with `observedGeneration` and outcome conditions.
+    pub(crate) async fn save_status_with_outcome(
+        &mut self,
+        mut status: Value,
+        reason: &'static str,
+        message: &str,
+    ) -> Result<(), &'static str> {
         let ready = reason == READY;
         let degraded = !ready
             && reason != APPLYING
             && reason != EXPIRED
             && (self.deleting || !matches!(reason, DRIFTED | STACK_BUSY | FOREIGN));
-        [ready, ready, degraded]
-    }
-
-    fn status_with_conditions(
-        &self,
-        mut status: Value,
-        flags: [bool; 3],
-        reason: &'static str,
-        message: &str,
-    ) -> Result<Value, &'static str> {
         let generation = self.obj.metadata.generation.ok_or(API)?;
         let now = Timestamp::now().to_string();
         let old = self.obj.data["status"]["conditions"].as_array();
-        let condition = |(kind, yes)| {
+        let condition = |kind: &str, yes| {
             let status = if yes { "True" } else { "False" };
             let time = old
                 .and_then(|items| {
@@ -476,37 +473,14 @@ impl<'a> CrRun<'a> {
             })
         };
         let conditions = [
-            ("Ready", flags[0]),
-            ("Synced", flags[1]),
-            ("Degraded", flags[2]),
-        ]
-        .map(condition);
+            condition("Ready", ready),
+            condition("Synced", ready),
+            condition("Degraded", degraded),
+        ];
         let obj = status.as_object_mut().ok_or(API)?;
         obj.insert("observedGeneration".into(), json!(generation));
         obj.insert("conditions".into(), json!(conditions));
-        Ok(status)
-    }
-
-    /// Atomically patch additional status fields together with `observedGeneration` and outcome conditions.
-    pub(crate) async fn save_status_with_outcome(
-        &mut self,
-        status: Value,
-        reason: &'static str,
-        message: &str,
-    ) -> Result<(), &'static str> {
-        let body =
-            self.status_with_conditions(status, self.outcome_flags(reason), reason, message)?;
-        self.save_status(body).await
-    }
-
-    /// Standard GamjaStack/GamjaPreview condition transition for a reconcile outcome reason.
-    pub(crate) async fn set_outcome_condition(
-        &mut self,
-        reason: &'static str,
-        message: &str,
-    ) -> Result<(), &'static str> {
-        self.save_status_with_outcome(json!({}), reason, message)
-            .await
+        self.save_status(status).await
     }
 
     pub(crate) async fn emit_event(&self, reason: &str, message: &str, warning: bool) {
