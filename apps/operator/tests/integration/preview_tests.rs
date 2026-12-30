@@ -834,8 +834,14 @@ fn list_hook(hk: &Mutex<(&'static str, usize, bool)>, b: &[u8]) -> Option<Respon
     let err = !beta && page.is_some() && h.0 == "err";
     let mut items = Vec::new();
     if !err && !beta && page.is_none() {
-        let mgr = format!("operator:{CLUSTER_UID}/preview-orphan/pr-orphan");
-        let n = h.0.strip_prefix("inelig").and_then(|s| s.parse().ok());
+        let (ns, n) = match h.0 {
+            "previous" => ("preview-peer", Some(0)),
+            mode => (
+                "preview-orphan",
+                mode.strip_prefix("inelig").and_then(|s| s.parse().ok()),
+            ),
+        };
+        let mgr = format!("operator:{CLUSTER_UID}/{ns}/pr-orphan");
         let row = |i| match n {
             Some(_) => (format!("a{i:04}/branch/p{i:04}"), format!("{mgr}{i}")),
             None => (format!("s{i}/main"), "cli".into()),
@@ -856,7 +862,7 @@ fn list_hook(hk: &Mutex<(&'static str, usize, bool)>, b: &[u8]) -> Option<Respon
     let r: Reply<stack::registry::Registry> = if err {
         Err(StackError::Storage("err".into()))
     } else {
-        let next = (!beta && !h.0.starts_with("inelig")).then(|| "p2".into());
+        let next = (!beta && matches!(h.0, "err" | "dup")).then(|| "p2".into());
         Ok(Page { items, next })
     };
     let b = Full::new(Bytes::from(encode(&r).expect("enc")));
@@ -1832,7 +1838,8 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
         ("final", "", false, false, 0, 0),
         ("", "err", false, true, 0, 0),
         ("", "dup", false, true, 0, 0),
-        ("", "", true, false, 0, 0),
+        ("", "", false, true, 0, 0),
+        ("", "", true, false, 3600, 0),
         ("", "", false, false, 59 * 60, 0),
         ("", "", false, true, 2 * 60, 0),
         ("", "", false, false, 61 * 60, 1),
@@ -1967,16 +1974,29 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
     rm(po, "pr-kb");
     assert!(rst.sweep_once(&h.ctx).await == 1 && !h.queue_exists("work--pr-orphan").await?);
     rm(po, "pr-ka");
-    for (lb, n) in [("inelig20", 20usize), ("inelig2000", 2000usize)] {
+    for (lb, n, failed_at) in [("inelig20", 20usize, 0), ("inelig2000", 2000usize, 1800)] {
         let s = sc(3600);
         rd(&s, po, "pr-orphan", &spec).await;
+        // The previous manager was absent for a full hour before this manager's first 404.
+        h.list_fault.lock().0 = "previous";
         assert_eq!(s.sweep_once(&h.ctx).await, 0);
-        clock.advance_secs(10);
+        h.list_fault.lock().0 = "";
+        if failed_at != 0 {
+            clock.advance_secs(failed_at);
+            h.cluster.lock().k8s_fault = "500";
+            assert_eq!(s.sweep_once(&h.ctx).await, 0);
+        }
+        clock.advance_secs(3600 - failed_at);
+        assert_eq!(s.sweep_once(&h.ctx).await, 0, "first absence");
+        clock.advance_secs(3599);
+        assert_eq!(s.sweep_once(&h.ctx).await, 0, "before deadline");
+        h.cluster.lock().k8s_fault = "500";
+        assert_eq!(s.sweep_once(&h.ctx).await, 0);
         *h.list_fault.lock() = (lb, 0, false);
         for _ in 0..(n / lim.max_lookups + 2) {
             assert_eq!(s.sweep_once(&h.ctx).await, 0);
         }
-        clock.advance_secs(3595);
+        clock.advance_secs(1);
         let (t0, mut t, mut d) = (std::time::Instant::now(), 0, 0);
         while d == 0 && t < 200 {
             t += 1;
