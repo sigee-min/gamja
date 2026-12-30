@@ -12,7 +12,7 @@ use contracts::{
     branch::BranchSelector,
     table::{TableGeneration, TableId, TableName, TableSchema, TableSpec, TableTelemetrySummary},
 };
-use gateway_kit::{ShutdownSignal, SupervisedWorker, TaskSupervisor};
+use gateway_kit::{ShutdownSignal, TaskSupervisor};
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
 
@@ -401,6 +401,39 @@ impl MicroStoreTableRouter {
         }
     }
 
+    fn spawn_sharded_worker(
+        self: &Arc<Self>,
+        supervisor: &TaskSupervisor,
+        shard: &pool::MicroStoreShard,
+        name: &'static str,
+        interval: Duration,
+        signal: impl FnOnce() -> ShutdownSignal,
+        mut step: impl FnMut(&Arc<Self>, &ShutdownSignal) -> Result<usize> + Send + 'static,
+    ) -> Result<()> {
+        if interval.is_zero() {
+            return Ok(());
+        }
+        let lease = shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
+        let router = Arc::clone(self);
+        supervisor.spawn_with_signal(name, signal(), move |signal| {
+            let _lease = lease;
+            while signal.wait_interval(interval) && !signal.is_stopped() {
+                if router.router.primary_shard().runtime().is_follower() {
+                    continue;
+                }
+                if let Err(err) = step(&router, &signal) {
+                    model::log::warn(
+                        "gamja-agent",
+                        "sharded table background worker step failed",
+                        &[model::log::Field::display("error", &err)],
+                    );
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Recover on startup and after promotion, independently of native TTL.
     pub(crate) fn spawn_retirement_worker(
         self: &Arc<Self>,
@@ -412,103 +445,87 @@ impl MicroStoreTableRouter {
             .shards()
             .first()
             .cloned()
-            .ok_or(model::Error::NotFound)?;
-        let lease = shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
-        let router = Arc::clone(self);
-        signal.wake();
-        supervisor.spawn_with_signal("gamja-kv-retire", signal, move |signal| {
-            let wake = signal.clone();
-            run_sharded_loop(&router, signal, Duration::from_secs(1), lease, || {
+            .ok_or(Error::NotFound)?;
+        self.spawn_sharded_worker(
+            supervisor,
+            &shard,
+            "gamja-kv-retire",
+            Duration::from_secs(1),
+            || {
+                signal.wake();
+                signal
+            },
+            |router, signal| {
                 let count = router.step_all_shards(TableRuntime::kv_retirement_step)?;
                 if count > 0 {
-                    wake.wake();
+                    signal.wake();
                 }
                 Ok(count)
-            })
-        })?;
-        Ok(())
+            },
+        )
     }
 
-    /// Spawn bounded node-wide background workers (`TtlReaper`, `SpfreshMaintainer`,
-    /// `GsiApplier`, `AutoRagWorker`) iterating all healthy [`pool::MicroStoreShard`]s.
+    /// Spawn bounded node-wide background workers iterating all healthy [`pool::MicroStoreShard`]s.
     pub fn spawn_workers(self: &Arc<Self>, supervisor: &TaskSupervisor) -> Result<()> {
-        let lease_shard = self.router.shards().first().cloned().ok_or_else(|| {
-            model::Error::ResourceExhausted("no micro-store shard available".into())
-        })?;
-        type WorkerStep = Box<dyn FnMut(&Arc<MicroStoreTableRouter>) -> Result<usize> + Send>;
-        let spawn = |name: &'static str, interval: Duration, step: WorkerStep| -> Result<()> {
-            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
-            let router = Arc::clone(self);
-            let mut step = step;
-            supervisor.register(SupervisedWorker::spawn(name, move |signal| {
-                run_sharded_loop(&router, signal, interval, lease, || step(&router))
-            })?);
-            Ok(())
-        };
-
-        let ttl_interval = self.config.ttl_reap_interval;
+        let shard = self
+            .router
+            .shards()
+            .first()
+            .cloned()
+            .ok_or_else(|| Error::ResourceExhausted("no micro-store shard available".into()))?;
+        let ttl = self.config.ttl_reap_interval;
         // Decision delivery and partition release must run with TTL disabled.
         let mut ddl_cursor = (0, None);
-        spawn(
+        self.spawn_sharded_worker(
+            supervisor,
+            &shard,
             "gamja-tbl-ttl",
-            if ttl_interval.is_zero() {
+            if ttl.is_zero() {
                 Duration::from_secs(1)
             } else {
-                ttl_interval
+                ttl
             },
-            Box::new(move |router| {
+            ShutdownSignal::new,
+            move |router, _| {
                 let recovered = router.recover_decision_tick();
-                // Visit one shard page per tick even if ordinary decision
-                // delivery stalls. A promotion starts with the same durable index.
+                // Visit one shard page per tick even if ordinary decision delivery stalls.
                 let projected = router.recover_table_publications(&mut ddl_cursor);
-                let swept = if ttl_interval.is_zero() {
-                    0usize
-                } else {
-                    router.step_all_shards(|rt| rt.ttl_reap_step())?
-                };
-                Ok(swept.saturating_add(recovered?).saturating_add(projected?))
-            }),
+                if !ttl.is_zero() {
+                    router.step_all_shards(TableRuntime::ttl_reap_step)?;
+                }
+                recovered?;
+                projected
+            },
         )?;
-
-        if !self.config.vector_compact_interval.is_zero() {
-            spawn(
-                "gamja-tbl-vec",
-                self.config.vector_compact_interval,
-                Box::new(|router| {
-                    router.step_all_shards(|rt| rt.vector_compact_step().map(|n| n as usize))
-                }),
-            )?;
-        }
-
-        if !self.config.gsi_apply_interval.is_zero() {
-            spawn(
-                "gamja-tbl-gsi",
-                self.config.gsi_apply_interval,
-                Box::new(|router| router.step_all_shards(|rt| rt.gsi_apply_step())),
-            )?;
-        }
-
-        let rag_interval = if self.config.auto_rag_poll_interval.is_zero() {
-            Duration::ZERO
-        } else {
-            self.config
-                .auto_rag_poll_interval
-                .clamp(Duration::from_millis(10), Duration::from_secs(60))
-        };
-        if !rag_interval.is_zero() {
-            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
-            let router = Arc::clone(self);
-            supervisor.spawn_with_signal(
-                "gamja-tbl-rag",
-                self.auto_rag_wake.clone(),
-                move |signal| {
-                    run_sharded_loop(&router, signal, rag_interval, lease, || {
-                        router.step_auto_rag()
-                    })
-                },
-            )?;
-        }
-        Ok(())
+        self.spawn_sharded_worker(
+            supervisor,
+            &shard,
+            "gamja-tbl-vec",
+            self.config.vector_compact_interval,
+            ShutdownSignal::new,
+            |router, _| router.step_all_shards(|rt| rt.vector_compact_step().map(|n| n as usize)),
+        )?;
+        self.spawn_sharded_worker(
+            supervisor,
+            &shard,
+            "gamja-tbl-gsi",
+            self.config.gsi_apply_interval,
+            ShutdownSignal::new,
+            |router, _| router.step_all_shards(TableRuntime::gsi_apply_step),
+        )?;
+        let rag = self.config.auto_rag_poll_interval;
+        self.spawn_sharded_worker(
+            supervisor,
+            &shard,
+            "gamja-tbl-rag",
+            if rag.is_zero() {
+                rag
+            } else {
+                rag.clamp(Duration::from_millis(10), Duration::from_secs(60))
+            },
+            || self.auto_rag_wake.clone(),
+            |router, _| router.step_auto_rag(),
+        )
     }
 
     /// Execute one bounded Auto-RAG background step against the Shard `0` metadata authority.
@@ -624,32 +641,4 @@ impl MicroStoreTableRouter {
         }
         combined
     }
-}
-
-fn run_sharded_loop<F>(
-    router: &MicroStoreTableRouter,
-    signal: ShutdownSignal,
-    interval: Duration,
-    _lease: volume::budget::MemoryLease,
-    mut step: F,
-) -> Result<()>
-where
-    F: FnMut() -> Result<usize>,
-{
-    while signal.wait_interval(interval) {
-        if signal.is_stopped() {
-            break;
-        }
-        if router.router.primary_shard().runtime().is_follower() {
-            continue;
-        }
-        if let Err(err) = step() {
-            model::log::warn(
-                "gamja-agent",
-                "sharded table background worker step failed",
-                &[model::log::Field::display("error", &err)],
-            );
-        }
-    }
-    Ok(())
 }
