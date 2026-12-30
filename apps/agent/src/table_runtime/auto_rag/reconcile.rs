@@ -718,21 +718,19 @@ impl AutoRagRuntime {
 
     /// Advance one bounded, resumable background reconciliation turn for `job`.
     /// Returns `Ok(0)` when skipped or backed off, and `Ok(work.max(1))` while active or completed.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn step_reconcile_slice_locked(
         &self,
         policy: &AutoRagPolicy,
-        job: &mut BucketAutoIndexJobRecord,
+        job: &BucketAutoIndexJobRecord,
         expected_epoch: u64,
         reader_arc: &Arc<Arc<dyn AutoRagObjectReader>>,
         page_limit: usize,
-        periodic_due: bool,
         now: u64,
-        interval_ms: u64,
     ) -> Result<usize> {
-        if job.active_provider_fingerprint != policy.provider_fingerprint()
-            || job.pending_generation.is_some()
-        {
+        let interval_ms = self.reconcile_interval_ms();
+        let baseline = job.last_reconciled_ms.unwrap_or(job.updated_at_ms);
+        let periodic_due = interval_ms > 0 && now.saturating_sub(baseline) >= interval_ms;
+        if job.active_provider_fingerprint != policy.provider_fingerprint() {
             self.drop_reconcile_state(&job.bucket);
             return Ok(0);
         }
