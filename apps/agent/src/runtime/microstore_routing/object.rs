@@ -263,32 +263,26 @@ impl MicroStoreObjectRouter {
         router: Arc<MicroStoreRouter>,
         scope: impl Into<String>,
     ) -> Result<Self> {
-        let scope_name = scope.into();
-        if let Some(first) = router.shards().first() {
-            let _ = first.tenant_protocol_objects(&scope_name)?;
-        }
-        let domain_id = router.shards().first().map_or([0; 16], |s| s.store_id());
-        Ok(Self {
-            router,
-            scope: MicroStoreObjectScope::TenantProtocol(scope_name),
-            domain_id,
-            profile_enforcer: None,
-        })
+        Self::scoped_protocol(router, MicroStoreObjectScope::TenantProtocol(scope.into()))
     }
 
     /// Create a router for system-scoped protocol objects (e.g. `"registry"`).
     pub fn protocol(router: Arc<MicroStoreRouter>, scope: impl Into<String>) -> Result<Self> {
-        let scope_name = scope.into();
-        if let Some(first) = router.shards().first() {
-            let _ = Self::system_service(first, &scope_name)?;
+        Self::scoped_protocol(router, MicroStoreObjectScope::Protocol(scope.into()))
+    }
+
+    fn scoped_protocol(
+        router: Arc<MicroStoreRouter>,
+        scope: MicroStoreObjectScope,
+    ) -> Result<Self> {
+        let service = Self {
+            scope,
+            ..Self::new(router)
+        };
+        if let Some(first) = service.router.shards().first() {
+            service.resolve_service(first)?;
         }
-        let domain_id = router.shards().first().map_or([0; 16], |s| s.store_id());
-        Ok(Self {
-            router,
-            scope: MicroStoreObjectScope::Protocol(scope_name),
-            domain_id,
-            profile_enforcer: None,
-        })
+        Ok(service)
     }
 
     fn resolve_shard(&self, dataset: DatasetId) -> Result<Arc<MicroStoreShard>> {

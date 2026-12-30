@@ -46,10 +46,6 @@ pub(super) struct DataServices {
     pub(super) catalog: Arc<Catalog>,
     user_objects: Arc<dyn ObjectService>,
     shield: Arc<AgentShieldRuntime>,
-    pub(super) s3_parts: Arc<dyn ObjectService>,
-    pub(super) web_parts: Arc<dyn ObjectService>,
-    pub(super) registry_objects: Arc<dyn ObjectService>,
-    pub(super) function_objects: Arc<dyn ObjectService>,
     pub(super) block_admin: Option<Arc<MicroStoreBlockStripeAdmin>>,
     pub(super) block_router: Option<Arc<MicroStoreBlockRouter>>,
     pub(super) table_router: Arc<MicroStoreTableRouter>,
@@ -154,22 +150,15 @@ fn init_data_services(
         catalog.clone(),
         branched_user.clone(),
     ));
-    let s3_parts: Arc<dyn ObjectService> = Arc::new(MicroStoreObjectRouter::tenant_protocol(
-        Arc::clone(router),
-        "s3-parts",
-    )?);
-    let web_parts: Arc<dyn ObjectService> = Arc::new(MicroStoreObjectRouter::tenant_protocol(
-        Arc::clone(router),
-        "web-multipart-parts",
-    )?);
-    let registry_objects: Arc<dyn ObjectService> = Arc::new(MicroStoreObjectRouter::protocol(
-        Arc::clone(router),
-        "registry",
-    )?);
-    let function_objects: Arc<dyn ObjectService> = Arc::new(MicroStoreObjectRouter::protocol(
-        Arc::clone(router),
-        "function",
-    )?);
+    let mut objects = ObjectServices::scoped();
+    for scope in ["s3-parts", "web-multipart-parts"] {
+        let service = MicroStoreObjectRouter::tenant_protocol(Arc::clone(router), scope)?;
+        objects = objects.with_scope(format!("tenant:{scope}"), Arc::new(service));
+    }
+    for scope in ["registry", "function"] {
+        let service = MicroStoreObjectRouter::protocol(Arc::clone(router), scope)?;
+        objects = objects.with_scope(format!("protocol:{scope}"), Arc::new(service));
+    }
 
     let files_services = build_files_services(&catalog);
     let catalog_services =
@@ -224,6 +213,7 @@ fn init_data_services(
         catalog.clone(),
     ));
     let user_objects = shield.wrap_objects(branched_user);
+    let services = services.with_objects(objects.with_scope("user", user_objects.clone()));
     let branch_router = Arc::new(
         MicroStoreBranchRouter::new(
             Arc::clone(router),
@@ -250,10 +240,6 @@ fn init_data_services(
             catalog,
             user_objects,
             shield,
-            s3_parts,
-            web_parts,
-            registry_objects,
-            function_objects,
             table_router,
             quota,
             ilm,
@@ -528,16 +514,8 @@ pub(super) fn init_services(
     }
 
     let shield = data.shield.clone();
-    let user_objects = data.user_objects.clone();
-    let object_services = ObjectServices::scoped()
-        .with_scope("user", user_objects.clone())
-        .with_scope("tenant:s3-parts", data.s3_parts.clone())
-        .with_scope("tenant:web-multipart-parts", data.web_parts.clone())
-        .with_scope("protocol:registry", data.registry_objects.clone())
-        .with_scope("protocol:function", data.function_objects.clone());
-
     data.table_router
-        .attach_auto_rag_objects(data.catalog.clone(), user_objects);
+        .attach_auto_rag_objects(data.catalog.clone(), data.user_objects.clone());
     let auto_rag_rpc = Arc::clone(&data.autorag_rpc);
     let branch_rpc = Arc::new(AgentBranchRpc::new(
         Arc::clone(&data.branch_router),
@@ -605,7 +583,6 @@ pub(super) fn init_services(
     });
 
     services = services
-        .with_objects(object_services)
         .with_extension(&BranchRpcExtension::new(branch_rpc))?
         .with_extension(&transport::ext_rpc::stack::Extension(Arc::new(
             crate::catalog::stack_deploy::Service::new(data.table_router.clone()),
