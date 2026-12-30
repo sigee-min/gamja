@@ -341,17 +341,8 @@ impl FunctionGatewayApp {
         };
         let s3_fetcher = classified.s3_fetcher(|| self.s3_client.for_session(&session));
         if let Some(allow) = stack {
-            let body = match allow {
-                StackAccess::Publish(a)
-                    if a.context().kind
-                        == contracts::stack_rpc::mutation::Kind::EventSourceMapping =>
-                {
-                    Box::pin(self.stack_esm(a, classified)).await?
-                }
-                allow => {
-                    Box::pin(self.stack_function(allow, classified, s3_fetcher.as_deref())).await?
-                }
-            };
+            let body =
+                Box::pin(self.stack_request(allow, classified, s3_fetcher.as_deref())).await?;
             return Ok(LambdaHttpResponse {
                 status: http::StatusCode::OK,
                 headers: Default::default(),
@@ -361,7 +352,7 @@ impl FunctionGatewayApp {
         Ok(execute(&self.service, classified, s3_fetcher).await)
     }
 
-    async fn stack_function(
+    async fn stack_request(
         &self,
         allow: StackAccess,
         request: function::aws::router::ClassifiedLambdaRequest,
@@ -370,8 +361,9 @@ impl FunctionGatewayApp {
         use contracts::stack_rpc::{
             self,
             function::CodeBinding,
-            mutation::{Action, Effect, ServiceReply},
+            mutation::{Action, Effect, Kind, ServiceCall, ServiceReply},
         };
+        use function::aws::esm_router::EsmRoute;
         let allow = match allow {
             StackAccess::Publish(a) => a,
             StackAccess::Observe(a) => {
@@ -386,100 +378,86 @@ impl FunctionGatewayApp {
                 return Ok(Bytes::from(stack_rpc::encode(&result)?));
             }
         };
-        let digest = match allow.context().function_code()? {
-            CodeBinding::Inspect => {
-                let digest = self
-                    .service
-                    .inspect_stack_code(request, allow.context(), fetcher)
-                    .await?;
-                return Ok(Bytes::from(stack_rpc::encode(
-                    &ServiceReply::FunctionCodeDigest(digest),
-                )?));
+        let esm = allow.context().kind == Kind::EventSourceMapping;
+        let digest = if esm {
+            None
+        } else {
+            match allow.context().function_code()? {
+                CodeBinding::Inspect => {
+                    let digest = self
+                        .service
+                        .inspect_stack_code(request, allow.context(), fetcher)
+                        .await?;
+                    return Ok(Bytes::from(stack_rpc::encode(
+                        &ServiceReply::FunctionCodeDigest(digest),
+                    )?));
+                }
+                CodeBinding::Pinned(digest) => Some(digest.to_owned()),
+                CodeBinding::InlineOrAbsent => None,
             }
-            CodeBinding::Pinned(digest) => Some(digest.to_owned()),
-            CodeBinding::InlineOrAbsent => None,
         };
         let pool = self
             .verifier
             .stack_pool
             .as_ref()
             .ok_or_else(|| FunctionError::Service("stack publication unavailable".into()))?;
-        let recover = allow.context().action == Action::Recover;
-        let mut reply = publish_stack_with_receipt(
-            pool,
-            allow.into_evaluation(),
-            if recover {
-                Effect::Recover
-            } else {
-                Effect::InspectReceipt
-            },
-            !recover,
-            |eval| async move {
-                let c = eval.context.clone();
+        let effect = match (&allow.context().action, esm) {
+            (Action::Recover, true) => {
+                let LambdaRoute::EventSourceMapping(EsmRoute::Get(uuid)) = request.route() else {
+                    return Err(FunctionError::AccessDenied(
+                        "invalid EventSourceMapping recovery route".into(),
+                    ));
+                };
+                Effect::RecoverEsm(uuid.clone())
+            }
+            (Action::Recover, false) => Effect::Recover,
+            _ => Effect::InspectReceipt,
+        };
+        let call = ServiceCall {
+            evaluation: allow.into_evaluation(),
+            effect,
+        };
+        let mut reply = pool.publish_stack_resource(&call).await?;
+        if matches!(call.effect, Effect::InspectReceipt) && matches!(reply, ServiceReply::Missing) {
+            let context = call.evaluation.context.clone();
+            let publish = |effect| async move {
+                let publication = ServiceCall {
+                    evaluation: call.evaluation,
+                    effect,
+                };
+                match pool.publish_stack_resource(&publication).await? {
+                    ServiceReply::Published(id) => Ok(id),
+                    _ => Err(FunctionError::Service(
+                        "unconfirmed stack publication".into(),
+                    )),
+                }
+            };
+            let id = if esm {
                 self.service
-                    .publish_stack(request, &c, fetcher, |image| {
-                        publish_stack_effect(pool, eval, Effect::Function(Box::new(image)))
+                    .publish_stack_esm(request, &context, |image| {
+                        publish(Effect::EventSourceMapping(Box::new(image)))
                     })
-                    .await
-            },
-        )
-        .await?;
+                    .await?
+            } else {
+                self.service
+                    .publish_stack(request, &context, fetcher, |image| {
+                        publish(Effect::Function(Box::new(image)))
+                    })
+                    .await?
+            };
+            reply = ServiceReply::Published(id);
+        }
         // InspectReceipt matches the entire intent, including the pin. Never
         // resolve the mutable key again to answer a committed retry.
-        if let (Some(code_sha256), ServiceReply::Published(incarnation)) = (digest, &reply) {
-            reply = ServiceReply::PublishedFunction {
-                incarnation: incarnation.clone(),
-                code_sha256,
-            };
-        }
-        Ok(Bytes::from(stack_rpc::encode(&reply)?))
-    }
-
-    async fn stack_esm(
-        &self,
-        allow: auth::sigv4::stack::StackAllow,
-        request: function::aws::router::ClassifiedLambdaRequest,
-    ) -> FunctionResult<Bytes> {
-        use contracts::stack_rpc::{
-            self,
-            mutation::{Action, Effect},
+        let reply = match (digest, reply) {
+            (Some(code_sha256), ServiceReply::Published(incarnation)) => {
+                ServiceReply::PublishedFunction {
+                    incarnation,
+                    code_sha256,
+                }
+            }
+            (_, reply) => reply,
         };
-        use function::aws::{esm_router::EsmRoute, router::LambdaRoute};
-        let pool = self
-            .verifier
-            .stack_pool
-            .as_ref()
-            .ok_or_else(|| FunctionError::Service("stack publication unavailable".into()))?;
-        let recover = allow.context().action == Action::Recover;
-        let initial_effect = if recover {
-            let LambdaRoute::EventSourceMapping(EsmRoute::Get(uuid)) = request.route() else {
-                return Err(FunctionError::AccessDenied(
-                    "invalid EventSourceMapping recovery route".into(),
-                ));
-            };
-            Effect::RecoverEsm(uuid.clone())
-        } else {
-            Effect::InspectReceipt
-        };
-        let reply = publish_stack_with_receipt(
-            pool,
-            allow.into_evaluation(),
-            initial_effect,
-            !recover,
-            |eval| async move {
-                let c = eval.context.clone();
-                self.service
-                    .publish_stack_esm(request, &c, |image| {
-                        publish_stack_effect(
-                            pool,
-                            eval,
-                            Effect::EventSourceMapping(Box::new(image)),
-                        )
-                    })
-                    .await
-            },
-        )
-        .await?;
         Ok(Bytes::from(stack_rpc::encode(&reply)?))
     }
 
@@ -612,48 +590,6 @@ impl FunctionGatewayApp {
             Err(rej) => return Ok(plane_rejection_response(rej, &req_id.to_string())),
         };
         Ok(execute(&self.service, classified, None).await)
-    }
-}
-
-async fn publish_stack_with_receipt<F, Fut>(
-    pool: &transport::AgentPool,
-    evaluation: contracts::stack_rpc::mutation::Evaluated,
-    initial_effect: contracts::stack_rpc::mutation::Effect,
-    publish_if_missing: bool,
-    publish: F,
-) -> FunctionResult<contracts::stack_rpc::mutation::ServiceReply>
-where
-    F: FnOnce(contracts::stack_rpc::mutation::Evaluated) -> Fut,
-    Fut: std::future::Future<Output = FunctionResult<String>>,
-{
-    use contracts::stack_rpc::mutation::{ServiceCall, ServiceReply};
-    let call = ServiceCall {
-        evaluation,
-        effect: initial_effect,
-    };
-    let reply = pool.publish_stack_resource(&call).await?;
-    if publish_if_missing && matches!(reply, ServiceReply::Missing) {
-        let id = publish(call.evaluation).await?;
-        Ok(ServiceReply::Published(id))
-    } else {
-        Ok(reply)
-    }
-}
-
-async fn publish_stack_effect(
-    pool: &transport::AgentPool,
-    evaluation: contracts::stack_rpc::mutation::Evaluated,
-    effect: contracts::stack_rpc::mutation::Effect,
-) -> FunctionResult<String> {
-    use contracts::stack_rpc::mutation::{ServiceCall, ServiceReply};
-    match pool
-        .publish_stack_resource(&ServiceCall { evaluation, effect })
-        .await?
-    {
-        ServiceReply::Published(id) => Ok(id),
-        _ => Err(FunctionError::Service(
-            "unconfirmed stack publication".into(),
-        )),
     }
 }
 
