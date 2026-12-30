@@ -224,7 +224,7 @@ impl MatchedRequest {
             limit,
         } = self;
         let body_len = request.body.len();
-        let matched = matched?;
+        let (_, matched) = matched?;
         let query = Query::parse(&request.query)?;
         let (authorization, route) = RouteParser {
             req: &mut request,
