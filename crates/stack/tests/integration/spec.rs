@@ -468,6 +468,27 @@ fn preview_spec_validates_defaults_ttl_bounds_and_branch_rules() {
         );
     }
 
+    let mut preview = minimal.clone();
+    let mut input = value();
+    for cluster in ["east", "west"] {
+        input["rdb"][cluster] =
+            json!({"cluster":cluster,"adminSecret":{"secretArn":ARN},"roles":{"app":{}}});
+    }
+    preview.stack = decode(input);
+    validate_preview(&preview, "pr-1").unwrap();
+    let functions = &mut preview.stack.functions;
+    let mut second = functions["ingest"].clone();
+    second.name = Some("ingest--pr-1".into());
+    functions.insert("second".into(), second);
+    for mode in [OnBranch::Deploy, OnBranch::Skip] {
+        preview.stack.functions.get_mut("second").unwrap().on_branch = mode;
+        assert_error(
+            &validate_preview(&preview, "pr-1").unwrap_err(),
+            SpecErrorKind::InvalidName,
+            "/stack/functions/ingest",
+        );
+    }
+
     let bad_sa = PreviewSpec {
         app_service_account: "Bad_SA".into(),
         ..minimal.clone()

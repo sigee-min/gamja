@@ -840,19 +840,21 @@ async fn deploy_destroy_idempotency_crash_resume_and_main_overlap_guard() {
             .unwrap_err(),
         DeployError::Validation(_)
     ));
-    for mode in ["", "onBranch = 'skip'"] {
-        let collision = validated(&stack_toml(
-            "shop",
-            &format!(
-                "[tables.orders]\npartitionKey = {{ name = 'pk', type = 'S' }}\n[tables.orders-pr]\nname = 'orders--pr-1'\npartitionKey = {{ name = 'pk', type = 'S' }}\n{mode}"
-            ),
-        ));
-        assert!(matches!(
-            deploy_branch(&client, &collision, &branch, "cli", &opts).await,
-            Err(DeployError::Validation(errors)) if errors.iter().any(|e|
-                e.kind == SpecErrorKind::InvalidName && e.path == "/tables/orders"
-                && e.message.contains("collides with main resource /tables/orders-pr"))
-        ));
+    let function = "runtime = 'js'\nhandler = 'i.h'\ncode = { bucket = 'b', key = 'k.zip' }";
+    let table = "partitionKey = { name = 'pk', type = 'S' }";
+    for mode in ["onBranch = 'skip'", ""] {
+        for (path, fields, base) in [("functions", function, "api"), ("tables", table, "orders")] {
+            let body = format!(
+                "[{path}.first]\nname = '{base}'\n{fields}\n[{path}.second]\nname = '{base}--pr-1'\n{fields}\n{mode}"
+            );
+            let collision = validated(&stack_toml("shop", &body));
+            assert!(matches!(
+                deploy_branch(&client, &collision, &branch, "cli", &opts).await,
+                Err(DeployError::Validation(errors)) if errors.iter().any(|e|
+                    e.kind == SpecErrorKind::InvalidName && e.path == format!("/{path}/first")
+                    && e.message.contains(&format!("collides with main resource /{path}/second")))
+            ));
+        }
     }
     assert_eq!(client.calls.load(SeqCst), 0);
 
@@ -865,6 +867,59 @@ async fn deploy_destroy_idempotency_crash_resume_and_main_overlap_guard() {
     ));
 
     let main_before = client.deploy_main(&spec).await;
+    let remote = |body: &str| validated(&stack_toml("remote", body));
+    client
+        .deploy_main(&remote(&format!(
+            "[functions.old]\nname = 'api--pr-1'\n{function}"
+        )))
+        .await;
+    let api = remote(&format!("[functions.api]\n{function}\n[queues.api]"));
+    assert!(
+        matches!(deploy_branch(&client, &api, &branch, "cli", &opts).await,
+        Err(DeployError::MainInventoryOverlap { addr, .. }) if addr.kind == ResourceKind::Function)
+    );
+
+    client
+        .journal_entry(
+            &StackTarget::new(ACCOUNT, "remote", "main"),
+            JournalEntry::Committed {
+                addr: ResourceAddr::rdb_role("old", "app--pr-1").unwrap(),
+                context: json!({"cluster":"north"}),
+                id: PhysicalId("role-id".into()),
+                physical: PhysicalName("app--pr-1".into()),
+                digest: Digest::default(),
+                deletion: DeletionPolicy::Delete,
+                adopted: false,
+                deps: vec![],
+                bindings: vec![],
+            },
+        )
+        .await;
+    let db = |name, cluster| {
+        format!(
+            "[rdb.{name}]\n{cluster}\nadminSecret = {{ secretArn = '{SECRET_ARN}' }}\nroles.app = {{}}\n"
+        )
+    };
+    let roles = |cluster| remote(&(db("one", "cluster = 'east'") + &db("two", cluster)));
+    let same = roles("cluster = 'east'");
+    assert!(
+        validate_for_branch(&same, &branch)
+            .unwrap_err()
+            .iter()
+            .any(|e| e.kind == SpecErrorKind::InvalidName && e.path == "/rdb/two/roles/app")
+    );
+    let distinct = roles("cluster = 'west'");
+    let plan = plan_branch(&client, &distinct, &branch, "cli", &opts)
+        .await
+        .unwrap();
+    assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    for scope in ["cluster = 'north'", ""] {
+        assert!(
+            matches!(deploy_branch(&client, &roles(scope), &branch, "cli", &opts).await,
+            Err(DeployError::MainInventoryOverlap { addr, .. }) if addr.kind == ResourceKind::RdbRole)
+        );
+    }
+
     let main_buckets = client.live_ids(ResourceKind::Bucket);
     let bad_trigger = validated(&FIXTURE_SPEC.replace("onBranch = \"skip\"\n", ""));
     assert!(

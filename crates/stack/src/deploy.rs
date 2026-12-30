@@ -9,6 +9,7 @@ use crate::{
         apply::{BranchApplyContext, OwnedBranchTransition},
         canonical_json_digest,
         plan::BranchPlanContext,
+        types::PhysicalIdentity,
     },
     lower::{TargetResolver, lower},
     outputs::Outputs,
@@ -569,10 +570,10 @@ async fn ensure_stack_branch(
     outcome
 }
 
-fn main_physicals(main: &DeploymentRecord) -> BTreeSet<(crate::engine::ResourceKind, &str)> {
+fn main_physicals(main: &DeploymentRecord) -> BTreeMap<PhysicalIdentity<'_>, &ResourceAddr> {
     main.inventory()
         .iter()
-        .map(|(addr, item)| (addr.kind, item.physical.as_str()))
+        .map(|(addr, item)| (PhysicalIdentity::stored(addr.kind, item), addr))
         .collect()
 }
 
@@ -588,7 +589,10 @@ fn assert_no_main_graph_overlap(
                 node.addr
             ))));
         }
-        if physicals.contains(&(node.addr.kind, node.physical.as_str())) {
+        if PhysicalIdentity::desired(node.addr.kind, node.physical.as_str(), &node.desired)
+            .lookup(&physicals)
+            .is_some()
+        {
             return Err(DeployError::MainInventoryOverlap {
                 addr: node.addr.clone(),
                 physical: node.physical.clone(),
@@ -613,7 +617,9 @@ fn assert_no_main_record_overlap(
         .iter()
         .chain(branch.retiring().values().map(|r| (&r.addr, &r.old)))
     {
-        if physicals.contains(&(addr.kind, item.physical.as_str()))
+        if PhysicalIdentity::stored(addr.kind, item)
+            .lookup(&physicals)
+            .is_some()
             || ids.contains(&(addr.kind, item.id.as_str()))
         {
             return Err(DeployError::MainInventoryOverlap {
@@ -623,7 +629,14 @@ fn assert_no_main_record_overlap(
         }
     }
     for pending in branch.pending().values() {
-        if physicals.contains(&(pending.addr.kind, pending.physical.as_str())) {
+        if PhysicalIdentity::desired(
+            pending.addr.kind,
+            pending.physical.as_str(),
+            &pending.desired,
+        )
+        .lookup(&physicals)
+        .is_some()
+        {
             return Err(DeployError::MainInventoryOverlap {
                 addr: pending.addr.clone(),
                 physical: pending.physical.clone(),

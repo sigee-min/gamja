@@ -3,7 +3,7 @@ use super::{
     TriggerSource, Trust, graph::Graph,
 };
 use crate::{
-    engine::{ResourceAddr, ResourceKind as K, StackTarget},
+    engine::{ResourceAddr, ResourceKind as K, StackTarget, types::PhysicalIdentity},
     target::{BranchName, branch_physical_name, stack_branch_name},
 };
 use contracts::{
@@ -696,8 +696,8 @@ pub fn validate_for_branch(
         let addr = &res.addr;
         let path = res.path.as_str();
         let meta = spec.resource_meta(addr.kind, &addr.logical);
-        if addr.kind.is_data_kind() {
-            main_names.insert((addr.kind, meta.physical), path);
+        if let Some(key) = PhysicalIdentity::new(addr.kind, meta.physical, meta.cluster).known() {
+            main_names.insert(key, path);
         }
         if meta.on_branch == OnBranch::Skip {
             continue;
@@ -728,11 +728,13 @@ pub fn validate_for_branch(
                 ),
             ));
         }
-        candidates.push((addr.kind, suffixed, path));
+        candidates.push((addr.kind, suffixed, meta.cluster, path));
     }
     let mut seen = BTreeMap::new();
-    for (kind, suffixed, path) in &candidates {
-        let key = (*kind, suffixed.as_str());
+    for (kind, suffixed, cluster, path) in &candidates {
+        let Some(key) = PhysicalIdentity::new(*kind, suffixed, *cluster).known() else {
+            continue;
+        };
         if let Some(other) = seen.insert(key, *path) {
             errors.push(SpecError::new(
                 path,
@@ -740,7 +742,7 @@ pub fn validate_for_branch(
                 format!("branch physical name `{suffixed}` collides with {other}"),
             ));
         }
-        if let Some(other) = main_names.get(&key)
+        if let Some(other) = key.lookup(&main_names)
             && other != path
         {
             errors.push(SpecError::new(

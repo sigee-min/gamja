@@ -4,8 +4,7 @@ use crate::engine::digest::canonical_json_digest;
 use crate::engine::error::{EngineError, PlanError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fmt;
-use std::time::Duration;
+use std::{collections::BTreeMap, fmt, time::Duration};
 
 /// Stable versioned format tag for serialized reconcile plans.
 pub const PLAN_FORMAT_V1: &str = "gamja.stack.plan/v1";
@@ -297,6 +296,70 @@ pub enum DeletionPolicy {
     #[default]
     Retain,
     Delete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Scope<'a> {
+    Unknown,
+    Global,
+    Cluster(&'a str),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PhysicalIdentity<'a> {
+    kind: ResourceKind,
+    name: &'a str,
+    scope: Scope<'a>,
+}
+
+impl<'a> PhysicalIdentity<'a> {
+    pub(crate) fn new(kind: ResourceKind, name: &'a str, cluster: Option<&'a str>) -> Self {
+        let scope = match kind {
+            ResourceKind::RdbDatabase | ResourceKind::RdbRole => {
+                cluster.map_or(Scope::Unknown, Scope::Cluster)
+            }
+            _ => Scope::Global,
+        };
+        Self { kind, name, scope }
+    }
+
+    pub(crate) fn known(self) -> Option<Self> {
+        (self.scope != Scope::Unknown).then_some(self)
+    }
+
+    pub(crate) fn stored(kind: ResourceKind, item: &'a super::InventoryItem) -> Self {
+        Self::new(
+            kind,
+            item.physical.as_str(),
+            item.context["cluster"].as_str(),
+        )
+    }
+
+    pub(crate) fn desired(kind: ResourceKind, name: &'a str, desired: &'a Value) -> Self {
+        let cluster = desired["publication"]["cluster"]
+            .as_str()
+            .or_else(|| desired["cluster"].as_str());
+        Self::new(kind, name, cluster)
+    }
+
+    /// Inventory cannot prove disjointness when either cluster is unresolved.
+    pub(crate) fn lookup<T>(self, names: &BTreeMap<Self, T>) -> Option<&T> {
+        match self.scope {
+            Scope::Global => names.get(&self),
+            Scope::Cluster(_) => names.get(&self).or_else(|| {
+                names.get(&Self {
+                    scope: Scope::Unknown,
+                    ..self
+                })
+            }),
+            // Unknown sorts before every cluster for this kind and name.
+            Scope::Unknown => names
+                .range(self..)
+                .next()
+                .filter(|(key, _)| key.kind == self.kind && key.name == self.name)
+                .map(|(_, value)| value),
+        }
+    }
 }
 
 /// One typed desired resource node in a [`crate::engine::ResourceGraph`].
