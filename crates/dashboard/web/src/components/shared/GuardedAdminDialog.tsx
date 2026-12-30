@@ -231,8 +231,6 @@ function sealReport(dryRun: boolean, json: string | null | undefined): SealSegme
   return payloadOf<SealSegmentReport>(json, {
     segments_sealed: change,
     bytes_sealed: change,
-    compacted_slabs: change,
-    reclaimed_bytes: change,
     inventory: (v): v is SealSegmentReport['inventory'] => (dryRun ? fits(v, SEAL_INVENTORY) : v === null),
   });
 }
@@ -255,12 +253,10 @@ function sealNotice(operation: Operation, dryRun: boolean, { audit_seq: audit, d
   const did = (value: string, yes: TranslationKey, no: TranslationKey) => t(BigInt(value) > 0n ? yes : no);
   return doneNotice(operation, {
     audit,
-    note: `${did(report.segments_sealed, 'op.seal.closed', 'op.seal.not_closed')} ${did(report.compacted_slabs, 'op.seal.compacted', 'op.seal.not_compacted')}`,
+    note: did(report.segments_sealed, 'op.seal.closed', 'op.seal.not_closed'),
     rows: [
       fact('op.seal.closed_now', digits(report.segments_sealed)),
       fact('op.seal.bytes_now', digits(report.bytes_sealed)),
-      fact('op.seal.compacted_now', digits(report.compacted_slabs)),
-      fact('op.seal.freed_now', digits(report.reclaimed_bytes)),
     ],
   });
 }

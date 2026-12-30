@@ -1,5 +1,4 @@
 use crate::{FileSystem, format::*, model::*};
-use ::model::PreparedReceipt;
 use contracts::files::FileKind;
 use contracts::{BlobPort, NamespacePort};
 use std::sync::atomic::Ordering;
@@ -30,47 +29,6 @@ pub(crate) fn collect_inode_block_keys(
         keys.push(k.value().to_vec());
     }
     Ok(keys)
-}
-
-fn receipt_referenced_by_any_stage(
-    tx: &volume::kv::WriteTransaction<'_>,
-    target: &PreparedReceipt,
-) -> Result<bool> {
-    let stages = tx.open_table(STAGES).map_err(backend)?;
-    let nodes = tx.open_table(NODES).map_err(backend)?;
-    for row in stages.range(0u64..).map_err(backend)? {
-        let (stage_ino, _) = row.map_err(backend)?;
-        if let Some(raw) = nodes.get(stage_ino.value()).map_err(backend)? {
-            let node = decode_node(raw.value())?;
-            if node.base.as_ref() == Some(target) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn collect_inode_blocks_with_receipts(
-    tx: &volume::kv::WriteTransaction<'_>,
-    inode: u64,
-    limit: usize,
-) -> Result<Vec<(Vec<u8>, PreparedReceipt)>> {
-    let table = tx.open_table(BLOCKS).map_err(backend)?;
-    let prefix = inode.to_be_bytes();
-    let start = block_key(inode, 0);
-    let mut rows = Vec::new();
-    for row in table
-        .range(start.as_slice()..)
-        .map_err(backend)?
-        .take(limit)
-    {
-        let (k, v) = row.map_err(backend)?;
-        if !k.value().starts_with(&prefix) {
-            break;
-        }
-        rows.push((k.value().to_vec(), decode_receipt(v.value())?));
-    }
-    Ok(rows)
 }
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -136,67 +94,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 }
             }
             Ok(next)
-        })
-    }
-
-    /// Bounded retirement drain: removes up to `limit` remaining blocks and non-root inodes
-    /// for a fenced, deleting share and synchronously reclaims every referenced blob receipt
-    /// and its slab extents. Returns the number of drained items (`0` when fully drained).
-    pub fn drain_for_retirement_batch(&self, limit: usize) -> Result<usize> {
-        let limit = limit.clamp(1, BLOCK_DELETE_BATCH);
-        self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
-            let _ns = self.locks.lock_namespace_exclusive()?;
-            let mut receipts = Vec::new();
-            let mut removed = 0usize;
-            {
-                let tx = self.begin_write()?;
-                let mut block_keys = Vec::new();
-                {
-                    let blocks = tx.open_table(BLOCKS).map_err(backend)?;
-                    for row in blocks.range::<&[u8]>(..).map_err(backend)?.take(limit) {
-                        let (k, v) = row.map_err(backend)?;
-                        block_keys.push(k.value().to_vec());
-                        receipts.push(decode_receipt(v.value())?);
-                    }
-                }
-                if !block_keys.is_empty() {
-                    let mut blocks = tx.open_table(BLOCKS).map_err(backend)?;
-                    for key in &block_keys {
-                        blocks.remove(key.as_slice()).map_err(backend)?;
-                        removed += 1;
-                    }
-                } else {
-                    let mut node_ids = Vec::new();
-                    {
-                        let nodes = tx.open_table(NODES).map_err(backend)?;
-                        for row in nodes.range(2u64..).map_err(backend)?.take(limit) {
-                            let (k, v) = row.map_err(backend)?;
-                            let node = decode_node(v.value())?;
-                            if let Some(base) = node.base {
-                                receipts.push(base);
-                            }
-                            node_ids.push(k.value());
-                        }
-                    }
-                    let mut nodes = tx.open_table(NODES).map_err(backend)?;
-                    let mut props = tx.open_table(PROPERTIES).map_err(backend)?;
-                    let mut meta = tx.open_table(OBJECT_META).map_err(backend)?;
-                    let mut truncs = tx.open_table(TRUNCATES).map_err(backend)?;
-                    for id in node_ids {
-                        let _ = props.remove(id).map_err(backend)?;
-                        let _ = meta.remove(id).map_err(backend)?;
-                        let _ = truncs.remove(id).map_err(backend)?;
-                        if nodes.remove(id).map_err(backend)?.is_some() {
-                            removed += 1;
-                        }
-                    }
-                }
-                tx.commit().map_err(uncertain)?;
-            }
-            for receipt in &receipts {
-                let _ = self.blob.reclaim_receipt(receipt);
-            }
-            Ok(removed)
         })
     }
 
@@ -294,10 +191,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if node.attrs.nlink != 0 {
             return Ok(());
         }
-        let base_receipt = node.base.clone();
         loop {
             let tx = self.begin_write()?;
-            let block_rows = collect_inode_blocks_with_receipts(&tx, inode, BLOCK_DELETE_BATCH)?;
+            let block_rows = collect_inode_block_keys(&tx, inode, 0, BLOCK_DELETE_BATCH)?;
             if block_rows.is_empty() {
                 let owner = tx
                     .open_table(TREE_OWNERS)
@@ -347,26 +243,16 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     .map_err(backend)?
                     .remove(inode)
                     .map_err(backend)?;
-                let reclaim_base = match &base_receipt {
-                    Some(base) => !receipt_referenced_by_any_stage(&tx, base)?,
-                    None => false,
-                };
                 tx.commit().map_err(uncertain)?;
-                if reclaim_base && let Some(base) = &base_receipt {
-                    let _ = self.blob.reclaim_receipt(base);
-                }
                 break;
             }
             {
                 let mut blocks = tx.open_table(BLOCKS).map_err(backend)?;
-                for (key, _) in &block_rows {
+                for key in &block_rows {
                     blocks.remove(key.as_slice()).map_err(backend)?;
                 }
             }
             tx.commit().map_err(uncertain)?;
-            for (_, receipt) in &block_rows {
-                let _ = self.blob.reclaim_receipt(receipt);
-            }
         }
         Ok(())
     }

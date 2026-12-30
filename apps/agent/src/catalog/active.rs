@@ -77,11 +77,9 @@ pub enum RetirePhase {
     DropHistoryPins,
     DrainPayload,
     PurgeMetadata,
-    PurgeBlobs,
     PurgeFilesystem,
     Finalize,
-    /// Storage, quota counter, and container record are gone; release the durable route pin.
-    /// The pin outlives every keyed residual so a retry always resolves the original owner.
+    /// Namespace cleanup is complete. Physical owners may still be pinned.
     ReleaseRoute,
 }
 

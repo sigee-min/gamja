@@ -1,8 +1,8 @@
 //! Typed collector access to native records; source reads never reopen Store admission.
 pub(crate) use super::format::{Block, ManifestId, SharedManifest, Stage, StageKind};
 pub(crate) use super::keys::{
-    MANIFEST, PREFIX, SHARED_MANIFEST, STAGE, decode_shared_manifest_key, decode_stage,
-    kind_prefix, manifest_prefix, shared_manifest, stage,
+    MANIFEST, PREFIX, SHARED_MANIFEST, STAGE, decode_stage, kind_prefix, manifest_prefix,
+    shared_manifest, stage,
 };
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use volume::Snapshot;
@@ -53,13 +53,6 @@ impl From<ChunkRetired> for Error {
 /// Returns `true` when `error` is a retired-native-chunk conflict (any [`ChunkRetired`] text).
 pub(crate) fn is_chunk_retired(error: &Error) -> bool {
     ChunkRetired::classify(error).is_some()
-}
-
-pub(crate) fn retired_dataset_prefix(dataset: DatasetId) -> [u8; RETIRED.len() + 8] {
-    let mut key = [0; RETIRED.len() + 8];
-    key[..RETIRED.len()].copy_from_slice(RETIRED);
-    key[RETIRED.len()..].copy_from_slice(&dataset.0.to_be_bytes());
-    key
 }
 
 pub(crate) fn retired_key(dataset: DatasetId, operation: OperationId) -> [u8; RETIRED.len() + 24] {

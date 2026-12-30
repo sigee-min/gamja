@@ -375,7 +375,7 @@ impl Reader {
     /// Reconstruct `StripeDir` entries for `slab_id` across surviving cluster peers (`SF-27`).
     pub(super) fn discover_slab_directory(&self, slab_id: SlabRef) -> Result<()> {
         for record in self.held_stripes(slab_id, None)?.1 {
-            self.directory.insert(record);
+            self.directory.enter(Arc::new(record), &self.cas);
         }
         Ok(())
     }

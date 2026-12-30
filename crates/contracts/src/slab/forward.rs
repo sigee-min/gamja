@@ -150,7 +150,7 @@ pub struct Plan {
 pub trait MoveLedger: Send + Sync {
     /// `None` when this member may not decide a move.
     fn plan(&self) -> Result<Option<Plan>>;
-    /// Returns once this member has projected the decision.
+    /// Returns once this member has projected every row.
     fn decide(&self, plan: &Plan, rows: &[Write]) -> Result<()>;
     /// Visit each physical owner once, even when several names share a manifest.
     fn visit_owners(&self, emit: &mut dyn FnMut(super::ExtentPtr) -> Result<()>) -> Result<()>;

@@ -201,6 +201,17 @@ impl contracts::storage::KvDurabilityPort for Runtime {
             .ok_or_else(|| Error::Conflict("slab receipt condition failed".into()))
     }
 
+    fn holds_decision(
+        &self,
+        decision: &contracts::slab::publication::Decision<'_>,
+    ) -> Result<bool> {
+        let payload = decision.encoded()?.into();
+        let store = &self.pool().store;
+        Ok(table_kv::ValidatedTableKvBatch::acquisition_fits(
+            store, payload,
+        ))
+    }
+
     fn tkv1_transfer_limit(&self) -> Option<usize> {
         Some(
             crate::approval::table_kv::tkv1_limits_for_store(&self.bound.pool.store)

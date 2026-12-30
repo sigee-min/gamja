@@ -143,8 +143,10 @@ fn pinned_row_retires_only_after_history_pruning() -> Result<()> {
     assert!(old.iter().all(|(_, ptr)| ptr.slab_id == dead.slab_id));
     pair.primary().slab_fabric().release(&dead)?;
     let admin = replicated_pair::test_pki().admin(pair.primary().rpc_addr())?;
-    let report = admin.seal_segment(SealSegmentRequest { dry_run: false })?;
-    assert!(report.compacted_slabs > 0);
+    admin.seal_segment(SealSegmentRequest { dry_run: false })?;
+    admin.trigger_online_gc(Default::default())?;
+    let moved = pair.primary().slab_fabric().resolve(&old[0].1);
+    assert_ne!(moved.slab_id, dead.slab_id);
     let fresh = tempfile::tempdir()?;
     pair.replace_follower(3, fresh.path())?;
     // Static peers name members only; the membership names their other disks.
@@ -424,6 +426,189 @@ fn bodies_survive_takeover_collection_and_replacement() -> Result<()> {
                 }
                 counts(&pair, ContentId::from_bytes(body.as_bytes()), 0, 0);
             }
+        }
+    }
+    pair.shutdown()
+}
+
+#[test]
+fn a_new_primary_returns_dropped_rows_and_keeps_shared_ones() -> Result<()> {
+    use contracts::{
+        agent::{AgentAdmin, SealSegmentRequest},
+        rdb::{RdbPort, RdbSessionContext, RdbValue},
+    };
+    let mut pair = K4ReplicatedAgentPair::start("drop-slots", 85)?;
+    let pki = replicated_pair::test_pki();
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let sql = |pair: &K4ReplicatedAgentPair, db: &str, text: &str| {
+        let (ca, cert, key) = pki.ctrl_tls();
+        let pool = transport::DirectPeerPool::new_mtls(ca, cert, key).unwrap();
+        let client = pool
+            .rdb_client(
+                pair.primary().rpc_addr(),
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap();
+        let session = RdbSessionContext {
+            cluster: "default".into(),
+            database: db.into(),
+            schema: "public".into(),
+            user: "postgres".into(),
+            ..Default::default()
+        };
+        let done = tokio.block_on(client.execute_statement(&session, text, &[]));
+        done.unwrap_or_else(|error| panic!("{db}: {text:.60}: {error:?}"))
+    };
+    let body = |tag: u8| -> String {
+        (0..400u16)
+            .map(|i| model::ChunkId::from_bytes(&[tag, i as u8, (i >> 8) as u8]).0)
+            .flat_map(|hash| hash.into_iter().take(16))
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    let rows = |node: &gamja_agent::AgentNode| -> Vec<usize> {
+        let router = node.microstore_router();
+        let count = |shard: &pool::microstore::MicroStoreShard| {
+            let snap = shard.snapshot().unwrap();
+            let max = volume::tree::MAX_SCAN;
+            snap.scan_prefix_iter(b"\x83rdb/", max).count()
+        };
+        router.shards().iter().map(|shard| count(shard)).collect()
+    };
+    let mut dbs = Vec::new();
+    let mut covered = [false; 4];
+    for i in 0..48u8 {
+        let db = format!("drop_db_{i}");
+        sql(&pair, "postgres", &format!("CREATE DATABASE {db}"));
+        let before = rows(pair.primary());
+        for text in [
+            "CREATE TABLE docs (id BIGINT PRIMARY KEY, tag TEXT, body TEXT, emb VECTOR(2))".into(),
+            "CREATE INDEX idx_docs_tag ON docs (tag)".into(),
+            "CREATE INDEX idx_docs_emb ON docs USING hnsw (emb vector_l2_ops)".into(),
+            format!(
+                "INSERT INTO docs VALUES (1, 'a', '{}', '[1,2]'), (2, 'b', '{}', '[2,1]')",
+                body(2 * i),
+                body(2 * i + 1)
+            ),
+        ] {
+            sql(&pair, &db, &text);
+        }
+        let shard = (0..4).find(|&s| rows(pair.primary())[s] > before[s]);
+        covered[shard.expect("rows landed on a shard")] = true;
+        dbs.push(db);
+        if covered == [true; 4] {
+            break;
+        }
+    }
+    assert_eq!(covered, [true; 4]);
+    let keep = |pair: &K4ReplicatedAgentPair, table: &str, tag| {
+        let create = format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, body TEXT)");
+        sql(pair, &dbs[0], &create);
+        let insert = format!("INSERT INTO {table} VALUES (1, '{}')", body(tag));
+        sql(pair, &dbs[0], &insert)
+    };
+    // One body the first dropped table also holds.
+    keep(&pair, "kept", 0);
+    let seal = |pair: &K4ReplicatedAgentPair| {
+        pki.admin(pair.primary().rpc_addr())?
+            .seal_segment(SealSegmentRequest { dry_run: false })
+    };
+    let slab = pair.primary().slab_fabric().active_slab_id();
+    seal(&pair)?;
+    for db in &dbs {
+        sql(&pair, db, "DROP TABLE docs");
+    }
+    let disks = |pair: &K4ReplicatedAgentPair| {
+        [pair.primary(), pair.follower()].map(|node| {
+            let shards = node.slab_fabric().transport().list_local_shards().unwrap();
+            shards.iter().map(|shard| shard.size_bytes).sum::<u64>()
+        })
+    };
+    let collect = |pair: &K4ReplicatedAgentPair| -> Result<()> {
+        let admin = pki.admin(pair.primary().rpc_addr())?;
+        admin.trigger_online_gc(Default::default())?;
+        let follower = pair.follower().microstore_router();
+        for (lane, shard) in pair
+            .primary()
+            .microstore_router()
+            .shards()
+            .iter()
+            .enumerate()
+        {
+            shard.runtime().read_fence()?;
+            let order = shard.runtime().projected_order();
+            let began = std::time::Instant::now();
+            while follower.shards()[lane].runtime().projected_order() < order {
+                assert!(
+                    began.elapsed() < std::time::Duration::from_secs(20),
+                    "lane {lane}"
+                );
+                std::thread::park_timeout(std::time::Duration::from_millis(5));
+            }
+        }
+        Ok(())
+    };
+    let usage = |pair: &K4ReplicatedAgentPair| {
+        let fabric = pair.primary().slab_fabric();
+        fabric.cas_index().slab_usage(slab)
+    };
+    let held = disks(&pair);
+    pair.restart(true)?;
+
+    // A frame the new primary cannot read hides what its disk holds.
+    let transport = pair.primary().slab_fabric().transport().clone();
+    let local = transport.list_local_shards()?;
+    let local = local.iter().find(|shard| shard.slab_id == slab).unwrap();
+    let described = transport.describe_slab(local.replica, slab)?.unwrap();
+    let stripes = described.stripes;
+    let payload: u64 = stripes
+        .iter()
+        .map(|stripe| u64::from(stripe.frame.header.payload_bytes))
+        .sum();
+    let last = &stripes[stripes.len() - 2];
+    let frame = last.disk_offset + u64::from(last.frame.header.shard_bytes) + 4;
+    let index = local.shard_index;
+    let intact = transport.read_range(local.replica, slab, index, frame, 1)?;
+    transport.repair_range(local.replica, slab, index, frame, &[!intact[0]])?;
+    collect(&pair)?;
+    assert_eq!(disks(&pair), held);
+    assert_eq!(usage(&pair).map(|(total, _)| total), Some(0));
+    transport.repair_range(local.replica, slab, index, frame, &intact)?;
+    drop(transport);
+    collect(&pair)?;
+    let (total, live) = usage(&pair).unwrap();
+    assert!(
+        total == payload && live > 0 && live < total / 2,
+        "size {total} of {payload}, {live} referred, {:?} bytes on the disks",
+        disks(&pair)
+    );
+    pair.restart(false)?;
+    collect(&pair)?;
+    assert_eq!(usage(&pair), Some((payload, live)));
+    let read = sql(&pair, &dbs[0], "SELECT body FROM kept");
+    assert!(matches!(&read.rows[0].values[0], RdbValue::Text(text) if *text == body(0)));
+
+    // The newcomer's own rows are foreign to the one that takes over from it.
+    keep(&pair, "later", 200);
+    seal(&pair)?;
+    sql(&pair, &dbs[0], "DROP TABLE kept");
+    collect(&pair)?;
+    pair.restart(true)?;
+    sql(&pair, &dbs[0], "DROP TABLE later");
+    collect(&pair)?;
+    for restart in [false, true] {
+        if restart {
+            pair.restart(false)?;
+        }
+        assert_eq!(disks(&pair), [0; 2], "held before the takeover: {held:?}");
+        for node in [pair.primary(), pair.follower()] {
+            let cas = node.slab_fabric();
+            assert_eq!(
+                (cas.cas_index().total_bytes(), cas.cas_index().live_bytes()),
+                (0, 0)
+            );
         }
     }
     pair.shutdown()

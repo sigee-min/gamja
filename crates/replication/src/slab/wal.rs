@@ -471,9 +471,11 @@ impl MetaWal {
         cas.release_batch(&live_ptrs)
     }
 
-    /// Log and install stripes a move has written, before the move is decided:
-    /// a refused one leaves stripes no pointer names, which compaction retires.
-    pub(super) fn apply_moved_stripes(
+    /// Log and install stripes no frame of this log names yet: those a move has
+    /// written, before it is decided (a refused one leaves stripes no pointer
+    /// names, which compaction retires), and those read from fragments of a slab
+    /// another store wrote.
+    pub(super) fn apply_stripes(
         &self,
         directory: &StripeDir,
         cas: &CasIndex,
@@ -500,8 +502,7 @@ impl MetaWal {
         st.resolve_reservations(newly_seen.iter().copied());
         st.logged_slabs.extend(newly_seen);
         for rec in new_stripes {
-            directory.insert_arc(Arc::clone(rec));
-            cas.register_slab_bytes(rec.header.slab_id, u64::from(rec.header.payload_bytes));
+            directory.enter(Arc::clone(rec), cas);
         }
         Ok(())
     }

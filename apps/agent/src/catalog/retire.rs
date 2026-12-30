@@ -10,12 +10,11 @@ use contracts::containers::{RETIRE_RECORD_PREFIX, RetireKind};
 use model::{DatasetId, Error, Result};
 use std::sync::Arc;
 
-const RETIRE_PAYLOAD_BATCH: usize = 32;
 const RETIRE_KV_BATCH: usize = 64;
 /// Persisted round-robin scheduling cursor (hint only; ownership comes from routing).
 const RETIRE_CURSOR_KEY: &str = "retire_cursor";
 
-enum PayloadPurgeStep {
+enum NamespaceStep {
     Complete,
     MoreWork,
     Deferred(pool::RetireDeferred),
@@ -300,17 +299,6 @@ impl Catalog {
                             .filesystem(ds, false)?
                     };
                     fs.reconcile()?;
-                    // The fenced dataset is no longer a live namespace. Its bounded
-                    // payload drain can leave dangling directory entries across a crash;
-                    // never run the live tree/orphan reaper over that partial namespace.
-                    let drained = fs.drain_for_retirement_batch(RETIRE_PAYLOAD_BATCH)?;
-                    if drained > 0 {
-                        self.commit_retire(vec![
-                            put_kv(key.to_owned(), encode(&retired)?),
-                            cursor_kv(),
-                        ])?;
-                        return Ok(RecordStep::Advanced(None));
-                    }
                 }
                 retired.phase = RetirePhase::PurgeMetadata;
                 self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()])?;
@@ -334,25 +322,12 @@ impl Catalog {
                     }
                 }
                 retired.phase = if files {
-                    RetirePhase::PurgeBlobs
+                    RetirePhase::Finalize
                 } else {
                     RetirePhase::PurgeFilesystem
                 };
                 self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()])?;
             }
-            RetirePhase::PurgeBlobs => match self.purge_retired_payload_step(ds)? {
-                PayloadPurgeStep::Complete => {
-                    retired.phase = RetirePhase::Finalize;
-                    self.commit_retire(vec![
-                        put_kv(key.to_owned(), encode(&retired)?),
-                        cursor_kv(),
-                    ])?;
-                }
-                PayloadPurgeStep::MoreWork => {
-                    self.save_retire_cursor(key, cursor)?;
-                }
-                PayloadPurgeStep::Deferred(reason) => return Ok(RecordStep::Deferred(reason)),
-            },
             RetirePhase::Finalize => {
                 self.remove_file_entry(ds.0);
                 pool.evict_dataset_caches(ds);
@@ -361,10 +336,10 @@ impl Catalog {
                 for shard in &*shards {
                     let counts = shard.pool().dataset_residual_counts(ds)?;
                     drained &=
-                        counts.storage_is_zero() && shard.pool().metadata().is_retired(ds)?;
+                        counts.namespace_is_empty() && shard.pool().metadata().is_retired(ds)?;
                 }
-                if !drained || !residuals.storage_is_zero() {
-                    retired.phase = RetirePhase::DrainPayload;
+                if !drained || !residuals.namespace_is_empty() {
+                    retired.phase = RetirePhase::PurgeMetadata;
                     self.commit_retire(vec![
                         put_kv(key.to_owned(), encode(&retired)?),
                         cursor_kv(),
@@ -381,13 +356,13 @@ impl Catalog {
                         .branch_store()
                         .fence_dataset_history(ds, retired.kind)?;
                 }
-                match self.purge_retired_payload_step(ds)? {
-                    PayloadPurgeStep::Complete => {}
-                    PayloadPurgeStep::MoreWork => {
+                match self.finish_retired_namespace(ds)? {
+                    NamespaceStep::Complete => {}
+                    NamespaceStep::MoreWork => {
                         self.save_retire_cursor(key, cursor)?;
                         return Ok(RecordStep::Advanced(None));
                     }
-                    PayloadPurgeStep::Deferred(reason) => return Ok(RecordStep::Deferred(reason)),
+                    NamespaceStep::Deferred(reason) => return Ok(RecordStep::Deferred(reason)),
                 }
                 for shard in &*shards {
                     let counts = shard.pool().dataset_residual_counts(ds)?;
@@ -424,8 +399,8 @@ impl Catalog {
         Ok(RecordStep::Advanced(None))
     }
 
-    fn purge_retired_payload_step(&self, dataset: DatasetId) -> Result<PayloadPurgeStep> {
-        let fence = pool::WormRetentionFence::enter();
+    fn finish_retired_namespace(&self, dataset: DatasetId) -> Result<NamespaceStep> {
+        let _fence = pool::WormRetentionFence::enter();
         // Shard publication takes the exclusive side. Capture the topology
         // under the fence so a newly mounted root cannot escape inspection.
         let mounted = self.microstore_router.shards();
@@ -437,27 +412,18 @@ impl Catalog {
                 || pool.metadata().dataset_key_count(dataset)? != 0
             {
                 shard.runtime().purge_dataset_metadata_batch(dataset)?;
-                return Ok(PayloadPurgeStep::MoreWork);
+                return Ok(NamespaceStep::MoreWork);
             }
             // A new shard mounted during ReleaseRoute also needs the
             // filesystem command to finish metadata replay on its peers.
             if shard.runtime().purge_filesystem_dataset_batch(dataset)? != 0 {
-                return Ok(PayloadPurgeStep::MoreWork);
+                return Ok(NamespaceStep::MoreWork);
             }
             if let Some(reason) = pool.dataset_payload_hold(dataset)? {
-                return Ok(PayloadPurgeStep::Deferred(reason));
+                return Ok(NamespaceStep::Deferred(reason));
             }
         }
-        for shard in shards {
-            match shard.runtime().purge_dataset_blobs_batch(dataset, &fence)? {
-                pool::BlobPurgeBatch::Purged(0) => {}
-                pool::BlobPurgeBatch::Purged(_) => return Ok(PayloadPurgeStep::MoreWork),
-                pool::BlobPurgeBatch::Deferred(reason) => {
-                    return Ok(PayloadPurgeStep::Deferred(reason));
-                }
-            }
-        }
-        Ok(PayloadPurgeStep::Complete)
+        Ok(NamespaceStep::Complete)
     }
 
     /// Drain all pending `retire/*` entries up to `max_steps` bounded transitions.

@@ -40,19 +40,26 @@ impl Forwards {
         (source == slab && piece.content == content).then_some((piece.to, piece.at))
     }
 
-    /// Without moves this is one emptiness check. A row already names the
-    /// newest place, so a lookup is one step.
+    /// The address after every move of it. A finished move has rewritten the
+    /// rows that pointed into its source, so one row answers; a move still
+    /// being decided leaves one more to follow.
+    fn follow(&self, mut at: (SlabRef, u32), content: ContentId) -> (SlabRef, u32) {
+        while let Some(to) = self.place(at.0, at.1, content) {
+            at = to;
+        }
+        at
+    }
+
+    /// Without moves this is one emptiness check.
     pub(super) fn resolve(&self, mut ptr: ExtentPtr) -> ExtentPtr {
         if self.rows.is_empty() {
             return ptr;
         }
-        if let Some(to) = self.place(ptr.slab_id, ptr.byte_offset, ptr.content_id) {
-            (ptr.slab_id, ptr.byte_offset) = to;
-        }
-        if let Some(base) = &mut ptr.delta_base
-            && let Some(to) = self.place(base.slab_id, base.byte_offset, base.content_id)
-        {
-            (base.slab_id, base.byte_offset) = to;
+        (ptr.slab_id, ptr.byte_offset) =
+            self.follow((ptr.slab_id, ptr.byte_offset), ptr.content_id);
+        if let Some(base) = &mut ptr.delta_base {
+            (base.slab_id, base.byte_offset) =
+                self.follow((base.slab_id, base.byte_offset), base.content_id);
         }
         ptr
     }
@@ -61,37 +68,38 @@ impl Forwards {
         self.retired.clone()
     }
 
-    /// The rows one decision writes to move `source`: a new row for each moved
-    /// stripe, every row that points into `source` rewritten to follow, and the
+    /// The rows a move of `source` writes: new rows for the moved
+    /// chunks in source offset order, however many stripes held them (a row per
+    /// stripe outgrows one decision), every row that points into `source` rewritten to follow, and the
     /// retired list with `source` added. A chunk that is no longer live drops
     /// out, and an empty row is deleted.
     pub(super) fn plan(
         &self,
         listed: Vec<u8>,
         source: SlabRef,
-        stripes: &[Vec<(ExtentPtr, ExtentPtr)>],
+        moved_chunks: &[(ExtentPtr, ExtentPtr)],
     ) -> Vec<Write> {
         let mut writes = Vec::new();
-        let mut moved = HashMap::new();
-        for stripe in stripes {
-            for chunk in stripe.chunks(ROW_PIECES) {
-                let pieces: Vec<Piece> = chunk
-                    .iter()
-                    .map(|(old, new)| Piece {
-                        content: old.content_id,
-                        from: old.byte_offset,
-                        to: new.slab_id,
-                        at: new.byte_offset,
-                    })
-                    .collect();
-                writes.push(Write {
-                    key: row_key((source, pieces[0].from)),
-                    before: None,
-                    after: Some(encode_row(&pieces)),
-                });
-            }
-            moved.extend(stripe.iter().map(|(old, new)| (old.byte_offset, *new)));
+        for chunk in moved_chunks.chunks(ROW_PIECES) {
+            let pieces: Vec<Piece> = chunk
+                .iter()
+                .map(|(old, new)| Piece {
+                    content: old.content_id,
+                    from: old.byte_offset,
+                    to: new.slab_id,
+                    at: new.byte_offset,
+                })
+                .collect();
+            writes.push(Write {
+                key: row_key((source, pieces[0].from)),
+                before: None,
+                after: Some(encode_row(&pieces)),
+            });
         }
+        let moved: HashMap<_, _> = moved_chunks
+            .iter()
+            .map(|(old, new)| (old.byte_offset, *new))
+            .collect();
         for (&key, pieces) in &self.rows {
             if !pieces.iter().any(|piece| piece.to == source) {
                 continue;
@@ -100,8 +108,11 @@ impl Forwards {
                 if piece.to != source {
                     return Some(*piece);
                 }
-                let new = moved.get(&piece.at)?;
-                let (to, at) = (new.slab_id, new.byte_offset);
+                // An earlier pass of this move may have decided the chunk.
+                let (to, at) = match moved.get(&piece.at) {
+                    Some(new) => (new.slab_id, new.byte_offset),
+                    None => self.place(source, piece.at, piece.content)?,
+                };
                 Some(Piece { to, at, ..*piece })
             };
             let after: Vec<Piece> = pieces.iter().filter_map(follow).collect();
@@ -352,6 +363,7 @@ impl SlabFabric {
     /// slabs. Applying it again changes nothing.
     pub fn project_moves(&self, rows: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
         let mut relocations = Vec::new();
+        let mut sources = Vec::new();
         {
             let mut forwards = self.cas.forwards.write();
             for (key, value) in rows {
@@ -394,17 +406,19 @@ impl SlabFabric {
                     continue;
                 };
                 let pieces = decode_row(value)?;
-                for piece in &pieces {
-                    let old = self.cas.entry_ptr(piece.content);
-                    if let Some(old) = old
-                        && (old.slab_id, old.byte_offset) == (key.0, piece.from)
-                    {
-                        let mut new = old;
-                        (new.slab_id, new.byte_offset) = (piece.to, piece.at);
-                        relocations.push((old, new));
-                    }
-                }
+                sources.extend(pieces.iter().map(|p| (key.0, p.from, p.content)));
                 forwards.rows.insert(key, pieces);
+            }
+            // Against every row just read: a member that projects several
+            // moves at once takes an entry to its last place.
+            for (slab, from, content) in sources {
+                if let Some(old) = self.cas.entry_ptr(content)
+                    && (old.slab_id, old.byte_offset) == (slab, from)
+                {
+                    let mut new = old;
+                    (new.slab_id, new.byte_offset) = forwards.follow((slab, from), content);
+                    relocations.push((old, new));
+                }
             }
         }
         // A slab is retired only once no entry here names it, so the entries

@@ -6,51 +6,12 @@ pub use trace::{
     BlockExtentRootVisitor, BranchExtentRootVisitor, FilesExtentRootVisitor,
     ObjectsExtentRootVisitor, WormExtentRootVisitor, trace_snapshot_extent_roots,
 };
-pub(crate) use volume::drain_slab_release_intents;
 mod trace;
 pub(crate) use trace::{manifest_row_extents, visit_block_owners};
 
 use crate::blob::gc as native;
 use model::{Error, Result};
 use volume::Snapshot;
-
-/// Checked online GC mark/prune counters.
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct Stats {
-    pub(crate) marked_operations: u64,
-    pub(crate) marked_shared_manifests: u64,
-    pub(crate) traced_extent_roots: u64,
-    pub(crate) pruned_manifest_blocks: u64,
-    pub(crate) pruned_shared_manifests: u64,
-    pub(crate) released_slab_extents: u64,
-    pub(crate) retired_operations: u64,
-}
-
-impl Stats {
-    pub(super) fn record_marked_operation(&mut self) -> Result<()> {
-        add(&mut self.marked_operations, 1)
-    }
-
-    pub(super) fn record_marked_shared_manifest(&mut self) -> Result<()> {
-        add(&mut self.marked_shared_manifests, 1)
-    }
-
-    pub(super) fn record_retired_operation(&mut self) -> Result<()> {
-        add(&mut self.retired_operations, 1)
-    }
-
-    pub(super) fn record_pruned_shared_manifest(&mut self) -> Result<()> {
-        add(&mut self.pruned_shared_manifests, 1)
-    }
-
-    pub(super) fn record_pruned_manifest_block(&mut self) -> Result<()> {
-        add(&mut self.pruned_manifest_blocks, 1)
-    }
-
-    pub(super) fn record_released_slab_extents(&mut self, count: u64) -> Result<()> {
-        add(&mut self.released_slab_extents, count)
-    }
-}
 
 pub(super) fn add(target: &mut u64, value: u64) -> Result<()> {
     *target = target

@@ -1049,11 +1049,11 @@ fn seal_rpc_carries_only_dry_run_and_never_ignores_a_selector() -> Result<()> {
     for (dry_run, wire) in [
         (
             true,
-            r#"{"segments_sealed":"0","bytes_sealed":"0","compacted_slabs":"0","reclaimed_bytes":"0","inventory":{"indexed_slabs":"9007199254740993","sealed_slabs_total":"3","sealed_bytes_total":"18446744073709551615"}}"#,
+            r#"{"segments_sealed":"0","bytes_sealed":"0","inventory":{"indexed_slabs":"9007199254740993","sealed_slabs_total":"3","sealed_bytes_total":"18446744073709551615"}}"#,
         ),
         (
             false,
-            r#"{"segments_sealed":"1","bytes_sealed":"18446744073709551615","compacted_slabs":"0","reclaimed_bytes":"0","inventory":null}"#,
+            r#"{"segments_sealed":"1","bytes_sealed":"18446744073709551615","inventory":null}"#,
         ),
     ] {
         let got = cli.seal_segment(SealSegmentRequest { dry_run })?;

@@ -5,14 +5,19 @@
 use super::{
     cas_pins::SlabWritePinGuard,
     forward::Lanes,
+    member::covers,
     packer::{PackedStripe, StagedChunk, StripePacker},
     store::SlabFabric,
     topology::PlacementPlan,
+    transport::LocalSlabShard,
     writer::{StripeRecord, write_packed_stripes_batch},
 };
-use contracts::slab::{
-    CompactReport, ContentId, ExtentPtr, SlabRef,
-    forward::{CLOSED_KEY, Write, closed_with, retired_version},
+use contracts::{
+    replication::Configuration,
+    slab::{
+        CompactReport, ContentId, ExtentPtr, SlabRef,
+        forward::{CLOSED_KEY, Write, closed_with, retired_version},
+    },
 };
 use model::{Error, Result};
 use std::{
@@ -37,11 +42,112 @@ impl Drop for ReopenDrained<'_> {
     }
 }
 
+/// Where the last of `records` ends in fragment `index`.
+fn written_end(records: &[Arc<StripeRecord>], index: u8) -> Option<u64> {
+    let ends = records.iter().filter_map(|stripe| {
+        let offset = stripe.shard_disk_offsets.get(usize::from(index));
+        offset
+            .copied()
+            .flatten()?
+            .checked_add(u64::from(stripe.header.shard_bytes))
+    });
+    ends.max()
+}
+
 impl SlabFabric {
-    pub(super) fn compact_slabs_inner(&self) -> Result<CompactReport> {
+    /// Of a slab another store wrote, a member logs no stripe: it holds the
+    /// fragment and counts the references. The writer made the fragments durable
+    /// before any pointer into them was decided, so the records, and with them
+    /// the slab's size, are read from there and logged as the writer logged
+    /// them. Evidence that is short of a holder, of what a disk here holds or of
+    /// a reference leaves the slab for a later pass.
+    fn record_held_slabs(&self, membership: Option<&[u8]>) -> Result<()> {
+        // A holder is reached at the disks the ordered membership lists.
+        if let Some(held) = membership {
+            self.name_disks(&Configuration::decode(held)?.disks);
+        }
+        let Some(wal) = &self.wal else {
+            return Ok(());
+        };
+        let _pass = self.passes.lock();
+        let mut held = BTreeMap::<SlabRef, Vec<LocalSlabShard>>::new();
+        for shard in self.transport.list_local_shards()? {
+            if shard.slab_id.store != self.origin.0 {
+                held.entry(shard.slab_id).or_default().push(shard);
+            }
+        }
+        for (id, shards) in held {
+            let reaches = |records: &[Arc<StripeRecord>]| {
+                shards
+                    .iter()
+                    .all(|shard| written_end(records, shard.shard_index) >= Some(shard.size_bytes))
+            };
+            if self.cas.forwards.read().retired(id)
+                || self.pending_deletes.lock().contains_key(&id)
+                || reaches(&self.directory.slab_stripes(id))
+            {
+                continue;
+            }
+            let Ok((_, records)) = self.reader.held_stripes(id, None) else {
+                continue;
+            };
+            let records: Vec<_> = records.into_iter().map(Arc::new).collect();
+            // A holder that did not answer shows no stripe of its fragment.
+            let answered = records.first().is_some_and(|first| {
+                (0..first.shard_disk_offsets.len()).all(|index| {
+                    records
+                        .iter()
+                        .any(|record| record.shard_disk_offsets[index].is_some())
+                })
+            });
+            let referred = self.cas.slab_pointers(id);
+            let covered = referred
+                .iter()
+                .all(|&ptr| records.iter().any(|record| covers(&record.header, ptr)));
+            if !(answered && covered && reaches(&records)) {
+                continue;
+            }
+            for page in records.chunks(256) {
+                self.checkpoint_wal_if_needed()?;
+                wal.apply_stripes(&self.directory, &self.cas, page)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A crash can leave an append beyond the last published stripe on a
+    /// destination that already holds live data. Only nominate it. The same
+    /// lane decision and pin checks govern the whole slab as for any move.
+    /// Without a restart, abandoning the append nominates it instead.
+    pub(super) fn nominate_unpublished_tails(&self) -> Result<()> {
+        for shard in self.transport.list_local_shards()? {
+            let id = shard.slab_id;
+            if id.store != self.origin.0 {
+                continue;
+            }
+            let end = written_end(&self.directory.slab_stripes(id), shard.shard_index);
+            if end.is_some_and(|end| end < shard.size_bytes) {
+                self.cas.nominate_tail(id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn compact_page(
+        &self,
+        cursor: &mut (usize, Option<SlabRef>),
+        limit: usize,
+        held: &mut BTreeMap<&'static str, u64>,
+    ) -> Result<(CompactReport, u64)> {
         // Replay any physical shard deletes queued before a previous crash even when no new
         // slabs qualify for compaction.
         self.drain_pending_shard_deletes()?;
+        // The member that decides moves weighs every slab it holds.
+        if *cursor == Default::default()
+            && let Some(lanes) = self.move_plan()?
+        {
+            self.record_held_slabs(lanes[0].1.configuration.as_deref())?;
+        }
 
         let active_slab = {
             let mut packer = self.packer.lock();
@@ -65,7 +171,8 @@ impl SlabFabric {
             }
         };
 
-        let (scanned_slabs, eligible_slabs) = self.cas.eligible_compaction_slabs(active_slab);
+        let (scanned_slabs, eligible_slabs, partial) =
+            self.cas.compaction_page(active_slab, cursor, limit, held);
         let mut report = CompactReport {
             scanned_slabs,
             eligible_slabs,
@@ -73,9 +180,6 @@ impl SlabFabric {
             reclaimed_bytes: 0,
             relocated_extents: 0,
         };
-        if report.eligible_slabs.is_empty() {
-            return Ok(report);
-        }
 
         // Dedicated compaction packer isolated from foreground `self.packer` yet tracked by
         // `self.compaction_packer` so degradation, topology changes, and abandoned-slab
@@ -83,12 +187,25 @@ impl SlabFabric {
         let _clear_comp_packer = ClearCompactionPacker(self);
         for idx in 0..report.eligible_slabs.len() {
             let old_slab_id = report.eligible_slabs[idx];
-            self.compact_single_slab(old_slab_id, &mut report)?;
+            if let Some(reason) = self.compact_single_slab(old_slab_id, &mut report)?
+                && let Some((total, live)) = self.cas.slab_usage(old_slab_id)
+            {
+                let bytes = held.entry(reason).or_default();
+                *bytes = bytes.saturating_add(total.saturating_sub(live));
+            }
         }
-        Ok(report)
+        // Only an index removal credits bytes. Replayed or deferred unlinks credit zero.
+        report.reclaimed_bytes = self
+            .unlinked_bytes
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        Ok((report, partial))
     }
 
-    fn compact_single_slab(&self, old_slab_id: SlabRef, report: &mut CompactReport) -> Result<()> {
+    fn compact_single_slab(
+        &self,
+        old_slab_id: SlabRef,
+        report: &mut CompactReport,
+    ) -> Result<Option<&'static str>> {
         // Profile-bound slabs must never be repacked into the default shared compaction packer
         // (that would bypass disk_class, tier_role, or durability policy). Unreferenced (0 live)
         // profile slabs fall through to durable retirement and shard deletion below.
@@ -96,8 +213,19 @@ impl SlabFabric {
             let live_bytes = self.cas.slab_usage(old_slab_id).map_or(0, |(_, live)| live);
             if live_bytes > 0 {
                 let _ = self.plan_for_storage_profile(old_slab_id, &bound_profile)?;
-                return Ok(());
+                return Ok(Some("profile"));
             }
+        }
+        // Only its writer logged which storage profile a slab is bound to. A
+        // member that took one over moves none of its content: the slab goes
+        // once nothing refers into it.
+        if old_slab_id.store != self.origin.0
+            && self
+                .cas
+                .slab_usage(old_slab_id)
+                .is_some_and(|(_, live)| live > 0)
+        {
+            return Ok(Some("writer_binding"));
         }
         // Never drain an active packer slab: its stripes are write-pinned only as they are
         // packed. Once rotated/sealed away a slab is never reactivated, and every stripe packed
@@ -112,20 +240,25 @@ impl SlabFabric {
                     .as_ref()
                     .is_some_and(|cp| cp.active_slab_id() == old_slab_id)
             {
-                return Ok(());
+                return Ok(Some("active"));
             }
+        }
+        // Yield this candidate while a reader, writer or handoff pins it.
+        // The drain still synchronizes against a pin taken after this check.
+        if self.cas.slab_pinned(old_slab_id) {
+            return Ok(Some("slab_pin"));
         }
         // Moving and retiring are ledger decisions.
         let _pass = self.passes.lock();
         let Some(lanes) = self.move_plan()? else {
-            return Ok(());
+            return Ok(Some("lane_ownership"));
         };
         let moved = self.close_and_move(old_slab_id, &lanes, report);
         if moved.is_err() {
             // A refusal ends with the pass; a later tick retries this.
             let _ = self.give_up_passes();
         }
-        moved
+        moved.map(|()| None)
     }
 
     fn close_and_move(
@@ -155,11 +288,6 @@ impl SlabFabric {
         let _reopen = ReopenDrained(self, old_slab_id);
         // Stripes and their rows come out in offset order.
         live_extents.sort_unstable_by_key(|(_, ptr, _)| ptr.byte_offset);
-        let old_total = self
-            .cas
-            .slab_usage(old_slab_id)
-            .map_or(0, |(total, _)| total);
-
         type StripeLiveChunks = BTreeMap<u32, (Arc<StripeRecord>, Vec<ExtentPtr>)>;
         let mut by_stripe: StripeLiveChunks = BTreeMap::new();
         for (_, old_ptr, _rc) in live_extents {
@@ -209,11 +337,10 @@ impl SlabFabric {
         let mut slab_pins = self.cas.slab_write_pins();
         let packed_stripes = self.pack_compaction_chunks(staged_chunks, &mut slab_pins)?;
         let mut relocations: Vec<(ExtentPtr, ExtentPtr)> = Vec::with_capacity(old_by_cid.len());
-        let mut relocated_bytes = 0u64;
         let new_stripes = self.flush_compaction_stripes(
             packed_stripes,
             &old_by_cid,
-            (&mut relocations, &mut relocated_bytes),
+            &mut relocations,
             &mut slab_pins,
         )?;
 
@@ -225,15 +352,11 @@ impl SlabFabric {
             .iter()
             .map(|(old, new)| (old.content_id, *new))
             .collect();
-        let moved: Vec<Vec<(ExtentPtr, ExtentPtr)>> = by_stripe
+        // Stripes are keyed by offset and hold offsets in order.
+        let moved: Vec<(ExtentPtr, ExtentPtr)> = by_stripe
             .values()
-            .map(|(_, stripe)| {
-                let pairs = stripe
-                    .iter()
-                    .filter_map(|old| new_by_cid.get(&old.content_id).map(|new| (*old, *new)));
-                pairs.collect::<Vec<_>>()
-            })
-            .filter(|stripe| !stripe.is_empty())
+            .flat_map(|(_, stripe)| stripe)
+            .filter_map(|old| new_by_cid.get(&old.content_id).map(|new| (*old, *new)))
             .collect();
         let rows = self.cas.forwards.read().plan(listed, old_slab_id, &moved);
         // Projecting the decision moves the entries and drops the old slab.
@@ -246,9 +369,6 @@ impl SlabFabric {
         self.drain_pending_shard_deletes()?;
 
         report.compacted_slabs += 1;
-        report.reclaimed_bytes = report
-            .reclaimed_bytes
-            .saturating_add(old_total.saturating_sub(relocated_bytes));
         Ok(())
     }
 
@@ -258,12 +378,10 @@ impl SlabFabric {
         self.checkpoint_wal_if_needed()?;
         let _published = self.publication(stripes.iter().map(|record| &*record.location))?;
         if let Some(wal) = &self.wal {
-            return wal.apply_moved_stripes(&self.directory, &self.cas, stripes);
+            return wal.apply_stripes(&self.directory, &self.cas, stripes);
         }
         for rec in stripes {
-            self.directory.insert_arc(Arc::clone(rec));
-            self.cas
-                .register_slab_bytes(rec.header.slab_id, u64::from(rec.header.payload_bytes));
+            self.directory.enter(Arc::clone(rec), &self.cas);
         }
         Ok(())
     }
@@ -343,7 +461,7 @@ impl SlabFabric {
         &self,
         packed_stripes: Vec<PackedStripe>,
         old_by_cid: &HashMap<ContentId, ExtentPtr>,
-        (relocations, relocated_bytes): (&mut Vec<(ExtentPtr, ExtentPtr)>, &mut u64),
+        relocations: &mut Vec<(ExtentPtr, ExtentPtr)>,
         slab_pins: &mut SlabWritePinGuard<'_>,
     ) -> Result<Vec<Arc<StripeRecord>>> {
         if packed_stripes.is_empty() {
@@ -383,7 +501,6 @@ impl SlabFabric {
                 extents,
                 old_by_cid,
                 relocations,
-                relocated_bytes,
                 &mut new_stripes,
             )?;
         }
@@ -404,7 +521,6 @@ impl SlabFabric {
                 extents,
                 old_by_cid,
                 relocations,
-                relocated_bytes,
                 &mut new_stripes,
             )?;
         }
@@ -421,7 +537,6 @@ impl SlabFabric {
                 extents,
                 old_by_cid,
                 relocations,
-                relocated_bytes,
                 &mut new_stripes,
             )?;
         }
@@ -434,7 +549,6 @@ impl SlabFabric {
         extents: Vec<ExtentPtr>,
         old_by_cid: &HashMap<ContentId, ExtentPtr>,
         relocations: &mut Vec<(ExtentPtr, ExtentPtr)>,
-        relocated_bytes: &mut u64,
         new_stripes: &mut Vec<Arc<StripeRecord>>,
     ) -> Result<()> {
         for new_ptr in extents {
@@ -444,7 +558,6 @@ impl SlabFabric {
                 .ok_or_else(|| {
                     Error::backend_message("compaction stripe extent missing source ContentId")
                 })?;
-            *relocated_bytes = relocated_bytes.saturating_add(u64::from(new_ptr.stored_len));
             relocations.push((old_ptr, new_ptr));
         }
         new_stripes.push(record);

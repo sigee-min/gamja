@@ -378,7 +378,7 @@ impl SlabShardIo for TcpSlabClientTransport {
 }
 
 impl ShardTransport for TcpSlabClientTransport {
-    fn delete_shard(&self, _: ReplicaId, _: SlabRef, _: u8) -> Result<()> {
+    fn delete_shard(&self, _: ReplicaId, _: SlabRef, _: u8) -> Result<u64> {
         Err(Error::NotFound)
     }
     fn describe_slab(

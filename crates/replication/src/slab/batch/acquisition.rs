@@ -82,11 +82,7 @@ impl SlabFabric {
                 },
                 |()| {
                     for (record, _, _) in &ready {
-                        self.directory.insert_arc(Arc::clone(record));
-                        self.cas.register_slab_bytes(
-                            record.header.slab_id,
-                            u64::from(record.header.payload_bytes),
-                        );
+                        self.directory.enter(Arc::clone(record), &self.cas);
                     }
                     Ok(())
                 },

@@ -300,9 +300,7 @@ fn apply_wal_batch(
                 let slab_id = record.header.slab_id;
                 acc.resolve(slab_id);
                 acc.logged_slabs.insert(slab_id);
-                let payload_bytes = u64::from(record.header.payload_bytes);
-                directory.insert(record);
-                cas.register_slab_bytes(slab_id, payload_bytes);
+                directory.enter(Arc::new(record), cas);
             }
             WalOp::BindSlabProfile(slab_id, profile) => {
                 acc.observe(slab_id);

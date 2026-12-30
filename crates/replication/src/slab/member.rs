@@ -348,7 +348,7 @@ impl SlabFabric {
 }
 
 /// Whether the stripe holds every stored byte of `ptr`.
-fn covers(header: &StripeHeader, ptr: ExtentPtr) -> bool {
+pub(super) fn covers(header: &StripeHeader, ptr: ExtentPtr) -> bool {
     ptr.byte_offset
         .checked_sub(header.logical_offset)
         .and_then(|start| start.checked_add(ptr.stored_len))

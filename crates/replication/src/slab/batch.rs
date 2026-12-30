@@ -119,9 +119,7 @@ impl SlabFabric {
                 .collect();
             let (pinned, vanished) = if let Some(wal) = &self.wal {
                 self.checkpoint_wal_if_needed()?;
-                let res = wal.apply_pin_hits(&self.cas, &reqs)?;
-                self.checkpoint_wal_if_needed()?;
-                res
+                wal.apply_pin_hits(&self.cas, &reqs)?
             } else {
                 let mut pinned = Vec::with_capacity(reqs.len());
                 let mut vanished = Vec::new();

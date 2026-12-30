@@ -78,37 +78,52 @@ fn conflict() -> Error {
 }
 
 /// Move rows and the retired list, in the one order of the ledger. A row or a
-/// configuration the planner no longer finds refuses the whole decision.
+/// configuration the planner no longer finds refuses the decision. Rows past
+/// what one decision holds go in further ones, in order: every prefix is a
+/// state the resolver reads, so a later pass takes a move up where it ended.
 #[cfg(feature = "control")]
 pub fn decide_moves(
     durability: &dyn KvDurabilityPort,
     store: &dyn AcquisitionStore,
     scope: u64,
     plan: &Plan,
-    rows: &[Write],
-) -> Result<u64> {
-    let mut ops = Vec::with_capacity(rows.len() * 2 + 2);
-    if let Some(configuration) = &plan.configuration {
-        let key = crate::replication::Configuration::KEY;
-        ops.push(Op::AssertEq(key, configuration));
+    mut rows: &[Write],
+) -> Result<()> {
+    let mut take = rows.len();
+    loop {
+        take = take.min(rows.len());
+        let mut ops = Vec::with_capacity(take * 2 + 1);
+        if let Some(configuration) = &plan.configuration {
+            let key = crate::replication::Configuration::KEY;
+            ops.push(Op::AssertEq(key, configuration));
+        }
+        for row in &rows[..take] {
+            ops.push(match &row.before {
+                Some(before) => Op::AssertEq(&row.key, before),
+                None => Op::AssertAbsent(&row.key),
+            });
+            ops.push(match &row.after {
+                Some(after) => Op::Put(&row.key, after),
+                None => Op::Delete(&row.key),
+            });
+        }
+        let decision = Decision {
+            epoch: plan.epoch,
+            scope,
+            store,
+            ops: &ops,
+            publishing: false,
+        };
+        if take > 1 && !durability.holds_decision(&decision)? {
+            take /= 2;
+            continue;
+        }
+        durability.approve_acquisition(&decision)?;
+        rows = &rows[take..];
+        if rows.is_empty() {
+            return Ok(());
+        }
     }
-    for row in rows {
-        ops.push(match &row.before {
-            Some(before) => Op::AssertEq(&row.key, before),
-            None => Op::AssertAbsent(&row.key),
-        });
-        ops.push(match &row.after {
-            Some(after) => Op::Put(&row.key, after),
-            None => Op::Delete(&row.key),
-        });
-    }
-    durability.approve_acquisition(&Decision {
-        epoch: plan.epoch,
-        scope,
-        store,
-        ops: &ops,
-        publishing: false,
-    })
 }
 
 pub struct Journal<'a> {

@@ -26,7 +26,6 @@ use branch::{codec::State, keys as bkeys, pin_cache_for_store};
 use contracts::{
     branch::BranchId,
     branch_cow::pins::{self, HistoryPinKind, HistoryPinScope},
-    slab::SlabPort,
     storage::KvDurabilityPort,
 };
 use model::{Error, Result, time::now_ms};
@@ -147,7 +146,6 @@ pub(crate) fn unpin_time_travel_point(
     router: &dyn super::RdbStoreRouter,
     pin_name: &str,
     commit_seq: u64,
-    slab: &dyn SlabPort,
 ) -> Result<usize> {
     let pin_key = pins::key(
         commit_seq,
@@ -176,7 +174,7 @@ pub(crate) fn unpin_time_travel_point(
     for ((store, guard), (port, floor)) in stores.iter().zip(&guards).zip(plans) {
         commit_rdb_kv_ops_durable(store, port.as_ref(), 0, &[KvOp::Delete(&pin_key)])?;
         pin_cache_for_store(store.id()).note_pin_deleted();
-        total += prune_unpinned_rdb_history_durable(guard, store, slab, port.as_ref(), floor)?;
+        total += prune_unpinned_rdb_history_durable(guard, store, port.as_ref(), floor)?;
     }
     Ok(total)
 }
@@ -186,7 +184,6 @@ fn delete_overlay_prefix_with_toast(
     store: &Store,
     prefix: &[u8],
     is_ohist: bool,
-    slab: &dyn SlabPort,
 ) -> Result<usize> {
     let mut total_deleted = 0usize;
     loop {
@@ -208,17 +205,13 @@ fn delete_overlay_prefix_with_toast(
             }
             ops.push(KvOp::Delete(k));
         }
-        if retired.commit(store, durability, 0, &snap, &ops, None)? {
-            drain_rdb_release_intents(store, slab)?;
-        }
+        retired.commit(store, durability, 0, &snap, &ops, None)?;
         total_deleted += ops.len();
     }
     Ok(total_deleted)
 }
 
 use branch::min_active_pin_generation;
-
-pub use volume::drain_slab_release_intents as drain_rdb_release_intents;
 
 /// The owner reserves live authority for one mutation at a time. Ordinary
 /// DDL uses the same page machinery without an external publication.
@@ -255,14 +248,12 @@ impl ReclaimFence<'_> {
 pub(crate) fn prune_unpinned_rdb_history_durable(
     guard: &StoreCommitGuard<'_>,
     store: &Store,
-    slab: &dyn SlabPort,
     durability: &dyn KvDurabilityPort,
     floor: Option<u64>,
 ) -> Result<usize> {
     prune_history(
         Some(guard),
         store,
-        slab,
         durability,
         floor,
         RDB_NS_PREFIX,
@@ -283,7 +274,6 @@ pub(crate) fn has_reclaim_page(store: &Store, prefix: &[u8], after: Option<&[u8]
 pub(crate) fn prune_history(
     guard: Option<&StoreCommitGuard<'_>>,
     store: &Store,
-    slab: &dyn SlabPort,
     durability: &dyn KvDurabilityPort,
     floor: Option<u64>,
     prefix: &[u8],
@@ -291,9 +281,6 @@ pub(crate) fn prune_history(
 ) -> Result<usize> {
     if guard.is_some_and(|g| g.store_id() != store.id()) {
         return Err(Error::conflict("wrong history store guard"));
-    }
-    if guard.is_some() {
-        drain_rdb_release_intents(store, slab)?;
     }
     let rdb_hist_prefix = bkeys::history_namespace(prefix);
     let hist_lock = branch::history_maintenance_lock(store);
@@ -306,7 +293,6 @@ pub(crate) fn prune_history(
             break;
         }
         let mut done = false;
-        let mut has_intent = false;
         fence.run(|deadline| {
             let _held = guard.is_none().then(|| writer.lock());
             let hist_guard = hist_lock.lock();
@@ -362,7 +348,7 @@ pub(crate) fn prune_history(
                 if let Some(k) = &key {
                     ops.push(KvOp::Put(k, &checkpoint.0));
                 }
-                has_intent = retired.commit(store, durability, 0, &snap, &ops, deadline)?;
+                retired.commit(store, durability, 0, &snap, &ops, deadline)?;
                 total_pruned += budget.rows;
             }
             drop(snap);
@@ -371,9 +357,6 @@ pub(crate) fn prune_history(
         })?;
         if done {
             break;
-        }
-        if has_intent {
-            fence.run(|_| drain_rdb_release_intents(store, slab).map(drop))?;
         }
     }
     Ok(total_pruned)
@@ -406,7 +389,6 @@ fn prune_branch_ts_if_no_history(store: &Store, durability: &dyn KvDurabilityPor
 #[test]
 fn signed_reclaim_skips_empty_history_after_retained_key() -> Result<()> {
     use crate::storage::keys::{db_index_prefix, index_entry_key};
-    use contracts_test_support::MemSlab;
 
     let dir = tempfile::tempdir()?;
     let group = volume::device::Group::create_image(dir.path().join("history"), 16 << 20)?;
@@ -426,7 +408,6 @@ fn signed_reclaim_skips_empty_history_after_retained_key() -> Result<()> {
     let pruned = prune_history(
         None,
         &store,
-        &MemSlab::default(),
         &crate::storage::NoopKvDurabilityPort,
         Some(1),
         &db_index_prefix(1),

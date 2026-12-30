@@ -1,6 +1,6 @@
 //! Replay-safe draining of durable KV-persisted slab release intents (`\x80slab/release-intent/v1/`).
 
-use crate::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Store};
+use crate::{DEFAULT_KV_COMMIT_TIMEOUT, Store};
 use contracts::slab::{
     SlabPort,
     release_intent::{RELEASE_INTENT_PREFIX, decode_release_intent_items},
@@ -9,42 +9,50 @@ use model::Result;
 
 const INTENT_DRAIN_BATCH: usize = 64;
 
-/// Replay and delete all durable slab release intents persisted in `store`.
-///
-/// Settle each embedded batch idempotently before
-/// deleting their intent keys so a crash or transient slab failure never leaks orphan CAS
-/// references or double-releases shared extents.
-pub fn drain_slab_release_intents(store: &Store, slab: &dyn SlabPort) -> Result<usize> {
-    let mut released_total = 0usize;
-    loop {
-        let snap = store.snapshot()?;
-        if !snap.may_contain_prefix(RELEASE_INTENT_PREFIX) {
-            break;
-        }
-        let page = snap.scan_prefix(RELEASE_INTENT_PREFIX, None, INTENT_DRAIN_BATCH)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        let mut items = Vec::new();
-        let mut intent_keys = Vec::with_capacity(page.entries.len());
-        for (key, value) in &page.entries {
-            items.extend(decode_release_intent_items(key, value)?);
-            intent_keys.push(key.clone());
-        }
-        drop(page);
-        drop(snap);
+/// Position within the replica-local durable release queue.
+#[derive(Default)]
+pub struct ReleaseCursor(Option<Vec<u8>>);
 
-        if !items.is_empty() {
-            slab.release_idempotent_batch(&items)?;
-            released_total = released_total.saturating_add(items.len());
+impl ReleaseCursor {
+    /// Return whether another page is ready and the reference bytes on this
+    /// page that an older reader kept from settlement.
+    pub fn settle(&mut self, store: &Store, slab: &dyn SlabPort) -> Result<(bool, u64)> {
+        let snap = store.snapshot()?;
+        let held = store
+            .min_active_reader_gen()
+            .is_some_and(|g| g < snap.generation());
+        let page =
+            snap.scan_prefix(RELEASE_INTENT_PREFIX, self.0.as_deref(), INTENT_DRAIN_BATCH)?;
+        drop(snap);
+        let mut bytes = 0u64;
+        let mut error = None;
+        for (key, value) in &page.entries {
+            let result = (|| {
+                let items = decode_release_intent_items(key, value)?;
+                if held {
+                    for (_, ptr) in items {
+                        bytes = bytes.saturating_add(u64::from(ptr.stored_len));
+                    }
+                    return Ok(());
+                }
+                slab.release_idempotent_batch(&items)?;
+                // The acknowledgement belongs to this projection only.
+                let mut tx = store.begin_write_wait(DEFAULT_KV_COMMIT_TIMEOUT)?;
+                if tx.get(key)?.as_deref() == Some(value.as_slice()) {
+                    tx.delete(key)?;
+                    tx.commit()?;
+                } else {
+                    tx.abort()?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                error.get_or_insert(e);
+            }
         }
-        let del_ops: Vec<KvOp<'_>> = intent_keys
-            .iter()
-            .map(|k| KvOp::Delete(k.as_slice()))
-            .collect();
-        // Each replica owns its projection. Replicating this acknowledgement
-        // would discard pending work on a replica that has not settled yet.
-        store.commit_kv_ops(&del_ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
+        if !held {
+            self.0 = page.next_cursor.clone();
+        }
+        error.map_or(Ok((!held && self.0.is_some(), bytes)), Err)
     }
-    Ok(released_total)
 }

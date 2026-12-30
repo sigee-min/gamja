@@ -96,7 +96,4 @@ impl<T: BlobPort + ?Sized> BlobPort for Arc<T> {
     fn apply_decision(&self, d: &OperationDecision) -> Result<()> {
         (**self).apply_decision(d)
     }
-    fn reclaim_receipt(&self, receipt: &PreparedReceipt) -> Result<()> {
-        (**self).reclaim_receipt(receipt)
-    }
 }

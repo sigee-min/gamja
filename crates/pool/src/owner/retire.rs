@@ -6,8 +6,7 @@ use std::time::Duration;
 
 const RETIRE_COMMIT_WAIT: Duration = Duration::from_secs(5);
 
-/// Typed deferral reason returned when a dataset cannot purge blobs because an independent
-/// root still holds a live receipt belonging to that dataset.
+/// Independent roots that prevent finalizing the retired namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetireDeferred {
     BranchHold,
@@ -15,38 +14,25 @@ pub enum RetireDeferred {
     ProjectionHold,
 }
 
-/// Outcome of one bounded blob purge step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlobPurgeBatch {
-    /// Reclaimed `usize` blob manifest/stage/retired entries (`0` means no blobs remain).
-    Purged(usize),
-    /// Dataset blob reclamation is deferred by an independent live payload root.
-    Deferred(RetireDeferred),
-}
-
-/// Exact residual key counts for a dataset across metadata, blob, filesystem, catalogue,
+/// Exact residual key counts for a dataset across metadata, filesystem, catalogue,
 /// and quota counter layers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DatasetResidualCounts {
     pub metadata_keys: usize,
-    pub blob_keys: usize,
     pub filesystem_keys: usize,
     pub catalogue_present: bool,
     pub quota_counter_present: bool,
 }
 
 impl DatasetResidualCounts {
-    /// Returns `true` when all dataset payload/metadata/filesystem/catalogue keys are gone
+    /// Returns `true` when all dataset metadata/filesystem/catalogue keys are gone
     /// excluding the logical contribution, which is checked independently.
-    pub fn storage_is_zero(&self) -> bool {
-        self.metadata_keys == 0
-            && self.blob_keys == 0
-            && self.filesystem_keys == 0
-            && !self.catalogue_present
+    pub fn namespace_is_empty(&self) -> bool {
+        self.metadata_keys == 0 && self.filesystem_keys == 0 && !self.catalogue_present
     }
 
     pub fn is_zero(&self) -> bool {
-        self.storage_is_zero() && !self.quota_counter_present
+        self.namespace_is_empty() && !self.quota_counter_present
     }
 }
 
@@ -123,10 +109,9 @@ impl Pool {
         Ok(deleted)
     }
 
-    /// Count all remaining KV keys for `dataset` across metadata, blob, filesystem, and catalogue.
+    /// Count all remaining KV keys for `dataset` across metadata, filesystem, and catalogue.
     pub fn dataset_residual_counts(&self, dataset: DatasetId) -> Result<DatasetResidualCounts> {
         let metadata_keys = self.metadata.dataset_key_count(dataset)?;
-        let blob_keys = self.blob.dataset_key_count(dataset)?;
         let ns = crate::filesystem::namespace(dataset);
         let prefix = volume::kv::Database::native_namespace_prefix(&ns)?;
         let snap = self.store.snapshot()?;
@@ -146,7 +131,6 @@ impl Pool {
         let quota_counter_present = snap.get(&quota_key)?.is_some();
         Ok(DatasetResidualCounts {
             metadata_keys,
-            blob_keys,
             filesystem_keys,
             catalogue_present,
             quota_counter_present,

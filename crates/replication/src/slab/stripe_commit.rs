@@ -53,6 +53,8 @@ impl SlabFabric {
         (resolved, committed_ptrs): (&mut [Option<ExtentPtr>], &mut Vec<(ExtentPtr, u64)>),
         slab_pins: &mut SlabWritePinGuard<'_>,
     ) -> Result<()> {
+        // A refusal for room comes before the write: after publication the put has happened.
+        self.checkpoint_wal_if_needed()?;
         let ready = self.append_staged_stripes(packed_stripes, epoch, max_slab_bytes, slab_pins)?;
         self.publish_ready(ready, pinned_hits, epoch, resolved, committed_ptrs)
     }
@@ -183,8 +185,6 @@ impl SlabFabric {
                 }
                 return Err(err);
             }
-            drop(_published);
-            self.checkpoint_wal_if_needed()?;
         } else {
             for (record, extents, meta) in ready {
                 if let Err(err) = self.record_committed_stripe(record, extents, meta, &mut acc) {
@@ -205,11 +205,7 @@ impl SlabFabric {
         meta: Vec<(u32, u32)>,
         acc: &mut StripeCommitAcc<'_>,
     ) -> Result<()> {
-        let record = self.directory.insert_arc(record);
-        self.cas.register_slab_bytes(
-            record.header.slab_id,
-            u64::from(record.header.payload_bytes),
-        );
+        self.directory.enter(record, &self.cas);
         for (ext, (unique_idx, refs)) in extents.into_iter().zip(meta) {
             let refs_u64 = u64::from(refs.max(1));
             let saved = self.cas.insert_live(ext, Some(acc.epoch), refs_u64)?;

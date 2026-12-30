@@ -5,6 +5,14 @@ use contracts::slab::SlabRef;
 use contracts::slab::forward::{MoveLedger, Plan, Write};
 use std::sync::Arc;
 
+/// One whole sweep, as the online collector pages it.
+#[cfg(feature = "tier2-slab")]
+fn compacted(fabric: &crate::SlabFabric) -> Result<usize> {
+    let (report, _) =
+        fabric.compact_page(&mut Default::default(), usize::MAX, &mut Default::default())?;
+    Ok(report.compacted_slabs)
+}
+
 #[cfg(feature = "tier2-slab")]
 #[test]
 fn a_fragment_answers_only_to_its_whole_identity() -> Result<()> {
@@ -81,10 +89,22 @@ fn a_fragment_answers_only_to_its_whole_identity() -> Result<()> {
     let listed = |slab| owner.project_moves(&listing(slab));
     owner.retire_listed()?;
     listed(other)?;
+    let mut handoff = owner.member_proof(Default::default(), Default::default())?;
+    handoff.prove(ptr)?;
+    handoff.validate()?;
     listed(ptr.slab_id)?;
     assert_eq!(disk.list_local_shards()?, slots);
-    // Caught up and unnamed, the reclaim tick alone removes it.
     owner.release(&ptr)?;
+    let mut held = std::collections::BTreeMap::new();
+    owner.compact_page(&mut Default::default(), slots.len(), &mut held)?;
+    assert_eq!(held["slab_pin"], body.len() as u64);
+    owner.retire_listed()?;
+    assert_eq!(disk.list_local_shards()?, slots);
+    assert_eq!(owner.get_extent_bypass_cache(&ptr)?.as_ref(), body);
+    owner.leave_disks([held_by].into(), Default::default());
+    assert!(handoff.validate().is_err());
+    owner.leave_disks(Default::default(), Default::default());
+    drop(handoff);
     owner.retire_listed()?;
     assert!(disk.list_local_shards()?.is_empty());
 
@@ -134,10 +154,41 @@ fn a_fragment_answers_only_to_its_whole_identity() -> Result<()> {
         || Ok::<_, model::Error>((writer.left_behind_shards(), disk.list_local_shards()?.len()));
     writer.end_closings()?;
     assert_eq!(kept()?, (1, 1));
-    let lane: Arc<dyn MoveLedger> = Arc::new(OwnOrder(Arc::downgrade(&writer)));
+    let lane: Arc<dyn MoveLedger> = Arc::new(OwnOrder(Arc::downgrade(&writer), Default::default()));
     writer.install_ledger(0, Arc::downgrade(&lane));
     writer.end_closings()?;
     assert_eq!(kept()?, (0, 0));
+    // An append abandoned on a published slab goes with that slab's move.
+    writer.leave_disks(Default::default(), Default::default());
+    let live = writer.put(body)?;
+    let published = disk.list_local_shards()?[0].size_bytes;
+    let racing = Arc::downgrade(&writer);
+    *hook.lock() = Some(Box::new(move || {
+        if let Some(fabric) = racing.upgrade() {
+            fabric.leave_disks([rep_id(1)].into(), Default::default());
+        }
+    }));
+    assert!(writer.put(b"refused at publication").is_err());
+    writer.leave_disks(Default::default(), Default::default());
+    writer.end_closings()?;
+    // A handoff pin makes its slab's move wait, never the move of another one.
+    let spare = writer.put(&model::ChunkId::from_bytes(body).0)?;
+    let other = writer.put(b"second fragment")?;
+    writer.release(&spare)?;
+    writer.seal_active_slab()?;
+    let mut pin = writer.member_proof(Default::default(), Default::default())?;
+    pin.prove(live)?;
+    assert_eq!(compacted(&writer)?, 1);
+    assert_eq!(writer.resolve(&live), live);
+    drop(pin);
+    assert_eq!(compacted(&writer)?, 1);
+    assert_ne!(writer.resolve(&live), live);
+    assert_eq!(writer.get_extent_bypass_cache(&live)?.as_ref(), body);
+    let after = disk.list_local_shards()?;
+    assert!(after.len() == 2 && after.iter().all(|slot| slot.size_bytes == published));
+    writer.release(&live)?;
+    writer.release(&other)?;
+    compacted(&writer)?;
 
     // A repair removes nothing: the old fragment stays, and a repair that
     // returns to its disk writes over it.
@@ -199,7 +250,7 @@ fn a_fragment_answers_only_to_its_whole_identity() -> Result<()> {
     );
 
     let full = Arc::new(image("full.img")?);
-    let lane: Arc<dyn MoveLedger> = Arc::new(OwnOrder(Arc::downgrade(&full)));
+    let lane: Arc<dyn MoveLedger> = Arc::new(OwnOrder(Arc::downgrade(&full), Default::default()));
     full.install_ledger(0, Arc::downgrade(&lane));
     let live = full.put(body)?;
     full.release(&full.put(&model::ChunkId::from_bytes(body).0)?)?;
@@ -209,10 +260,10 @@ fn a_fragment_answers_only_to_its_whole_identity() -> Result<()> {
         full.seal_active_slab()?;
         held.push(p);
     }
-    assert!(full.compact().is_err());
+    assert!(compacted(&full).is_err());
     assert_eq!(full.get_extent_bypass_cache(&live)?.as_ref(), body);
     full.release(&held.pop().unwrap())?;
-    assert!(full.compact()?.compacted_slabs >= 2);
+    assert!(compacted(&full)? >= 2);
     assert_eq!(full.get_extent_bypass_cache(&live)?.as_ref(), body);
     for (i, p) in held.iter().enumerate() {
         assert_eq!(
@@ -233,8 +284,23 @@ fn a_fragment_answers_only_to_its_whole_identity() -> Result<()> {
     let mut cfg = crate::SlabConfig::new(owner.targets_snapshot());
     cfg.meta_ring = Some((Arc::clone(ring), container.store_id()));
     let open = |cfg| SlabFabric::new(cfg, Arc::clone(owner.transport()));
-    let first = open(cfg.clone())?.slab_ref(contracts::slab::SlabId(1));
-    let next = open(cfg.clone())?.slab_ref(contracts::slab::SlabId(1));
+    let written = open(cfg.clone())?;
+    let first = written.slab_ref(contracts::slab::SlabId(1));
+    // Stop after a second append, before its publication.
+    let live = written.put(body)?;
+    disk.append_stripe(held_by, live.slab_id, index, &[], b"frame", body)?;
+    drop(written);
+    let reopened = Arc::new(open(cfg.clone())?);
+    let next = reopened.slab_ref(contracts::slab::SlabId(1));
+    let lane: Arc<dyn MoveLedger> =
+        Arc::new(OwnOrder(Arc::downgrade(&reopened), Default::default()));
+    reopened.install_ledger(0, Arc::downgrade(&lane));
+    compacted(&reopened)?;
+    assert_eq!(reopened.get_extent_bypass_cache(&live)?.as_ref(), body);
+    let after = disk.list_local_shards()?;
+    assert_eq!(after.len(), slots.len());
+    assert_eq!(after[0].size_bytes, slots[0].size_bytes);
+    drop(reopened);
     assert_eq!(
         (next.store, next.generation),
         (first.store, first.generation.next()?)
@@ -244,9 +310,90 @@ fn a_fragment_answers_only_to_its_whole_identity() -> Result<()> {
     Ok(())
 }
 
-/// A lane-0 order that only this fabric projects.
 #[cfg(feature = "tier2-slab")]
-struct OwnOrder(std::sync::Weak<crate::SlabFabric>);
+#[test]
+fn a_move_cut_after_any_row_is_read_and_completed() -> Result<()> {
+    use contracts::slab::{
+        SlabId, SlabPort,
+        forward::{Piece, encode_row, row_key},
+    };
+    let dir = tempfile::tempdir()?;
+    let noise = |seed: u8, len| -> Vec<u8> {
+        (0u32..)
+            .flat_map(|i| model::ChunkId::from_bytes(&[&[seed], &i.to_be_bytes()[..]].concat()).0)
+            .take(len)
+            .collect()
+    };
+    let bodies = [noise(1, 100), noise(2, 100), noise(3, 2000)];
+    // The second move writes six rows.
+    for cut in 0..=6 {
+        let fabric = Arc::new(crate::SlabFabric::open_embedded_image(
+            dir.path().join(format!("{cut}.img")),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            None,
+        )?);
+        let order = Arc::new(OwnOrder(Arc::downgrade(&fabric), Default::default()));
+        let lane: Arc<dyn MoveLedger> = order.clone();
+        fabric.install_ledger(0, Arc::downgrade(&lane));
+        let mut kept = Vec::new();
+        for (seed, body) in (10..).zip(&bodies) {
+            kept.push(fabric.put(body)?);
+            fabric.release(&fabric.put(&noise(seed, 8000))?)?;
+            fabric.seal_active_slab()?;
+        }
+        compacted(&fabric)?;
+        fabric.release(&kept[2])?;
+        *order.1.lock() = Some(cut);
+        assert!(compacted(&fabric).is_err());
+        for (ptr, body) in kept.iter().zip(&bodies).take(2) {
+            assert_eq!(fabric.get_extent_bypass_cache(ptr)?.as_ref(), body);
+        }
+        fabric.release(&kept[0])?;
+        let count = fabric.cas_index().refcount_of(kept[0].content_id);
+        assert_eq!(count.unwrap_or(0), 0, "cut {cut}");
+        compacted(&fabric)?;
+        assert_eq!(
+            fabric.get_extent_bypass_cache(&kept[1])?.as_ref(),
+            bodies[1]
+        );
+        fabric.release(&kept[1])?;
+        compacted(&fabric)?;
+        assert!(
+            fabric.transport().list_local_shards()?.is_empty(),
+            "cut {cut}"
+        );
+
+        // A member that learns of two moves at once takes its entry to the end.
+        let live = fabric.put(b"moved twice")?;
+        let [first, second] = [1000, 1001].map(|n| fabric.slab_ref(SlabId(n)));
+        let row = |source, from, to| {
+            let piece = Piece {
+                content: live.content_id,
+                from,
+                to,
+                at: 0,
+            };
+            (row_key((source, from)), Some(encode_row(&[piece])))
+        };
+        let moves = [
+            row(live.slab_id, live.byte_offset, first),
+            row(first, 0, second),
+        ];
+        fabric.project_moves(&moves)?;
+        fabric.release(&live)?;
+        let count = fabric.cas_index().refcount_of(live.content_id);
+        assert_eq!(count.unwrap_or(0), 0);
+    }
+    Ok(())
+}
+
+/// A lane-0 order that only this fabric projects. A cut takes that many rows
+/// of the next decision and then fails it.
+#[cfg(feature = "tier2-slab")]
+struct OwnOrder(
+    std::sync::Weak<crate::SlabFabric>,
+    parking_lot::Mutex<Option<usize>>,
+);
 
 #[cfg(feature = "tier2-slab")]
 impl MoveLedger for OwnOrder {
@@ -268,9 +415,16 @@ impl MoveLedger for OwnOrder {
         }))
     }
     fn decide(&self, _: &Plan, rows: &[Write]) -> Result<()> {
+        let cut = self.1.lock().take();
         let rows = rows.iter().map(|r| (r.key.clone(), r.after.clone()));
-        let rows: Vec<_> = rows.collect();
-        self.0.upgrade().map_or(Ok(()), |f| f.project_moves(&rows))
+        let rows: Vec<_> = rows.take(cut.unwrap_or(usize::MAX)).collect();
+        self.0
+            .upgrade()
+            .map_or(Ok(()), |f| f.project_moves(&rows))?;
+        match cut {
+            Some(_) => Err(model::Error::Conflict("cut".into())),
+            None => Ok(()),
+        }
     }
     fn closed(&self) -> Result<Option<Vec<u8>>> {
         Ok(None)
@@ -347,7 +501,7 @@ impl contracts::slab::SlabShardIo for Newcomer {
 
 #[cfg(feature = "tier2-slab")]
 impl crate::ShardTransport for Newcomer {
-    fn delete_shard(&self, replica: ReplicaId, slab: SlabRef, shard: u8) -> Result<()> {
+    fn delete_shard(&self, replica: ReplicaId, slab: SlabRef, shard: u8) -> Result<u64> {
         let (disk, replica) = self.route(replica);
         disk.delete_shard(replica, slab, shard)
     }
@@ -570,5 +724,57 @@ fn a_newcomer_proves_a_body_only_once_its_own_disk_holds_it() -> Result<()> {
     assert_eq!(release(std::slice::from_ref(&done))?, 0);
     write(&intact)?;
     assert_eq!(release(&[done])?, 1);
+    Ok(())
+}
+
+#[cfg(feature = "tier2-slab")]
+#[test]
+fn a_put_refused_for_wal_room_leaves_nothing_behind() -> Result<()> {
+    use crate::SlabFabric;
+    use contracts::slab::{ContentId, SlabPort};
+
+    let dir = tempfile::tempdir()?;
+    let size = volume::block_container::MIN_CONTAINER_CAPACITY;
+    let open = || SlabFabric::open_embedded_image(dir.path().join("slab.img"), size, None);
+    // Indexed bytes, and the references held in the slab of the chunk every put shares.
+    let held = |f: &SlabFabric| {
+        let cas = f.cas_index();
+        let entry = cas.inspect_entry(ContentId::from_bytes(&[7; 96]));
+        let refs = entry.and_then(|(_, _, slab)| cas.slab_live_extents(slab));
+        (cas.live_bytes(), cas.total_bytes(), refs.unwrap_or(0))
+    };
+    let put = |f: &SlabFabric, i: u32| {
+        let new = (0..64u32).map(|j| [i.to_le_bytes(), j.to_le_bytes()].concat().repeat(12));
+        let chunks: Vec<_> = std::iter::once(vec![7; 96]).chain(new).collect();
+        let slices: Vec<_> = chunks
+            .iter()
+            .map(|c| (&c[..], Default::default()))
+            .collect();
+        f.put_batch(&slices)
+    };
+    let (fabric, mut i, mut last) = (open()?, 0, Vec::new());
+    let mut accepted = held(&fabric);
+    let refused = loop {
+        match put(&fabric, i) {
+            Ok(ptrs) => (last, accepted) = (ptrs, held(&fabric)),
+            Err(error) => break error,
+        }
+        i += 1;
+    };
+    assert!(matches!(refused, Error::ResourceExhausted(_)), "{refused}");
+    assert_eq!(held(&fabric), accepted);
+    let used = fabric.meta_wal_used_bytes();
+    for retry in 1..9 {
+        assert!(put(&fabric, i + retry).is_err());
+    }
+    assert_eq!(
+        (held(&fabric), fabric.meta_wal_used_bytes()),
+        (accepted, used)
+    );
+    // Releases are what make room, so they do not wait for it.
+    fabric.release_batch(&last[..1])?;
+    accepted = held(&fabric);
+    drop(fabric);
+    assert_eq!(held(&open()?), accepted);
     Ok(())
 }

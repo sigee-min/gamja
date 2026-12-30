@@ -7,7 +7,7 @@ use contracts::slab::{Codec, ContentId, ExtentPtr, SlabRef};
 use model::{CachePadded, Error, Result};
 use parking_lot::{Mutex, RwLock};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -41,6 +41,7 @@ fn sub_sat(atom: &AtomicU64, delta: u64) {
 #[derive(Default)]
 pub(super) struct SlabUsage {
     pub(super) total_stored_bytes: u64,
+    pub(super) unpublished_tail: bool,
     pub(super) live_stored_bytes: AtomicU64,
     pub(super) live_extents: AtomicU64,
     pub(super) draining: AtomicBool,
@@ -93,7 +94,7 @@ pub struct CasIndex {
     total_stored_bytes: CachePadded<AtomicU64>,
     pub(super) live_stored_bytes: CachePadded<AtomicU64>,
     pub(super) entries: [CachePadded<RwLock<HashMap<ContentId, CasEntry>>>; CAS_SHARDS],
-    pub(super) slabs: [CachePadded<RwLock<HashMap<SlabRef, SlabUsage>>>; SLAB_SHARDS],
+    pub(super) slabs: [CachePadded<RwLock<BTreeMap<SlabRef, SlabUsage>>>; SLAB_SHARDS],
     pub(super) acquisitions: Mutex<HashMap<[u8; 32], ExtentPtr>>,
     pub(super) unreceipted: Mutex<std::collections::BTreeSet<[u8; 32]>>,
     pub(super) terminal: Mutex<std::collections::BTreeSet<[u8; 32]>>,
@@ -118,7 +119,7 @@ impl CasIndex {
             total_stored_bytes: CachePadded::new(AtomicU64::new(0)),
             live_stored_bytes: CachePadded::new(AtomicU64::new(0)),
             entries: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
-            slabs: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
+            slabs: std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))),
             acquisitions: Mutex::default(),
             unreceipted: Mutex::default(),
             terminal: Mutex::default(),
@@ -751,35 +752,81 @@ impl CasIndex {
         self.total_stored_bytes.load(Ordering::Acquire)
     }
 
-    /// Identify closed slabs whose live-byte ratio is `< 50%` (excluding `active_slab`),
-    /// ordered by ascending live bytes so 100%-dead slabs free physical slots before
-    /// partially-live slabs allocate relocation targets.
-    pub fn eligible_compaction_slabs(&self, active_slab: Option<SlabRef>) -> (usize, Vec<SlabRef>) {
-        let mut scanned = 0usize;
+    /// Bytes beyond the published stripes: move the slab whatever its ratio.
+    pub(super) fn nominate_tail(&self, slab_id: SlabRef) {
+        if let Some(usage) = self.slabs[slab_shard(slab_id)].write().get_mut(&slab_id) {
+            usage.unpublished_tail = true;
+        }
+    }
+
+    /// Resume after the last inspected identity, including rejected nominations.
+    pub(super) fn compaction_page(
+        &self,
+        active: Option<SlabRef>,
+        cursor: &mut (usize, Option<SlabRef>),
+        limit: usize,
+        held: &mut BTreeMap<&'static str, u64>,
+    ) -> (usize, Vec<SlabRef>, u64) {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut scanned = 0;
         let mut eligible = Vec::new();
-        for shard in &self.slabs {
-            let slabs = shard.read();
-            for (&slab_id, usage) in slabs.iter() {
-                if Some(slab_id) == active_slab || usage.retired.load(Ordering::Acquire) {
+        let mut partial = 0u64;
+        while cursor.0 < SLAB_SHARDS {
+            let slabs = self.slabs[cursor.0].read();
+            let range = (cursor.1.map_or(Unbounded, Excluded), Unbounded);
+            for (&id, usage) in slabs.range(range) {
+                if scanned == limit {
+                    break;
+                }
+                cursor.1 = Some(id);
+                scanned += 1;
+                if usage.retired.load(Ordering::Acquire) {
                     continue;
                 }
-                scanned += 1;
-                if usage.total_stored_bytes > 0 && usage.live_ratio_pct() < 50 {
-                    let live = usage.live_stored_bytes.load(Ordering::Acquire);
-                    // Non-empty profile-bound slabs are isolated from shared compaction packing;
-                    // only fully unreferenced (0 live) profile slabs enter retirement here.
-                    if usage.is_profile_bound.load(Ordering::Acquire) && live > 0 {
-                        continue;
+                let total = usage.total_stored_bytes;
+                let live = usage.live_stored_bytes.load(Ordering::Acquire);
+                let dead = total.saturating_sub(live);
+                if Some(id) == active
+                    || (usage.is_profile_bound.load(Ordering::Acquire) && live > 0)
+                {
+                    if dead > 0 {
+                        let reason = if Some(id) == active {
+                            "active"
+                        } else {
+                            "profile"
+                        };
+                        let bytes = held.entry(reason).or_default();
+                        *bytes = bytes.saturating_add(dead);
                     }
-                    eligible.push((live, slab_id));
+                } else if usage.unpublished_tail || (total > 0 && usage.live_ratio_pct() < 50) {
+                    eligible.push((live, id));
+                } else {
+                    partial = partial.saturating_add(dead);
                 }
             }
+            if scanned == limit {
+                break;
+            }
+            *cursor = (cursor.0 + 1, None);
+        }
+        if cursor.0 == SLAB_SHARDS {
+            *cursor = Default::default();
         }
         eligible.sort_unstable();
         (
             scanned,
-            eligible.into_iter().map(|(_, slab_id)| slab_id).collect(),
+            eligible.into_iter().map(|(_, id)| id).collect(),
+            partial,
         )
+    }
+
+    /// Every pointer into `slab_id` that still holds a reference.
+    pub(super) fn slab_pointers(&self, slab_id: SlabRef) -> Vec<ExtentPtr> {
+        let slabs = self.slabs[slab_shard(slab_id)].read();
+        slabs.get(&slab_id).map_or_else(Vec::new, |usage| {
+            let bound = usage.profile_entries.values().map(|(ptr, _)| ptr);
+            usage.extents.values().chain(bound).copied().collect()
+        })
     }
 
     /// Return current `(total_stored_bytes, live_stored_bytes)` for `slab_id`.

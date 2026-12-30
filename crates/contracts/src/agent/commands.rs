@@ -200,7 +200,7 @@ pub struct PromoteTermReply {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealSegmentRequest {
-    /// Report the current counts without sealing or compacting.
+    /// Report the current counts without sealing.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -213,11 +213,7 @@ pub struct SealSegmentReport {
     pub segments_sealed: u64,
     #[serde(with = "exact_u64")]
     pub bytes_sealed: u64,
-    #[serde(with = "exact_u64")]
-    pub compacted_slabs: u64,
-    #[serde(with = "exact_u64")]
-    pub reclaimed_bytes: u64,
-    /// Present only after a dry run, which seals and compacts nothing.
+    /// Present only after a dry run, which seals nothing.
     pub inventory: Option<SealInventory>,
 }
 

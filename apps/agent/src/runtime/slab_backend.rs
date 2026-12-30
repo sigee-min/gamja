@@ -105,7 +105,7 @@ impl ShardTransport for LocalSlabBackend {
     fn bind_allocations(&self, cas: Arc<replication::slab::CasIndex>) {
         self.block.bind_allocations(cas);
     }
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<()> {
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<u64> {
         self.block.delete_shard(replica, slab_id, shard_index)
     }
 
@@ -335,7 +335,7 @@ impl ShardTransport for PeerTransport {
     fn bind_allocations(&self, cas: Arc<replication::slab::CasIndex>) {
         self.local.bind_allocations(cas);
     }
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<()> {
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<u64> {
         self.local.delete_shard(replica, slab_id, shard_index)
     }
 

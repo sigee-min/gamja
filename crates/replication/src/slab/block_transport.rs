@@ -333,7 +333,7 @@ impl ShardTransport for BlockTransport {
         self.allocations.store(Some(cas));
     }
 
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<()> {
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<u64> {
         let entry = self.healthy_entry(replica)?;
         self.run_disk_op(&entry, || {
             entry.slab_region.delete_shard(slab_id, shard_index)

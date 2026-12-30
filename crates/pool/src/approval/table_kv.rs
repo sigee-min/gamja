@@ -219,6 +219,29 @@ impl ValidatedTableKvBatch {
         Ok(batch)
     }
 
+    /// Whether one decision holds this receipt batch, by the limits that
+    /// validation and `prepare_batch` refuse it with.
+    pub(super) fn acquisition_fits(store: &Store, payload: Bytes) -> bool {
+        Self::validate(store, payload, acquisition::projection_key).is_ok_and(|batch| {
+            let (cost, pages) = batch.charges();
+            cost.fits(store.limits().write_limit()) && pages <= REPLICATED_PAGE_LIMIT
+        })
+    }
+
+    /// What admission charges this batch and its projection cursor.
+    fn charges(&self) -> (WriteCost, usize) {
+        let mut cost = WriteCost {
+            operations: self.op_count,
+            bytes: self.transaction_bytes,
+        } + ProjectionOrigin::WRITE_COST;
+        let mut pages = self.max_pages;
+        if self.deadline.is_some() {
+            cost = cost + DeadlineReceipt::WRITE_COST;
+            pages = pages.saturating_add(DeadlineReceipt::max_pages());
+        }
+        (cost, pages.saturating_add(ProjectionOrigin::max_pages()))
+    }
+
     pub(super) fn purge(
         store: &Store,
         payload: Bytes,
@@ -550,6 +573,8 @@ pub(crate) fn prepare_batch(
     batch: ValidatedTableKvBatch,
     applied: Arc<OnceLock<Option<u64>>>,
 ) -> Result<super::runtime::PreparedWrite> {
+    // Preparation runs before assigning a journal position to this survivor.
+    let (cost, max_pages) = batch.charges();
     let ValidatedTableKvBatch {
         class: _,
         deadline,
@@ -557,27 +582,15 @@ pub(crate) fn prepare_batch(
         cut_guard,
         payload: encoded_ops,
         op_count,
-        max_pages,
-        transaction_bytes,
         conditional,
         checkpoint,
+        ..
     } = batch;
-    // Preparation runs before assigning a journal position to this survivor.
-    let mut cost = WriteCost {
-        operations: op_count,
-        bytes: transaction_bytes,
-    } + ProjectionOrigin::WRITE_COST;
-    let mut max_pages = max_pages;
-    if deadline.is_some() {
-        cost = cost + DeadlineReceipt::WRITE_COST;
-        max_pages = max_pages.saturating_add(DeadlineReceipt::max_pages());
-    }
     if !cost.fits(store.limits().write_limit()) {
         return Err(Error::ResourceExhausted(
             "TKV1 batch and projection cursor exceed Store write limits".into(),
         ));
     }
-    let max_pages = max_pages.saturating_add(ProjectionOrigin::max_pages());
     let reservation = ApplyReservation::new(store, op_count)?;
     if max_pages > REPLICATED_PAGE_LIMIT {
         // Only a standalone acquisition can rely on this store's formatted WAL.

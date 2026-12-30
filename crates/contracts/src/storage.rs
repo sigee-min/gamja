@@ -130,6 +130,11 @@ pub trait KvDurabilityPort: Send + Sync {
         Err(Error::FeatureNotActive)
     }
 
+    /// Whether `approve_acquisition` can take this decision whole.
+    fn holds_decision(&self, _decision: &crate::slab::publication::Decision<'_>) -> Result<bool> {
+        Ok(true)
+    }
+
     /// Maximum encoded batch size when the port enforces a TKV1 transfer cap.
     fn tkv1_transfer_limit(&self) -> Option<usize> {
         None

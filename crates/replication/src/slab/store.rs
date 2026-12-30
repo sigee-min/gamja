@@ -182,6 +182,7 @@ pub struct SlabFabric {
     pub(super) retired_slabs: RwLock<HashSet<SlabRef>>,
     pub(super) abandoned_slabs: Mutex<HashMap<SlabRef, Arc<SlabLoc>>>,
     pub(super) superseded_shards: AtomicU64,
+    pub(super) unlinked_bytes: AtomicU64,
     pub(super) pending_deletes: Mutex<HashMap<SlabRef, Arc<SlabLoc>>>,
     pub(super) directory: Arc<StripeDir>,
     /// The order of every lane that shares this fabric.
@@ -294,6 +295,7 @@ impl SlabFabric {
             retired_slabs: RwLock::new(reconciled.retired_slabs),
             abandoned_slabs: Mutex::new(reconciled.abandoned_slabs),
             superseded_shards: AtomicU64::new(0),
+            unlinked_bytes: AtomicU64::new(0),
             pending_deletes,
             directory,
             ledgers: Mutex::default(),
@@ -305,6 +307,9 @@ impl SlabFabric {
             metrics: WriteMetrics::default(),
         };
         fabric.load_forwards()?;
+        if fabric.wal.is_some() {
+            fabric.nominate_unpublished_tails()?;
+        }
         fabric.transport.bind_allocations(Arc::clone(&fabric.cas));
         // Best-effort startup replay of any physical shard deletes interrupted after MetaWal commit;
         // transient transport failures remain queued and retry idempotently on subsequent compactions.
@@ -335,7 +340,7 @@ impl SlabFabric {
         // The receipt keeps the pointer it was decided with; the pin follows moves.
         let place = self.resolve(&ptr);
         wal.pin_frame(&self.cas, &[place], true, Some((token, ptr)))?;
-        self.checkpoint_wal_if_needed()
+        Ok(())
     }
 
     pub fn acquisition_marker(&self, token: &[u8; 32]) -> Option<ExtentPtr> {

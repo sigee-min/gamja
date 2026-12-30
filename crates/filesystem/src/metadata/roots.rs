@@ -8,41 +8,69 @@ pub fn visit_snapshot_receipts(
     transaction: &volume::kv::ReadTransaction,
     emit: &mut dyn FnMut(PreparedReceipt) -> Result<()>,
 ) -> Result<()> {
-    let system = transaction.open_table(SYSTEM)?;
-    if system.get("schema_version")?.map(|value| value.value()) != Some(SCHEMA_VERSION) {
-        return Err(Error::corruption("unsupported metadata snapshot schema"));
-    }
-    if system
-        .get("object_publication_version")?
-        .map(|value| value.value())
-        != Some(1)
-    {
-        return Err(Error::corruption(
-            "unsupported metadata publication feature",
-        ));
-    }
-    let table = transaction.open_table(OBJECTS)?;
-    let mut count = 0u64;
-    for row in table.iter()? {
-        let (key, value) = row?;
-        let key = key.value();
-        if !is_valid_object_key_len(key.len().saturating_sub(size_of::<u64>())) {
-            return Err(Error::corruption("invalid namespace root key"));
-        }
-        let mut cursor = binary::ByteCursor::new(key);
-        let dataset = DatasetId(cursor.read_u64_be()?);
-        let name = std::str::from_utf8(cursor.remaining())
-            .map_err(|_| Error::corruption("invalid namespace root encoding"))?;
-        let object = decode_object(value.value(), dataset, name)?;
-        count = count
-            .checked_add(1)
-            .ok_or_else(|| Error::corruption("namespace root row count overflow"))?;
-        emit(object.receipt)?;
-    }
-    if count != table.len()? {
-        return Err(Error::corruption("namespace root row count mismatch"));
-    }
+    let mut cursor = ReceiptCursor::default();
+    while !cursor.step(transaction, emit)? {}
     Ok(())
+}
+
+#[derive(Default)]
+pub struct ReceiptCursor {
+    after: Option<Vec<u8>>,
+    count: u64,
+}
+
+impl ReceiptCursor {
+    pub fn step(
+        &mut self,
+        transaction: &volume::kv::ReadTransaction,
+        emit: &mut dyn FnMut(PreparedReceipt) -> Result<()>,
+    ) -> Result<bool> {
+        if self.after.is_none() {
+            let system = transaction.open_table(SYSTEM)?;
+            if system.get("schema_version")?.map(|value| value.value()) != Some(SCHEMA_VERSION) {
+                return Err(Error::corruption("unsupported metadata snapshot schema"));
+            }
+            if system
+                .get("object_publication_version")?
+                .map(|value| value.value())
+                != Some(1)
+            {
+                return Err(Error::corruption(
+                    "unsupported metadata publication feature",
+                ));
+            }
+        }
+        let table = transaction.open_table(OBJECTS)?;
+        let lower = self
+            .after
+            .as_deref()
+            .map_or(Bound::Unbounded, Bound::Excluded);
+        for row in table.range::<&[u8]>((lower, Bound::Unbounded))?.take(16) {
+            let (key, value) = row?;
+            let key = key.value();
+            if !is_valid_object_key_len(key.len().saturating_sub(size_of::<u64>())) {
+                return Err(Error::corruption("invalid namespace root key"));
+            }
+            let mut cursor = binary::ByteCursor::new(key);
+            let dataset = DatasetId(cursor.read_u64_be()?);
+            let name = std::str::from_utf8(cursor.remaining())
+                .map_err(|_| Error::corruption("invalid namespace root encoding"))?;
+            let object = decode_object(value.value(), dataset, name)?;
+            self.count = self
+                .count
+                .checked_add(1)
+                .ok_or_else(|| Error::corruption("namespace root row count overflow"))?;
+            emit(object.receipt)?;
+            if self.count.is_multiple_of(16) {
+                self.after = Some(key.to_vec());
+                return Ok(false);
+            }
+        }
+        if self.count != table.len()? {
+            return Err(Error::corruption("namespace root row count mismatch"));
+        }
+        Ok(true)
+    }
 }
 
 /// Visit all distinct [`DatasetId`]s that have live object rows in `OBJECTS`

@@ -30,7 +30,7 @@ pub trait ShardTransport: SlabShardIo {
     fn bind_allocations(&self, _cas: std::sync::Arc<super::CasIndex>) {}
 
     /// Drop a fragment on a disk of this node. No message asks another node to.
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<()>;
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<u64>;
 
     /// The members' disks as the ordered membership lists them: a disk of a
     /// member is reached at that member's address.

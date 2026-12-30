@@ -283,11 +283,7 @@ impl SlabFabric {
                 let dir = &self.directory;
                 let cas = &self.cas;
                 for rec in &records {
-                    dir.insert_arc(Arc::clone(rec));
-                    cas.register_slab_bytes(
-                        rec.header.slab_id,
-                        u64::from(rec.header.payload_bytes),
-                    );
+                    dir.enter(Arc::clone(rec), cas);
                 }
                 for &(ptr, refs) in &committed_entries {
                     cas.insert_profile_live(ptr, refs)?;
@@ -333,11 +329,7 @@ impl SlabFabric {
                         || Ok((rec_slice.clone(), rec_slice, ext_slice.clone(), Vec::new())),
                         |recs| {
                             for rec in &recs {
-                                dir.insert_arc(Arc::clone(rec));
-                                cas.register_slab_bytes(
-                                    rec.header.slab_id,
-                                    u64::from(rec.header.payload_bytes),
-                                );
+                                dir.enter(Arc::clone(rec), &cas);
                             }
                             for &(ptr, refs) in &ext_slice {
                                 cas.insert_profile_live(ptr, refs)?;

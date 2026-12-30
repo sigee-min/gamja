@@ -1,14 +1,11 @@
 use super::k4_harness::{
     DEFAULT_TEST_SHARD_COUNT, K4ReplicatedAgentPair, assert_zero_residual_storage,
 };
+use contracts::agent::{AgentAdmin, OnlineGcRequest};
 use contracts::table::{
     AttributeValue, CdcEventKind, DeleteItemReq, GetItemReq, Item, KeyScalar, MAX_ITEM_BYTES,
     PartitionId, PollCdcReq, PutItemReq, ReturnValues, StreamConsumerPort, StreamSpecification,
     StreamViewType, TableId, TableKey, TablePort,
-};
-use contracts::{
-    agent::{AgentAdmin, OnlineGcRequest},
-    slab::SlabPort,
 };
 use gamja_agent::AgentNode;
 use model::Result;
@@ -179,11 +176,10 @@ fn exercise_recovery(swap_on_restart: &[bool]) -> Result<()> {
     assert_clean(&pair)?;
     for replica in [node, pair.follower()] {
         let slab = replica.slab_fabric();
+        slab.seal_active_slab()?;
         super::test_pki()
             .admin(replica.rpc_addr())?
             .trigger_online_gc(OnlineGcRequest::default())?;
-        slab.seal_active_slab()?;
-        slab.compact()?;
     }
     assert_clean(&pair)?;
     let fresh = tempfile::tempdir()?;

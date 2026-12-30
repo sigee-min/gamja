@@ -146,12 +146,6 @@ pub(crate) fn segment(address: volume::Address) -> Key {
     key
 }
 
-pub(crate) fn tree_segment(address: volume::Address) -> Key {
-    let mut key = segment(address);
-    key[0] = 7;
-    key
-}
-
 /// Non-blocking exact on-disk mark table for online GC: identical `GCMARK01` 4 KiB page format,
 /// 25-byte exact keys, 48-bit counters, and per-page BLAKE3 checksums, backed by an unlinked
 /// scratch file so Phase 1 Mark uses `O(1)` RAM without ever taking `volume::Group` locks.
@@ -189,7 +183,7 @@ impl OnlineMarks {
         let dir = scratch_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(std::env::temp_dir);
-        let (mut file, path) = create_unique_scratch_file(&dir)?;
+        let (file, path) = create_unique_scratch_file(&dir)?;
         #[cfg(unix)]
         let cleanup_path = {
             // Unlink immediately on Unix so even SIGKILL leaves zero temp files behind.
@@ -199,17 +193,20 @@ impl OnlineMarks {
         #[cfg(not(unix))]
         let cleanup_path = Some(path);
 
-        for ordinal in 0..pages {
-            let page = layout.init_page(ordinal);
-            file.write_all(&page)?;
-        }
-
         Ok(Self {
             file,
             cleanup_path,
             layout,
             _memory: memory,
         })
+    }
+
+    pub(crate) fn initialize(&mut self, ordinal: u64) -> Result<bool> {
+        if ordinal >= self.layout.slots / PER_PAGE as u64 {
+            return Ok(false);
+        }
+        self.file.write_all(&self.layout.init_page(ordinal))?;
+        Ok(true)
     }
 
     pub(crate) fn get(&mut self, key: &Key) -> Result<Option<u64>> {

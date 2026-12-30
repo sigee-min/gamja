@@ -1,7 +1,7 @@
 //! 16-shard thread-safe stripe directory mapping `(SlabRef, logical_offset)` -> `Arc<StripeRecord>`.
 #![forbid(unsafe_code)]
 
-use super::format::StripeHeader;
+use super::{cas::CasIndex, format::StripeHeader};
 use contracts::slab::{SlabLoc, SlabRef};
 use model::{CachePadded, ChunkId, Error, Result};
 use parking_lot::RwLock;
@@ -58,6 +58,22 @@ impl StripeDir {
     }
 
     pub fn insert_arc(&self, record: Arc<StripeRecord>) -> Arc<StripeRecord> {
+        self.place(record).0
+    }
+
+    /// A stripe enters with its size, once, whoever brings it: the slab's size
+    /// is what this directory holds of it.
+    pub(super) fn enter(&self, record: Arc<StripeRecord>, cas: &CasIndex) -> Arc<StripeRecord> {
+        let (record, fresh) = self.place(record);
+        if fresh {
+            let bytes = u64::from(record.header.payload_bytes);
+            cas.register_slab_bytes(record.header.slab_id, bytes);
+        }
+        record
+    }
+
+    /// The record as held, and whether its offset is new here.
+    fn place(&self, record: Arc<StripeRecord>) -> (Arc<StripeRecord>, bool) {
         let slab_id = record.header.slab_id;
         let logical_offset = record.header.logical_offset;
         let mut guard = self.shards[dir_shard(slab_id)].write();
@@ -80,6 +96,7 @@ impl StripeDir {
             owned.location = Arc::clone(&entry.location);
             Arc::new(owned)
         };
+        let mut fresh = true;
         if entry
             .stripes
             .last()
@@ -96,11 +113,12 @@ impl StripeDir {
                 .is_some_and(|existing| existing.header.logical_offset == logical_offset)
             {
                 entry.stripes[pos] = Arc::clone(&arc_rec);
+                fresh = false;
             } else {
                 entry.stripes.insert(pos, Arc::clone(&arc_rec));
             }
         }
-        arc_rec
+        (arc_rec, fresh)
     }
 
     pub fn lookup_stripe(&self, slab_id: SlabRef, byte_offset: u32) -> Result<Arc<StripeRecord>> {

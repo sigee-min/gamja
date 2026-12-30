@@ -1,6 +1,5 @@
 use super::*;
 use crate::manifest::{self, Orphan};
-use contracts::slab::SlabPort;
 use storage::blobs;
 mod settlement;
 
@@ -516,6 +515,7 @@ fn promotion(case: CrashCase) -> model::Result<()> {
     coord.shutdown();
     drop(coord);
     // Both replicas share the fabric. Pending bodies on either one remain owners.
+    fabric.seal_active_slab()?;
     for shard in promoted
         .router
         .shards()
@@ -529,8 +529,6 @@ fn promotion(case: CrashCase) -> model::Result<()> {
         pool::gc::OnlineGcEngine::for_pool(shard.pool(), Default::default())?
             .run_once(Default::default())?;
     }
-    fabric.seal_active_slab()?;
-    fabric.compact()?;
     drop((promoted, peer));
     let restarted = open(2)?;
     // Reopening a replica makes it a follower until it wins a new term.

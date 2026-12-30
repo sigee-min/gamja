@@ -57,7 +57,7 @@ pub struct Reader {
     pub(super) directory: Arc<StripeDir>,
     pub(super) transport: Arc<dyn ShardTransport>,
     cache: Arc<ReadCache>,
-    cas: Arc<CasIndex>,
+    pub(super) cas: Arc<CasIndex>,
     delta_index: Arc<DeltaIndex>,
     unhealthy_replicas: Arc<RwLock<HashSet<ReplicaId>>>,
     pub(super) config: Arc<RwLock<SlabConfig>>,

@@ -29,7 +29,7 @@ use super::RestoredObject;
 use contracts::{
     ObjectService,
     security_shield::{WormLockRecord, WormLockTarget},
-    slab::{CompactReport, ExtentPtr, SlabPort},
+    slab::{ExtentPtr, SlabPort},
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
 use model::{ChunkId, Error, ObjectInfo, ObjectReference, PreparedReceipt, Result, cdc::Sketch};
@@ -152,10 +152,6 @@ impl SlabPort for UnwiredWormSlab {
     }
 
     fn release(&self, _: &ExtentPtr) -> Result<()> {
-        Err(Self::err())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
         Err(Self::err())
     }
 }

@@ -8,7 +8,7 @@ use super::{
 };
 use bytes::Bytes;
 use contracts::slab::{
-    Codec, CompactReport, ExtentPtr, MAX_CHUNK_BYTES, SlabLoc, SlabPort, SlabRef,
+    Codec, ExtentPtr, MAX_CHUNK_BYTES, SlabLoc, SlabPort, SlabRef,
     acquisition::{AcquisitionRelease, PinSettlement},
 };
 use model::{
@@ -162,9 +162,7 @@ impl SlabPort for SlabFabric {
         }
         if let Some(wal) = &self.wal {
             self.checkpoint_wal_if_needed()?;
-            let out = wal.apply_pins(&self.cas, ptrs, multi_target)?;
-            self.checkpoint_wal_if_needed()?;
-            return Ok(out);
+            return wal.apply_pins(&self.cas, ptrs, multi_target);
         }
         let mut out = Vec::with_capacity(ptrs.len());
         let mut rollback: Vec<ExtentPtr> = Vec::new();
@@ -236,12 +234,10 @@ impl SlabPort for SlabFabric {
             return Ok(());
         }
         if let Some(wal) = &self.wal {
-            self.checkpoint_wal_if_needed()?;
+            // A release is what frees room, so it never waits on a checkpoint that has none.
+            let _ = self.checkpoint_wal_if_needed();
             let _release_guard = self.cas.begin_release(ptrs);
-            wal.apply_releases(&self.cas, ptrs)?;
-            drop(_release_guard);
-            self.checkpoint_wal_if_needed()?;
-            return Ok(());
+            return wal.apply_releases(&self.cas, ptrs);
         }
         let _release_guard = self.cas.begin_release(ptrs);
         self.cas.release_batch(ptrs)
@@ -308,10 +304,6 @@ impl SlabPort for SlabFabric {
 
     fn pin_owner(&self) -> Option<u32> {
         Some(self.replica_prefix())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        self.compact_slabs_inner()
     }
 
     fn locate(&self, slab_id: SlabRef) -> Option<SlabLoc> {

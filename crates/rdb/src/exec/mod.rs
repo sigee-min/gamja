@@ -201,7 +201,6 @@ impl RdbEngine {
             self.store_router.as_ref(),
             pin_name,
             commit_seq,
-            self.slab.as_ref(),
         )
         .map_err(RdbError::from_model_error)
     }

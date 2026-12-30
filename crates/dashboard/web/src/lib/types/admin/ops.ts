@@ -157,8 +157,6 @@ export type AdminOpPreviewReply = {
 export interface SealSegmentReport {
   segments_sealed: ExactU64;
   bytes_sealed: ExactU64;
-  compacted_slabs: ExactU64;
-  reclaimed_bytes: ExactU64;
   inventory: {
     indexed_slabs: ExactU64;
     sealed_slabs_total: ExactU64;

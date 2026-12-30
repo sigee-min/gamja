@@ -1,6 +1,6 @@
 use crate::test_slab;
 use bytes::Bytes;
-use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabPort};
+use contracts::slab::{Codec, ContentId, ExtentPtr, SlabPort};
 use model::{Error, Result, cdc::Sketch};
 use parking_lot::Mutex;
 use std::{
@@ -133,9 +133,5 @@ impl SlabPort for ContentSlab {
             }
         }
         Ok(())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        Ok(CompactReport::default())
     }
 }

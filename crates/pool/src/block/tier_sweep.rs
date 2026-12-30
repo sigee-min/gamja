@@ -67,9 +67,6 @@ pub(in crate::block) struct Sweep {
     pub(in crate::block) stats: ColdStats,
     after: Vec<u8>,
     pending: VecDeque<Candidate>,
-    /// Durable release intents may be pending: set on open (crash replay) and after every
-    /// reclamation commit, cleared only once the idempotent drain succeeds.
-    replay: bool,
     _memory: MemoryLease,
 }
 
@@ -83,16 +80,12 @@ impl Sweep {
             stats: ColdStats::default(),
             after: Scope::shard_prefix(owner.shard).to_vec(),
             pending: VecDeque::with_capacity(PENDING),
-            replay: true,
             _memory: memory,
         })
     }
 
     /// One bounded frame or cursor step. Busy foreground writers keep priority.
     pub(super) fn step(&mut self, owner: &NativeBlockShard, heat: &Heat) -> Result<()> {
-        if self.replay {
-            self.replay_release_intents(owner)?;
-        }
         if let Some(candidate) = self
             .pending
             .pop_front_if(|candidate| candidate.observed.elapsed() >= self.config.min_age)
@@ -175,10 +168,6 @@ impl Sweep {
                 })?;
                 if reclaimed {
                     self.stats.frames_reclaimed += 1;
-                    if intent.is_some() {
-                        self.replay = true;
-                        return self.replay_release_intents(owner);
-                    }
                 }
             }
             return Ok(());
@@ -222,13 +211,6 @@ impl Sweep {
                 observed: Instant::now(),
             });
         }
-        Ok(())
-    }
-
-    /// Drain durable release intents; `replay` stays set on failure so the next step retries.
-    fn replay_release_intents(&mut self, owner: &NativeBlockShard) -> Result<()> {
-        let _ = owner.drain_pending_release_intents()?;
-        self.replay = false;
         Ok(())
     }
 

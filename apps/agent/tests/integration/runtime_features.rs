@@ -873,14 +873,14 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
         Arc::clone(router.primary_shard().runtime()),
         pool::gc::OnlineGcConfig::default(),
     )?;
+    let collect = || gc_engine.run_once(Default::default());
     for _ in 0..3 {
-        let _ = gc_engine.run_once(contracts::agent::OnlineGcRequest::default())?;
+        collect()?;
     }
-    let _ = fabric.compact()?;
     assert_eq!(fabric.cas_index().slab_live_extents(gc_old).unwrap_or(0), 0);
 
     // Non-profile positive control (< 50% live) alongside a live profile-bound slab (< 50% live):
-    // compact()? must compact the non-profile slab while keeping the live profile slab EXCLUDED
+    // A pass must compact the non-profile slab while keeping the live profile slab EXCLUDED
     // with its binding, placement, and contents intact.
     let _ = fabric.seal_active_slab()?;
     let fill_incomp = |seed: u64, len: usize| -> Vec<u8> {
@@ -925,16 +925,12 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
             .collect()
     };
     let frag_shards = stripe_shards(&fabric, frag_slab);
-    let prof_rep = fabric.compact()?;
+    collect()?;
     assert!(
-        prof_rep.eligible_slabs.contains(&pos_slab) && prof_rep.compacted_slabs >= 1,
-        "positive control slab must be compacted: {prof_rep:?}"
+        fabric.directory().slab_stripes(pos_slab).is_empty(),
+        "positive control slab must be compacted"
     );
     assert_eq!(fabric.get(&pos_keep)?.as_ref(), pos_keep_bytes.as_slice());
-    assert!(
-        !prof_rep.eligible_slabs.contains(&frag_slab),
-        "live profile slab must stay excluded from compaction: {prof_rep:?}"
-    );
     assert!(
         fabric.slab_storage_profile(frag_slab).as_ref() == Some(&rf3)
             && stripe_shards(&fabric, frag_slab) == frag_shards
@@ -1053,17 +1049,19 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
         ),
         (Some(&rf3), Some(&ec21))
     );
-    let rep2 = fab2.compact()?;
+    let (owner2, workers2, router2, obj2) = open_stack(Arc::clone(&fab2))?;
+    pool::gc::OnlineGcEngine::for_runtime(
+        Arc::clone(router2.primary_shard().runtime()),
+        pool::gc::OnlineGcConfig::default(),
+    )?
+    .run_once(Default::default())?;
     assert!(
-        !rep2.eligible_slabs.contains(&frag_slab)
-            && rep2.compacted_slabs == 0
-            && fab2.slab_storage_profile(frag_slab).as_ref() == Some(&rf3)
+        fab2.slab_storage_profile(frag_slab).as_ref() == Some(&rf3)
             && stripe_shards(&fab2, frag_slab) == frag_shards
             && fab2.read_verified_profile_bytes(&[kept_ptr], Some(&kept_sum))? == kept_chunk
             && fab2.slab_storage_profile(written_slabs[0]).as_ref() == Some(&rf3)
             && fab2.get(&legacy_ptr)?.as_ref() == vec![0x7Eu8; 16 * 1024].as_slice()
     );
-    let (owner2, workers2, router2, obj2) = open_stack(Arc::clone(&fab2))?;
     for (ds, ok) in [(101u64, true), (102, true), (103, false)] {
         let mut got = Vec::new();
         let res = obj2.get_range(
@@ -1267,8 +1265,7 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
         2 * u64::from(s.header.shard_bytes)
     });
     assert_eq!(report.bytes_sealed, copies.sum::<u64>());
-    assert_eq!((report.segments_sealed, report.compacted_slabs), (1, 0));
-    assert_eq!((report.reclaimed_bytes, report.inventory), (0, None));
+    assert_eq!((report.segments_sealed, report.inventory), (1, None));
     assert_ne!(fabric.active_slab_id(), kept.slab_id);
     // Compaction removes this slab at once: it still counts as sealed.
     let (dead, live) = (fabric.put(&noise(2, 255))?, fabric.put(&noise(3, 64))?);
@@ -1293,7 +1290,17 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
     let restore = |shard: u32| {
         install(&fabric, shard, real[shard as usize].clone());
     };
-    let refused = |result: Result<SealSegmentReport>| {
+    let collect = || admin.trigger_online_gc(Default::default());
+    // Every shard collects the shared fabric: add up what each of them moved.
+    let compact = || {
+        collect().map(|report| {
+            let moved = report.detail.split("compacted_slabs=").skip(1);
+            moved
+                .filter_map(|rest| rest.split(' ').next()?.parse::<u64>().ok())
+                .sum::<u64>()
+        })
+    };
+    let refused = |result: Result<u64>| {
         assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
         assert_eq!(
             fabric.get_extent_bypass_cache(&live).unwrap().as_ref(),
@@ -1301,12 +1308,12 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
         );
     };
     let lane = stand_in(1, None);
-    let report = seal(false)?;
-    assert_eq!((report.segments_sealed, report.compacted_slabs), (1, 0));
+    assert_eq!(seal(false)?.segments_sealed, 1);
+    assert_eq!(compact()?, 0);
     drop(lane);
-    assert_eq!(seal(false)?.compacted_slabs, 0);
+    assert_eq!(compact()?, 0);
     let lane = stand_in(1, Some(real[1].clone()));
-    refused(seal(false));
+    refused(compact());
     drop(lane);
     restore(1);
     // The leader of lane 0 moves too, so the pass is not given up: a member that
@@ -1314,7 +1321,7 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
     let moved_on =
         |order| std::sync::Arc::new(Lane(Some(order), None)) as std::sync::Arc<dyn MoveLedger>;
     let lane = install(&fabric, 0, moved_on(real[0].clone()));
-    refused(seal(false));
+    refused(compact());
     let second = stand_in(1, None);
     assert!(matches!(fabric.put(&noise(3, 64)), Err(Error::Conflict(_))));
     assert!(matches!(fabric.pin(&live), Err(Error::Conflict(_))));
@@ -1339,14 +1346,28 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
     let writing = Some((fabric.clone(), noise(3, 64)));
     let overtaken = Lane(Some(real[0].clone()), writing);
     let lane = install(&fabric, 0, std::sync::Arc::new(overtaken));
-    refused(seal(false));
+    refused(compact());
     drop(lane);
     restore(0);
-    let report = seal(false)?;
-    assert_eq!((report.segments_sealed, report.compacted_slabs), (0, 2));
-    assert!(report.reclaimed_bytes > 0 && report.inventory.is_none());
+    assert_eq!(compact()?, 2);
     dry_run_matches_the_source();
     assert!(fabric.directory().slab_stripes(dead.slab_id).is_empty());
+    // One stripe each. A replicated decision holds at most 127 writes (16384
+    // pages, 128 for each), so a move cannot take a row per stripe.
+    let spare = [30, 31].map(|seed| fabric.put(&noise(seed, 255)).unwrap());
+    let many: Vec<_> = (0..128)
+        .map(|i| fabric.put(&block(32, i)).unwrap())
+        .collect();
+    for ptr in &spare {
+        fabric.release(ptr)?;
+    }
+    seal(false)?;
+    assert_eq!(compact()?, 1);
+    for (i, ptr) in (0..).zip(&many) {
+        assert_eq!(fabric.get_extent_bypass_cache(ptr)?.as_ref(), block(32, i));
+    }
+    fabric.release_batch(&many)?;
+    compact()?;
     // It does not pack into a closed slab either.
     let open = fabric.active_slab_id();
     let closing = Some(closed_with(&[], open, u64::MAX));
@@ -1369,6 +1390,7 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
         });
         assert_eq!((sealed, stats().sealed_segments_total), (1, total));
         fabric.release(&ptr)?;
+        compact()?;
     }
     for (ptr, want) in [(kept, noise(1, 255)), (live, noise(3, 64))] {
         assert_eq!(fabric.get_extent_bypass_cache(&ptr)?.as_ref(), want);
@@ -1394,6 +1416,7 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
     let [dead @ .., (old, bytes), (other, _)] = &puts;
     let moved = || {
         seal(false).unwrap();
+        compact().unwrap();
         caught_up();
         assert_eq!(twin.resolve(old), fabric.resolve(old));
         assert_eq!(twin.get_extent_bypass_cache(old).unwrap().as_ref(), bytes);
@@ -1437,25 +1460,27 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
     // The row leaves with the last reference.
     fabric.release(old)?;
     seal(false)?;
+    compact()?;
     caught_up();
     assert_eq!((fabric.resolve(old), twin.resolve(old)), (*old, *old));
     let dead = fabric.put(&noise(12, 255))?;
     let shared = fabric.put(&noise(13, 64))?;
     twin.pin(&shared)?;
     fabric.release(&dead)?;
-    // Compaction fails after the seal: the caller gets the error and the seal still counts.
+    // Compaction fails after the seal, which still counts and reports no error of its own.
     let counts = || (stats().sealed_segments_total, stats().errors_total);
     let (sealed, errors) = counts();
     fabric.block_placement();
-    assert!(matches!(seal(false), Err(Error::Corruption(_))));
-    assert_eq!(counts(), (sealed + 1, errors + 1));
+    assert_eq!(seal(false)?.segments_sealed, 1);
+    assert!(matches!(compact(), Err(Error::Corruption(_))));
+    assert_eq!(counts(), (sealed + 1, errors));
     // The failed pass gave itself up. One whose lane 0 leader moved on cannot.
     let lane = stand_in(1, None);
     fabric.release(&fabric.pin(&shared)?)?;
     drop(lane);
     restore(1);
     let lane = install(&fabric, 0, moved_on(real[0].clone()));
-    assert!(matches!(seal(false), Err(Error::Corruption(_))));
+    assert!(matches!(compact(), Err(Error::Corruption(_))));
     drop(lane);
     // A restarted member, here the promoted one, finds moved bytes by the rows.
     drop((cluster, fabric, twin, orders, real));

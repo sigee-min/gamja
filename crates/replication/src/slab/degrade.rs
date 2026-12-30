@@ -245,7 +245,11 @@ impl SlabFabric {
                 slab_id,
                 shard.index,
             ) {
-                Ok(()) | Err(model::Error::NotFound) => {}
+                Ok(bytes) => {
+                    self.unlinked_bytes
+                        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(model::Error::NotFound) => {}
                 Err(err) => {
                     if first_err.is_none() {
                         first_err = Some(err);
@@ -278,6 +282,7 @@ impl SlabFabric {
                 if self.directory.locate_arc(slab_id).is_some()
                     || self.cas.slab_usage(slab_id).is_some()
                 {
+                    self.cas.nominate_tail(slab_id);
                     return false;
                 }
                 // Seal both foreground and compaction packers away from this slab before
