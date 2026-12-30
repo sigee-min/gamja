@@ -868,7 +868,7 @@ async fn deploy_destroy_idempotency_crash_resume_and_main_overlap_guard() {
 
     let main_before = client.deploy_main(&spec).await;
     let remote = |body: &str| validated(&stack_toml("remote", body));
-    client
+    let remote_main = client
         .deploy_main(&remote(&format!(
             "[functions.old]\nname = 'api--pr-1'\n{function}"
         )))
@@ -879,9 +879,107 @@ async fn deploy_destroy_idempotency_crash_resume_and_main_overlap_guard() {
         Err(DeployError::MainInventoryOverlap { addr, .. }) if addr.kind == ResourceKind::Function)
     );
 
+    let target = StackTarget::new(ACCOUNT, "remote", "main");
+    let old_addr = addr(ResourceKind::Function, "old");
+    let old = remote_main.inventory()[&old_addr].clone();
+    let item = engine::InventoryItem {
+        id: PhysicalId("new".into()),
+        physical: PhysicalName("new".into()),
+        ..old.clone()
+    };
+    let replacement = JournalEntry::ReplacementCreated {
+        addr: old_addr.clone(),
+        item,
+        old: old.clone(),
+    };
+    let retired = JournalEntry::Retired {
+        addr: old_addr.clone(),
+        id: old.id.clone(),
+    };
+    let pending = |op, physical| {
+        JournalEntry::Pending(engine::Pending {
+            addr: addr(ResourceKind::Function, "pending"),
+            op,
+            physical,
+            desired_digest: old.digest.clone(),
+            desired: json!({}),
+            operation_id: Digest::default(),
+            deletion: old.deletion,
+            deps: vec![],
+            bindings: vec![],
+        })
+    };
+    client.journal_entry(&target, replacement).await;
+    let adopt = engine::PendingOp::Adopt {
+        id: "adopted".into(),
+    };
+    client
+        .journal_entry(&target, pending(adopt, "unrelated".into()))
+        .await;
+    let saved = serde_json::to_vec(&client.state.load(&target).await.unwrap()).unwrap();
+    let before_main: DeploymentRecord = serde_json::from_slice(&saved).unwrap();
+    let mutations = client.cluster.total_mutations();
+    let remote_branch = StackTarget::new(ACCOUNT, "remote", branch.registry_target());
+    for (id, physical) in [
+        ("new".into(), "new".into()),
+        ("adopted".into(), "other".into()),
+        (old.id.clone(), PhysicalName("other".into())),
+        (PhysicalId("other".into()), old.physical.clone()),
+    ] {
+        client
+            .journal_entry(
+                &remote_branch,
+                JournalEntry::Committed {
+                    context: serde_json::Value::Null,
+                    adopted: false,
+                    addr: old_addr.clone(),
+                    id,
+                    digest: old.digest.clone(),
+                    physical: physical.clone(),
+                    deletion: DeletionPolicy::Delete,
+                    deps: vec![],
+                    bindings: vec![],
+                },
+            )
+            .await;
+        let before = client.state.load(&remote_branch).await.unwrap();
+        assert_eq!(
+            destroy_branch(&client, ACCOUNT, "remote", &branch, "cli")
+                .await
+                .unwrap_err(),
+            DeployError::MainInventoryOverlap {
+                addr: old_addr.clone(),
+                physical
+            }
+        );
+        assert_eq!(client.state.load(&remote_branch).await.unwrap(), before);
+        assert_eq!(client.state.load(&target).await.unwrap(), before_main);
+        assert_eq!(client.cluster.total_mutations(), mutations);
+    }
+
+    let plan_api = || plan_branch(&client, &api, &branch, "cli", &opts);
+    assert!(matches!(
+        plan_api().await,
+        Err(DeployError::MainInventoryOverlap { .. })
+    ));
+    client.journal_entry(&target, retired).await;
+    destroy_branch(&client, ACCOUNT, "remote", &branch, "cli")
+        .await
+        .unwrap();
+    plan_api().await.unwrap();
     client
         .journal_entry(
-            &StackTarget::new(ACCOUNT, "remote", "main"),
+            &target,
+            pending(engine::PendingOp::Create, old.physical.clone()),
+        )
+        .await;
+    assert!(matches!(
+        plan_api().await,
+        Err(DeployError::MainInventoryOverlap { .. })
+    ));
+    client
+        .journal_entry(
+            &target,
             JournalEntry::Committed {
                 addr: ResourceAddr::rdb_role("old", "app--pr-1").unwrap(),
                 context: json!({"cluster":"north"}),
@@ -1035,34 +1133,6 @@ async fn deploy_destroy_idempotency_crash_resume_and_main_overlap_guard() {
         main_before
     );
 
-    // Corrupted branch record overlapping main's inventory fails closed with MainInventoryOverlap.
-    let b_addr = addr(ResourceKind::Bucket, "assets");
-    let mb = main_before.inventory()[&b_addr].clone();
-    client
-        .journal_entry(
-            &branch_target,
-            JournalEntry::Committed {
-                context: serde_json::Value::Null,
-                adopted: false,
-                addr: b_addr.clone(),
-                id: mb.id,
-                digest: mb.digest,
-                physical: mb.physical,
-                deletion: DeletionPolicy::Delete,
-                deps: vec![],
-                bindings: vec![],
-            },
-        )
-        .await;
-    assert_eq!(
-        destroy_branch(&client, ACCOUNT, "shop", &branch, "cli")
-            .await
-            .unwrap_err(),
-        DeployError::MainInventoryOverlap {
-            addr: b_addr,
-            physical: PhysicalName("assets".into())
-        }
-    );
     assert_eq!(client.live_ids(ResourceKind::Bucket), main_buckets);
 }
 

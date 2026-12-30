@@ -4,8 +4,8 @@
 use crate::{
     engine::{
         ApplyReport, DeletionPolicy, DeploymentRecord, Digest, DriftReport, EngineError,
-        FailedChange, JournalEntry, Lease, PLAN_FORMAT_V1, PhysicalName, Plan, ResourceAddr,
-        ResourceGraph, StackBranchBinding, StackTarget, StateError,
+        FailedChange, JournalEntry, Lease, PLAN_FORMAT_V1, PendingOp, PhysicalId, PhysicalName,
+        Plan, ResourceAddr, ResourceGraph, StackBranchBinding, StackTarget, StateError,
         apply::{BranchApplyContext, OwnedBranchTransition},
         canonical_json_digest,
         plan::BranchPlanContext,
@@ -570,18 +570,75 @@ async fn ensure_stack_branch(
     outcome
 }
 
-fn main_physicals(main: &DeploymentRecord) -> BTreeMap<PhysicalIdentity<'_>, &ResourceAddr> {
-    main.inventory()
+struct Claim<'a> {
+    addr: &'a ResourceAddr,
+    physical: &'a PhysicalName,
+    identity: PhysicalIdentity<'a>,
+    id: Option<&'a PhysicalId>,
+}
+
+// A replacement retains the old identity. Its new name, like a create's,
+// is reserved even when no driver result has been recorded yet.
+fn claims(record: &DeploymentRecord) -> impl Iterator<Item = Claim<'_>> {
+    let stored = record
+        .inventory()
         .iter()
-        .map(|(addr, item)| (PhysicalIdentity::stored(addr.kind, item), addr))
-        .collect()
+        .chain(record.retiring().values().map(|r| (&r.addr, &r.old)))
+        .chain(record.pending().values().filter_map(|p| match &p.op {
+            PendingOp::Replace { old, .. } => Some((&p.addr, old)),
+            _ => None,
+        }))
+        .map(|(addr, item)| Claim {
+            addr,
+            physical: &item.physical,
+            identity: PhysicalIdentity::stored(addr.kind, item),
+            id: Some(&item.id),
+        });
+    stored.chain(record.pending().values().map(|p| Claim {
+        addr: &p.addr,
+        physical: &p.physical,
+        identity: PhysicalIdentity::desired(p.addr.kind, p.physical.as_str(), &p.desired),
+        id: match &p.op {
+            PendingOp::Update { id }
+            | PendingOp::Delete { id }
+            | PendingOp::DisableRetain { id }
+            | PendingOp::Adopt { id } => Some(id),
+            PendingOp::Create | PendingOp::Replace { .. } | PendingOp::Orphan => None,
+        },
+    }))
+}
+
+fn assert_no_main_overlap<'a>(
+    main: &DeploymentRecord,
+    branch: impl Iterator<Item = Claim<'a>>,
+) -> Result<(), DeployError> {
+    let mut names = BTreeMap::new();
+    let mut ids = BTreeSet::new();
+    for claim in claims(main) {
+        names.insert(claim.identity, ());
+        if let Some(id) = claim.id {
+            ids.insert((claim.addr.kind, id));
+        }
+    }
+    for claim in branch {
+        if claim.identity.lookup(&names).is_some()
+            || claim
+                .id
+                .is_some_and(|id| ids.contains(&(claim.addr.kind, id)))
+        {
+            return Err(DeployError::MainInventoryOverlap {
+                addr: claim.addr.clone(),
+                physical: claim.physical.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn assert_no_main_graph_overlap(
     graph: &ResourceGraph,
     main: &DeploymentRecord,
 ) -> Result<(), DeployError> {
-    let physicals = main_physicals(main);
     for node in graph.nodes().values() {
         if node.deletion != DeletionPolicy::Delete {
             return Err(DeployError::Engine(EngineError::Serialization(format!(
@@ -589,61 +646,20 @@ fn assert_no_main_graph_overlap(
                 node.addr
             ))));
         }
-        if PhysicalIdentity::desired(node.addr.kind, node.physical.as_str(), &node.desired)
-            .lookup(&physicals)
-            .is_some()
-        {
-            return Err(DeployError::MainInventoryOverlap {
-                addr: node.addr.clone(),
-                physical: node.physical.clone(),
-            });
-        }
     }
-    Ok(())
-}
-
-fn assert_no_main_record_overlap(
-    branch: &DeploymentRecord,
-    main: &DeploymentRecord,
-) -> Result<(), DeployError> {
-    let physicals = main_physicals(main);
-    let ids: BTreeSet<(crate::engine::ResourceKind, &str)> = main
-        .inventory()
-        .iter()
-        .map(|(addr, item)| (addr.kind, item.id.as_str()))
-        .collect();
-    for (addr, item) in branch
-        .inventory()
-        .iter()
-        .chain(branch.retiring().values().map(|r| (&r.addr, &r.old)))
-    {
-        if PhysicalIdentity::stored(addr.kind, item)
-            .lookup(&physicals)
-            .is_some()
-            || ids.contains(&(addr.kind, item.id.as_str()))
-        {
-            return Err(DeployError::MainInventoryOverlap {
-                addr: addr.clone(),
-                physical: item.physical.clone(),
-            });
-        }
-    }
-    for pending in branch.pending().values() {
-        if PhysicalIdentity::desired(
-            pending.addr.kind,
-            pending.physical.as_str(),
-            &pending.desired,
-        )
-        .lookup(&physicals)
-        .is_some()
-        {
-            return Err(DeployError::MainInventoryOverlap {
-                addr: pending.addr.clone(),
-                physical: pending.physical.clone(),
-            });
-        }
-    }
-    Ok(())
+    assert_no_main_overlap(
+        main,
+        graph.nodes().values().map(|node| Claim {
+            addr: &node.addr,
+            physical: &node.physical,
+            identity: PhysicalIdentity::desired(
+                node.addr.kind,
+                node.physical.as_str(),
+                &node.desired,
+            ),
+            id: None,
+        }),
+    )
 }
 
 struct PreparedBranch<'a, C: ?Sized> {
@@ -936,7 +952,7 @@ pub async fn destroy_branch(
     let live_branch = client.get_stack_branch(&sb_name).await?;
 
     // Fail closed if the branch record ever references a physical name or ID owned by main.
-    assert_no_main_record_overlap(&branch_record, &main_record)?;
+    assert_no_main_overlap(&main_record, claims(&branch_record))?;
 
     // Verify stack-branch ownership by recorded stack_id BEFORE deleting any branch resource.
     let owned_stack_id = verify_branch_ownership(
