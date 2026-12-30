@@ -287,7 +287,6 @@ pub fn lower(
                     ResourceAddr::split_rdb_role(&addr.logical).ok_or_else(|| invalid(path))?;
                 let parent = &root["rdb"][db];
                 desired["adminSecret"] = parent["adminSecret"].clone();
-                desired["cluster"] = parent["cluster"].clone();
             }
             K::BucketPolicy => resolve(&mut desired, &arns)?,
             K::IamPolicy => {
@@ -368,10 +367,14 @@ pub fn lower(
             }
             _ => {}
         }
+        let meta = spec.resource_meta(addr.kind, &addr.logical);
+        if let Some(cluster) = meta.cluster {
+            desired["cluster"] = json!(cluster);
+        }
         let deletion = if target.target().branch().is_some() {
             DeletionPolicy::Delete
         } else {
-            spec.resource_meta(addr.kind, &addr.logical).deletion_policy
+            meta.deletion_policy
         };
         let adopt = desired
             .get("adopt")

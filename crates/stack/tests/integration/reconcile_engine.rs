@@ -857,7 +857,7 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
         assert_eq!((f.record().await, f.cluster.total_mutations()), before);
     }
 
-    // 3. Borrowed ownership conflicts, existing-over-retiring precedence, and detach cycle.
+    // 3. Borrowed ownership conflicts across live and retiring rows, and detach cycle.
     let (f, t, opts) = (RecoveryFixture::new(), target(), PlanOptions::default());
     let (ta, qa) = (
         |n: &str| ResourceAddr::new(ResourceKind::Trigger, n),
@@ -875,6 +875,43 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
         };
         plan.errors.into_iter().filter_map(pair).collect()
     };
+    for (east, west) in [("east", "west"), ("west", "east")] {
+        let roles = RecoveryFixture::new();
+        let lease = roles
+            .state
+            .acquire_lease(&t, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+            .await
+            .unwrap();
+        let mut nodes = vec![];
+        for (name, cluster) in [("a", east), ("b", west)] {
+            let mut role = node(
+                ResourceKind::RdbRole,
+                name,
+                json!({"cluster":cluster}),
+                vec![],
+                Delete,
+            );
+            role.physical = "app".into();
+            let row = json!({"entry":"committed","addr":role.addr,"id":name,"physical":"app",
+                "context":role.desired,"digest":"","deletion":"delete","deps":[],"bindings":[]});
+            roles
+                .state
+                .journal(&t, &lease, serde_json::from_value(row).unwrap())
+                .await
+                .unwrap();
+            roles
+                .cluster
+                .seed_live(ResourceKind::RdbRole, "app", name, role.desired.clone());
+            nodes.push(role);
+        }
+        roles.state.release_lease(&t, &lease).await.unwrap();
+        assert!(conflicts(roles.plan(&graph_from(nodes.clone())).await).is_empty());
+        nodes[0].desired = json!({});
+        let a = nodes[0].addr.logical.clone();
+        let b = nodes[1].addr.logical.clone();
+        let expected = [(a.clone(), b.clone()), (b, a)];
+        assert_eq!(conflicts(roles.plan(&graph_from(nodes)).await), expected);
+    }
     let ba = [("b".to_owned(), "a".to_owned())];
     // One axis changes: a rename keeps the ID, then a live ID swap keeps the name.
     let g_ab = graph_from(vec![q("a", "phys-a"), q("b", "phys-b")]);
@@ -884,15 +921,19 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
     f.cluster.delete_live(&"queue:phys-b".into());
     (f.cluster).seed_live(ResourceKind::Queue, "phys-b", "queue:phys-a", json!({}));
     assert_eq!(conflicts(f.plan(&g_ab).await), ba);
-    // Live-only claims repeat per loser and source; another kind may hold the same name.
+    // Each desired owner sees another live claimant, even when its own observation came first.
     let f = RecoveryFixture::new();
     (f.cluster).seed_live(ResourceKind::Queue, "phys-a", "queue:phys-a", json!({}));
     let mut other_kind = node(ResourceKind::Function, "a", json!({}), vec![], Delete);
     other_kind.physical = "phys-a".into();
     let shared = vec![q("c", "phys-a"), q("a", "phys-a"), q("b", "phys-a")];
     let g_dup = graph_from([shared, vec![other_kind]].concat());
-    let both = [ba[0].clone(), ("c".into(), "a".into())];
-    assert_eq!(conflicts(f.plan(&g_dup).await), both);
+    let all = [
+        ("a".into(), "b".into()),
+        ba[0].clone(),
+        ("c".into(), "a".into()),
+    ];
+    assert_eq!(conflicts(f.plan(&g_dup).await), all);
 
     let f = RecoveryFixture::new();
     let mut live_ret = node(
@@ -931,7 +972,10 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
     (live_ret.deps, live_ret.adopt) = (vec![], true);
     let p_prec = f.plan(&graph_from(vec![new.clone(), live_ret])).await;
     assert!(p_prec.errors.iter().any(|e| matches!(e, PlanError::RetainedDependentDetach { addr, dependent } if addr == &qa && dependent.logical == "live")));
-    assert_eq!(conflicts(p_prec), [("mid".into(), "live".into())]);
+    assert_eq!(
+        conflicts(p_prec),
+        [("live".into(), "mid".into()), ("mid".into(), "live".into())]
+    );
 
     let f = RecoveryFixture::new();
     let l = f
