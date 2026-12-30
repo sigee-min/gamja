@@ -81,15 +81,17 @@ mod real_storage {
         lose_reply: AtomicBool,
     }
 
-    impl WriteGate {}
+    fn pause_once(slot: &Mutex<Option<Gate>>) {
+        let gate = slot.lock().take();
+        if let Some((entered, release)) = gate {
+            entered.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+    }
 
     impl KvDurabilityPort for WriteGate {
         fn before_write(&self, _: u64) -> Result<()> {
-            let gate = self.next.lock().take();
-            if let Some((entered, release)) = gate {
-                entered.send(()).unwrap();
-                release.recv_timeout(Duration::from_secs(20)).unwrap();
-            }
+            pause_once(&self.next);
             if self.reject_once.swap(false, Ordering::SeqCst) {
                 return Err(model::Error::Conflict(
                     "injected destination write rejection".into(),
@@ -101,11 +103,7 @@ mod real_storage {
             if self.lose_reply.swap(false, Ordering::SeqCst) {
                 return Err(model::Error::Conflict("lost commit reply".into()));
             }
-            let gate = self.after_next.lock().take();
-            if let Some((entered, release)) = gate {
-                entered.send(()).unwrap();
-                release.recv_timeout(Duration::from_secs(20)).unwrap();
-            }
+            pause_once(&self.after_next);
             Ok(())
         }
     }
@@ -113,15 +111,21 @@ mod real_storage {
     fn notifying_table(
         inner: Arc<TableEngine>,
         move_task_updated: Arc<tokio::sync::Notify>,
+        pickup: Arc<Mutex<Option<Gate>>>,
     ) -> Arc<dyn contracts::table::TablePort> {
         Arc::new(
-            contracts_test_support::HookedTable::new(inner).on_put(move |port, req| {
-                let resp = port.put_item(req)?;
-                if req.item.contains_key("task_handle") {
-                    move_task_updated.notify_waiters();
-                }
-                Ok(resp)
-            }),
+            contracts_test_support::HookedTable::new(inner)
+                .on_get_settled(move |port, req| {
+                    pause_once(&pickup);
+                    port.get_settled_item(req)
+                })
+                .on_put(move |port, req| {
+                    let resp = port.put_item(req)?;
+                    if req.item.contains_key("task_handle") {
+                        move_task_updated.notify_waiters();
+                    }
+                    Ok(resp)
+                }),
         )
     }
 
@@ -221,6 +225,7 @@ mod real_storage {
 
     struct Router {
         stores: [Arc<Store>; 4],
+        pickup: Arc<Mutex<Option<Gate>>>,
         destination_gate: Arc<WriteGate>,
         source_gate: Arc<WriteGate>,
         fail_queue_pk: Mutex<Option<String>>,
@@ -266,6 +271,7 @@ mod real_storage {
         let move_task_updated = Arc::new(tokio::sync::Notify::new());
         let router = Arc::new(Router {
             stores,
+            pickup: Default::default(),
             destination_gate: Default::default(),
             source_gate: Default::default(),
             fail_queue_pk: Mutex::new(None),
@@ -273,7 +279,8 @@ mod real_storage {
         });
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let tables = Arc::new(TableEngine::new(router.stores[0].clone(), slab.clone()));
-        let observed_tables = notifying_table(tables.clone(), move_task_updated);
+        let observed_tables =
+            notifying_table(tables.clone(), move_task_updated, router.pickup.clone());
         let engine = SqsEngine::open_with_router_and_clock(
             router.clone(),
             slab,
@@ -515,8 +522,24 @@ mod real_storage {
 
     #[tokio::test]
     async fn execution_claim_survives_unknown_commit_restart_and_receipt_race() {
+        receipt_race(false).await;
+        receipt_race(true).await;
+    }
+
+    async fn receipt_race(timer_first: bool) {
         let dir = tempfile::tempdir().unwrap();
         let clock = ManualClock::arc(4_000_000);
+        let one = async |queue: &SqsAsyncInvocationQueue, engine: &SqsEngine| {
+            let msgs = queue.poll(2, 0, 1).await.unwrap();
+            let [msg]: [_; 1] = msgs.try_into().unwrap_or_else(|actual: Vec<_>| {
+                panic!(
+                    "timer_first={timer_first} now={} receipts={actual:?} timers={:?}",
+                    clock.now_ms(),
+                    engine.timer_metrics()
+                )
+            });
+            msg
+        };
         let stale;
         {
             let (engine, router) = open(dir.path(), clock.clone());
@@ -527,7 +550,7 @@ mod real_storage {
                 .enqueue(sample_env("acct", "target", "claim"))
                 .await
                 .unwrap();
-            let delivery = queue.poll(1, 0, 1).await.unwrap().remove(0);
+            let delivery = one(&queue, &engine).await;
             assert!(
                 queue
                     .claim_execution(&delivery, clock.now_ms(), 2, 4)
@@ -551,7 +574,7 @@ mod real_storage {
                 .nack_with_delay(&delivery.receipt_handle, 0)
                 .await
                 .unwrap();
-            stale = queue.poll(1, 0, 1).await.unwrap().remove(0);
+            stale = one(&queue, &engine).await;
             assert_eq!(
                 (stale.envelope.attempt, stale.envelope.first_attempt_ms),
                 (0, None)
@@ -572,11 +595,13 @@ mod real_storage {
         let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
             .await
             .unwrap();
+        // Join the autonomous driver before advancing either restored deadline.
+        engine.shutdown().await;
         clock.advance_ms(500);
         assert!(queue.poll(1, 0, 1).await.unwrap().is_empty());
         clock.advance_ms(3000);
         engine.drive_wheel_once();
-        let current = queue.poll(1, 0, 1).await.unwrap().remove(0);
+        let current = one(&queue, &engine).await;
         assert_eq!(
             (
                 current.envelope.attempt,
@@ -587,37 +612,66 @@ mod real_storage {
         );
         assert!(queue.claim_execution(&stale, u64::MAX, 2, 4).await.is_err());
 
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let racers = [0, 1].map(|_| {
-            let (queue, current, barrier) = (queue.clone(), current.clone(), barrier.clone());
-            let handle = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                barrier.wait();
-                handle.block_on(queue.claim_execution(&current, u64::MAX, 2, 1))
-            })
-        });
-        let mut wins = Vec::new();
-        for racer in racers {
-            if let Ok(a) = racer.await.unwrap() {
-                wins.push(a);
-            }
-        }
-        assert_eq!(wins.len(), 1);
+        let bound = Duration::from_secs(5);
+        let barrier = tokio::sync::Barrier::new(2);
+        let race = async || {
+            barrier.wait().await;
+            queue.claim_execution(&current, u64::MAX, 2, 1).await
+        };
+        let (a, b) = tokio::time::timeout(bound, async { tokio::join!(race(), race()) })
+            .await
+            .unwrap();
+        let wins: Vec<_> = [a, b].into_iter().flatten().collect();
+        assert_eq!(wins.len(), 1, "{wins:?} {current:?}");
         assert_eq!(
             (wins[0].ordinal, wins[0].first_ms, wins[0].last_ms),
             (2, 4_000_100, clock.now_ms())
         );
 
-        clock.advance_ms(2000);
+        let deadline = wins[0].last_ms + 1000;
+        clock.advance_ms(999);
+        assert!(queue.poll(1, 0, 1).await.unwrap().is_empty());
+        clock.advance_ms(1);
+        assert_eq!(clock.now_ms(), deadline);
         assert!(
             queue
                 .claim_execution(&current, u64::MAX, 3, 1)
                 .await
                 .is_err()
         );
-        engine.drive_wheel_once();
-        let exhausted = queue.poll(1, 0, 1).await.unwrap().remove(0);
-        assert_eq!(exhausted.envelope.attempt, 2);
+        if timer_first {
+            // The catalog lookup follows take_due and precedes dispatch to the cell.
+            let (entered, pickup) = tokio::sync::oneshot::channel();
+            let (release, resume) = mpsc::channel();
+            *router.pickup.lock() = Some((entered, resume));
+            let driver = engine.clone();
+            let dispatch = tokio::task::spawn_blocking(move || driver.drive_wheel_once());
+            tokio::time::timeout(bound, pickup)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "pickup deadline={deadline} {current:?} {:?}",
+                        engine.timer_metrics()
+                    )
+                })
+                .unwrap();
+            let pending = queue.poll(2, 0, 1).await.unwrap();
+            release.send(()).unwrap();
+            tokio::time::timeout(bound, dispatch)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(pending.is_empty(), "in flight: {pending:?}");
+        }
+        // Otherwise receive itself owns the due timer.
+        let exhausted = one(&queue, &engine).await;
+        let timers = engine.timer_metrics();
+        assert_eq!(timers.retries_scheduled_total, 0, "{current:?} {timers:?}");
+        assert_eq!(exhausted.message_id, current.message_id);
+        assert_ne!(exhausted.receipt_handle, current.receipt_handle);
+        assert_eq!(exhausted.envelope.attempt, 2, "{exhausted:?} {timers:?}");
+        assert_eq!(exhausted.envelope.first_attempt_ms, Some(wins[0].first_ms));
+        assert_eq!(exhausted.last_attempt_ms, Some(wins[0].last_ms));
         assert!(
             queue
                 .claim_execution(&exhausted, u64::MAX, 2, 1)
@@ -626,7 +680,6 @@ mod real_storage {
         );
         queue.ack(&exhausted.receipt_handle).await.unwrap();
         assert_empty(&engine, router.as_ref(), FUNCTION_ASYNC_QUEUE_NAME);
-        engine.shutdown().await;
     }
 
     struct SqsTestProxy {
