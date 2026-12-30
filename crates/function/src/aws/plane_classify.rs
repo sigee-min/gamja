@@ -63,49 +63,6 @@ pub(super) enum RouteMatch {
     ListTags(String),
 }
 
-impl RouteMatch {
-    /// Coarse plane/freshness family for this matched Lambda operation.
-    pub(super) const fn plane_kind(&self) -> RoutePlaneKind {
-        match self {
-            Self::Invoke(..) => RoutePlaneKind::Invoke,
-            Self::ListInvocations
-            | Self::GetInvocation
-            | Self::ListDeadLetters
-            | Self::ListFunctions
-            | Self::GetFunction(_)
-            | Self::GetFunctionConfiguration(_)
-            | Self::ListVersionsByFunction(_)
-            | Self::ListAliases(_)
-            | Self::GetAlias { .. }
-            | Self::GetPolicy(_)
-            | Self::GetFunctionEventInvokeConfig(_)
-            | Self::ListFunctionEventInvokeConfigs(_)
-            | Self::ListEventSourceMappings
-            | Self::GetEventSourceMapping(_)
-            | Self::ListTags(_) => RoutePlaneKind::ControlRead,
-            Self::RedriveDeadLetters
-            | Self::CreateFunction
-            | Self::DeleteFunction(_)
-            | Self::UpdateFunctionConfiguration(_)
-            | Self::UpdateFunctionCode(_)
-            | Self::PublishVersion(_)
-            | Self::CreateAlias(_)
-            | Self::UpdateAlias { .. }
-            | Self::DeleteAlias { .. }
-            | Self::AddPermission(_)
-            | Self::RemovePermission { .. }
-            | Self::PutFunctionEventInvokeConfig(_)
-            | Self::UpdateFunctionEventInvokeConfig(_)
-            | Self::DeleteFunctionEventInvokeConfig(_)
-            | Self::CreateEventSourceMapping
-            | Self::UpdateEventSourceMapping(_)
-            | Self::DeleteEventSourceMapping(_)
-            | Self::TagResource(_)
-            | Self::UntagResource(_) => RoutePlaneKind::ControlWrite,
-        }
-    }
-}
-
 /// Normalize a Lambda REST path by stripping a single trailing slash.
 fn normalize_path(path: &str) -> &str {
     path.strip_suffix('/').unwrap_or(path)
@@ -159,7 +116,7 @@ pub fn body_too_large(limit: usize) -> FunctionError {
 /// errors until after verification, including for malformed percent encoding.
 pub struct MatchedRequest {
     pub(super) request: LambdaHttpRequest,
-    pub(super) matched: FunctionResult<RouteMatch>,
+    pub(super) matched: FunctionResult<(RoutePlaneKind, RouteMatch)>,
     pub(super) limit: BodyLimit,
 }
 
@@ -167,8 +124,10 @@ impl MatchedRequest {
     pub fn new(request: LambdaHttpRequest) -> Self {
         let matched = match_route(&request.method, &request.path, &request.headers);
         let limit = match &matched {
-            Ok(RouteMatch::CreateFunction | RouteMatch::UpdateFunctionCode(_)) => BodyLimit::Code,
-            Ok(RouteMatch::Invoke(_, kind)) => {
+            Ok((_, RouteMatch::CreateFunction | RouteMatch::UpdateFunctionCode(_))) => {
+                BodyLimit::Code
+            }
+            Ok((_, RouteMatch::Invoke(_, kind))) => {
                 BodyLimit::Invoke(kind.as_ref().copied().unwrap_or_default())
             }
             _ => BodyLimit::Management,
@@ -181,7 +140,9 @@ impl MatchedRequest {
     }
 
     pub fn plane_kind(&self) -> RoutePlaneKind {
-        plane_kind(&self.matched)
+        self.matched
+            .as_ref()
+            .map_or(RoutePlaneKind::Unknown, |(plane, _)| *plane)
     }
 
     /// Check both HTTP declarations before polling the body (and sending Continue).
@@ -210,16 +171,14 @@ impl MatchedRequest {
     }
 }
 
-fn plane_kind(matched: &FunctionResult<RouteMatch>) -> RoutePlaneKind {
-    matched
-        .as_ref()
-        .map(RouteMatch::plane_kind)
-        .unwrap_or(RoutePlaneKind::Unknown)
-}
-
 /// Match a Lambda HTTP request against the canonical method+segment route table.
-fn match_route(method: &Method, path: &str, headers: &HeaderMap) -> FunctionResult<RouteMatch> {
+fn match_route(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> FunctionResult<(RoutePlaneKind, RouteMatch)> {
     use RouteMatch::*;
+    use RoutePlaneKind::{ControlRead, ControlWrite};
 
     let path = normalize_path(path);
     if let Some(target) = header_str(headers, &X_AMZ_TARGET)?
@@ -236,10 +195,10 @@ fn match_route(method: &Method, path: &str, headers: &HeaderMap) -> FunctionResu
             ));
         }
         return match op {
-            "ListInvocations" => Ok(ListInvocations),
-            "GetInvocation" => Ok(GetInvocation),
-            "ListDeadLetters" => Ok(ListDeadLetters),
-            "RedriveDeadLetters" => Ok(RedriveDeadLetters),
+            "ListInvocations" => Ok((ControlRead, ListInvocations)),
+            "GetInvocation" => Ok((ControlRead, GetInvocation)),
+            "ListDeadLetters" => Ok((ControlRead, ListDeadLetters)),
+            "RedriveDeadLetters" => Ok((ControlWrite, RedriveDeadLetters)),
             _ => Err(FunctionError::ResourceNotFound(format!(
                 "Unknown GamjaFunction API operation '{op}'"
             ))),
@@ -278,53 +237,58 @@ fn match_route(method: &Method, path: &str, headers: &HeaderMap) -> FunctionResu
     let method = method.as_str();
     let route = match (prefix, name, resource.as_deref(), child) {
         (FUNCTIONS_PREFIX, None, None, None) => match method {
-            "POST" => CreateFunction,
-            "GET" => ListFunctions,
+            "POST" => (ControlWrite, CreateFunction),
+            "GET" => (ControlRead, ListFunctions),
             _ => return Err(unknown_operation()),
         },
         (FUNCTIONS_PREFIX, Some(name), resource, child) => match (method, resource, child) {
-            ("GET", None, None) => GetFunction(name),
-            ("DELETE", None, None) => DeleteFunction(name),
-            ("GET", Some("configuration"), None) => GetFunctionConfiguration(name),
-            ("PUT", Some("configuration"), None) => UpdateFunctionConfiguration(name),
-            ("PUT", Some("code"), None) => UpdateFunctionCode(name),
-            ("POST", Some("versions"), None) => PublishVersion(name),
-            ("GET", Some("versions"), None) => ListVersionsByFunction(name),
-            ("POST", Some("invocations"), None) => Invoke(name, invocation_type(headers)),
-            ("POST", Some("aliases"), None) => CreateAlias(name),
-            ("GET", Some("aliases"), None) => ListAliases(name),
-            ("GET", Some("aliases"), Some(alias)) => GetAlias { name, alias },
-            ("PUT", Some("aliases"), Some(alias)) => UpdateAlias { name, alias },
-            ("DELETE", Some("aliases"), Some(alias)) => DeleteAlias { name, alias },
-            ("POST", Some("policy"), None) => AddPermission(name),
-            ("GET", Some("policy"), None) => GetPolicy(name),
+            ("GET", None, None) => (ControlRead, GetFunction(name)),
+            ("DELETE", None, None) => (ControlWrite, DeleteFunction(name)),
+            ("GET", Some("configuration"), None) => (ControlRead, GetFunctionConfiguration(name)),
+            ("PUT", Some("configuration"), None) => {
+                (ControlWrite, UpdateFunctionConfiguration(name))
+            }
+            ("PUT", Some("code"), None) => (ControlWrite, UpdateFunctionCode(name)),
+            ("POST", Some("versions"), None) => (ControlWrite, PublishVersion(name)),
+            ("GET", Some("versions"), None) => (ControlRead, ListVersionsByFunction(name)),
+            ("POST", Some("invocations"), None) => (
+                RoutePlaneKind::Invoke,
+                Invoke(name, invocation_type(headers)),
+            ),
+            ("POST", Some("aliases"), None) => (ControlWrite, CreateAlias(name)),
+            ("GET", Some("aliases"), None) => (ControlRead, ListAliases(name)),
+            ("GET", Some("aliases"), Some(alias)) => (ControlRead, GetAlias { name, alias }),
+            ("PUT", Some("aliases"), Some(alias)) => (ControlWrite, UpdateAlias { name, alias }),
+            ("DELETE", Some("aliases"), Some(alias)) => (ControlWrite, DeleteAlias { name, alias }),
+            ("POST", Some("policy"), None) => (ControlWrite, AddPermission(name)),
+            ("GET", Some("policy"), None) => (ControlRead, GetPolicy(name)),
             ("DELETE", Some("policy"), Some(statement_id)) => {
-                RemovePermission { name, statement_id }
+                (ControlWrite, RemovePermission { name, statement_id })
             }
             _ => return Err(unknown_operation()),
         },
         (EVENT_INVOKE_FUNCTIONS_PREFIX, Some(name), Some("event-invoke-config"), child) => {
             match (method, child.as_deref()) {
-                ("PUT", None) => PutFunctionEventInvokeConfig(name),
-                ("GET", None) => GetFunctionEventInvokeConfig(name),
-                ("POST", None) => UpdateFunctionEventInvokeConfig(name),
-                ("DELETE", None) => DeleteFunctionEventInvokeConfig(name),
-                ("GET", Some("list")) => ListFunctionEventInvokeConfigs(name),
+                ("PUT", None) => (ControlWrite, PutFunctionEventInvokeConfig(name)),
+                ("GET", None) => (ControlRead, GetFunctionEventInvokeConfig(name)),
+                ("POST", None) => (ControlWrite, UpdateFunctionEventInvokeConfig(name)),
+                ("DELETE", None) => (ControlWrite, DeleteFunctionEventInvokeConfig(name)),
+                ("GET", Some("list")) => (ControlRead, ListFunctionEventInvokeConfigs(name)),
                 _ => return Err(unknown_operation()),
             }
         }
         (EVENT_SOURCE_MAPPINGS_PREFIX, uuid, None, None) => match (method, uuid) {
-            ("POST", None) => CreateEventSourceMapping,
-            ("GET", None) => ListEventSourceMappings,
-            ("GET", Some(uuid)) => GetEventSourceMapping(uuid),
-            ("PUT", Some(uuid)) => UpdateEventSourceMapping(uuid),
-            ("DELETE", Some(uuid)) => DeleteEventSourceMapping(uuid),
+            ("POST", None) => (ControlWrite, CreateEventSourceMapping),
+            ("GET", None) => (ControlRead, ListEventSourceMappings),
+            ("GET", Some(uuid)) => (ControlRead, GetEventSourceMapping(uuid)),
+            ("PUT", Some(uuid)) => (ControlWrite, UpdateEventSourceMapping(uuid)),
+            ("DELETE", Some(uuid)) => (ControlWrite, DeleteEventSourceMapping(uuid)),
             _ => return Err(unknown_operation()),
         },
         (TAGS_PREFIX, Some(arn), None, None) => match method {
-            "POST" => TagResource(arn),
-            "DELETE" => UntagResource(arn),
-            "GET" => ListTags(arn),
+            "POST" => (ControlWrite, TagResource(arn)),
+            "DELETE" => (ControlWrite, UntagResource(arn)),
+            "GET" => (ControlRead, ListTags(arn)),
             _ => return Err(unknown_operation()),
         },
         _ => return Err(unknown_operation()),
