@@ -99,13 +99,13 @@ fn secondary_start_after<'a>(
             }
         }
         ResolvedIndex::Gsi(gsi) => {
-            let (pk, sk, base) =
-                keys::decode_gsi_key(req.table_id, index_id, position).map_err(|_| invalid())?;
-            if !pk.eq_canonical(&cursor.pk)? {
+            let candidate =
+                GsiCandidate::decode(req.table_id, index_id, position).map_err(|_| invalid())?;
+            if !candidate.index.pk.eq_canonical(&cursor.pk)? {
                 return Err(invalid());
             }
-            validate_key_against_schema(&TableKey { pk, sk }, &gsi.key_schema)?;
-            base
+            validate_key_against_schema(&candidate.index, &gsi.key_schema)?;
+            candidate.base
         }
         ResolvedIndex::Primary => return Err(invalid()),
     };
@@ -623,7 +623,8 @@ impl BranchGsiMerge<'_> {
         plan: &PreparedQuery<'_>,
         (start, end): (&[u8], Option<&[u8]>),
         limit: usize,
-    ) -> Result<(BTreeMap<Vec<u8>, bool>, bool)> {
+        batch: &mut Vec<GsiCandidate>,
+    ) -> Result<Option<TableKey>> {
         let forward = query.scan_index_forward;
         let mut merged = BTreeMap::new();
         let mut more = false;
@@ -648,7 +649,7 @@ impl BranchGsiMerge<'_> {
             }
             more |= !exhausted;
             let mut previous = after;
-            for (key, _) in &entries {
+            for (key, live) in &entries {
                 let k = key.as_slice();
                 if k < start
                     || end.is_some_and(|e| k >= e)
@@ -657,15 +658,13 @@ impl BranchGsiMerge<'_> {
                     return Err(incomplete());
                 }
                 previous = Some(k);
-                let (_, _, base) = keys::decode_gsi_key(query.table_id, self.index_id, k)?;
+                let c = GsiCandidate::decode(query.table_id, self.index_id, k)?;
                 if group != self.index_owner.group_id
-                    && GsiOwner::Base(&base).locate(&self.route.dir)?.group_id != group
+                    && GsiOwner::Base(&c.base).locate(&self.route.dir)?.group_id != group
                 {
                     return Err(stale());
                 }
-            }
-            for (key, live) in entries {
-                merged.insert(key, live);
+                merged.insert(key.clone(), live.then_some(c));
                 if merged.len() > limit {
                     more = true;
                     let _ = if forward {
@@ -676,8 +675,25 @@ impl BranchGsiMerge<'_> {
                 }
             }
         }
-        // Even a window of tombstones must advance the internal scan.
-        Ok((merged, more))
+        let mut entries = merged.into_iter();
+        let mut tail = None;
+        while let Some((key, candidate)) = if forward {
+            entries.next()
+        } else {
+            entries.next_back()
+        } {
+            batch.extend(candidate);
+            // Even a window of tombstones must advance the internal scan.
+            tail = Some(key);
+        }
+        self.rows(batch)?;
+        if !more {
+            return Ok(None);
+        }
+        Ok(Some(TableKey {
+            pk: plan.parsed.pk.clone(),
+            sk: Some(KeyScalar::Binary(tail.ok_or_else(incomplete)?)),
+        }))
     }
 }
 
@@ -717,32 +733,16 @@ pub(super) fn execute_branch_gsi_query(
     }
     let limit = gsi_batch_size(&plan.schema).min(req.limit.saturating_add(1));
     let now_secs = (engine.now_ms)() / 1000;
+    let mut batch = Vec::with_capacity(limit);
     loop {
-        let (window, more) = merge.window(&query, plan, (&start, end.as_deref()), limit)?;
-        let mut iter = window.into_iter();
-        let mut batch = Vec::new();
-        let mut tail = None;
-        while let Some((key, live)) = if forward {
-            iter.next()
-        } else {
-            iter.next_back()
-        } {
-            if live {
-                batch.push(GsiCandidate::decode(req.table_id, index_id, &key)?);
-            }
-            tail = Some(key);
-        }
-        merge.rows(&mut batch)?;
+        let next = merge.window(&query, plan, (&start, end.as_deref()), limit, &mut batch)?;
         if !page.accept_gsi(&plan.schema, index, &mut batch, now_secs, Some(revision))?
-            || !more
+            || next.is_none()
             || !page.has_budget()
         {
             break;
         }
-        query.exclusive_start_key = Some(TableKey {
-            pk: plan.parsed.pk.clone(),
-            sk: Some(KeyScalar::Binary(tail.ok_or_else(incomplete)?)),
-        });
+        query.exclusive_start_key = next;
     }
     merge.verify()
 }
