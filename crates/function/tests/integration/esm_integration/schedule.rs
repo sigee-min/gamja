@@ -84,6 +84,103 @@ async fn received(
     event
 }
 
+#[tokio::test(start_paused = true)]
+async fn lease_release_outcomes() {
+    use model::log::{LogCapture, LogLevel};
+    let ms = Duration::from_millis;
+    let mut silent = vec![];
+    for (phase, fault, category) in [
+        ("retirement", "read", "metadata"),
+        ("retirement", "write", "metadata"),
+        ("shutdown", "read", "metadata"),
+        ("shutdown", "write", "metadata"),
+        ("shutdown", "mismatch", ""),
+        ("shutdown", "deadline", "deadline"),
+    ] {
+        let (table, metadata, _, _, _, service) = setup().await;
+        seed_service_function(&service, "scaled").await;
+        for arn in [ARN.to_owned(), format!("{ARN}2")] {
+            let body = json!({"EventSourceArn":arn,"FunctionName":"scaled","ScheduleExpression":"rate(1 minute)"});
+            create_esm(&service, body).await;
+        }
+        let logs = LogCapture::new(LogLevel::Warn);
+        let (resume, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (entered, mut blocked) = tokio::sync::mpsc::unbounded_channel();
+        let seen = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+        let hook = HookedTable::new(table.clone()).on_query(move |port, req| {
+            let mut page = port.query(req)?;
+            if phase == "retirement" && seen.swap(true, Ordering::SeqCst) {
+                page.items.clear();
+            }
+            Ok(page)
+        });
+        // After both acquisitions, fault the first release and let the second proceed.
+        let release = move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+                if fault == "deadline" {
+                    entered.send(()).unwrap();
+                    wait.lock().recv().unwrap();
+                } else if fault != "mismatch" {
+                    return Err(model::Error::InvalidArgument("private detail".into()));
+                }
+            }
+            Ok(())
+        };
+        let hook = if fault == "read" {
+            hook.on_get(move |p, r| release().and_then(|()| p.get_item(r)))
+        } else {
+            hook.on_put(move |p, r| release().and_then(|()| p.put_item(r)))
+        };
+        let store = PlatformFunctionMetadataStore::new(hook.platform_client(table)).unwrap();
+        let clock = ManualClock::arc(model::time::now_ms());
+        let poller = ScheduleEventSourcePoller::with_clock(service, "a".into(), clock.clone());
+        let cfg = fast_supervisor_cfg("a", 1);
+        let sup =
+            EsmSupervisor::spawn_with_clock(Arc::new(store), vec![Arc::new(poller)], cfg, clock);
+        tokio::time::sleep(ms(if phase == "retirement" { 80 } else { 1 })).await;
+        let list = || metadata.list_enabled_event_source_mappings(None, 2);
+        if fault == "mismatch" {
+            let first = &list().await.unwrap().items[0];
+            check_takeover(&metadata, &first.record.uuid, first.lease.expires_at_ms).await;
+        }
+        let stop = tokio::spawn(sup.shutdown(ms(100)));
+        if fault == "deadline" {
+            blocked.recv().await.unwrap();
+            tokio::time::advance(ms(100)).await;
+        }
+        stop.await.unwrap();
+        if fault == "deadline" {
+            resume.send(()).unwrap();
+            assert!(blocked.recv().await.is_none());
+        }
+        let mut rows = list().await.unwrap().items;
+        rows.sort_by_key(|r| r.lease.owner.is_some());
+        let [free, held] = &rows[..] else { panic!() };
+        assert!(free.lease.owner.is_none());
+        let id = &held.record.uuid;
+        let released = &free.record.uuid;
+        let snapshot = logs.snapshot();
+        let mut warnings = snapshot
+            .lines()
+            .filter(|l| l.contains(id) || l.contains(released));
+        if fault == "mismatch" {
+            assert_eq!(held.lease.owner.as_deref(), Some("b"));
+            assert!(warnings.next().is_none());
+            continue;
+        }
+        let expected = if fault == "deadline" { released } else { id };
+        let line = warnings.next().unwrap_or_default();
+        if ![phase, category, expected].iter().all(|s| line.contains(s)) {
+            silent.push((phase, fault));
+        }
+        assert!(warnings.next().is_none() && !line.contains("private detail"));
+        check_takeover(&metadata, id, held.lease.expires_at_ms).await;
+    }
+    assert!(silent.is_empty(), "{silent:?}");
+}
+
 #[tokio::test]
 async fn three_replicas_fire_once_per_minute_then_take_over_and_catch_up() {
     let (table, store, _, _, _, _) = setup().await;
