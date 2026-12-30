@@ -560,6 +560,14 @@ async fn zero_copy_cow_sql_branching_time_travel_pg_catalog_and_rds_iam_roles() 
     for (sql, want) in [
         ("SELECT 1", "GamjaRdbPlan:"),
         ("SELECT name FROM items WHERE id = 1", "PkPoint on items"),
+        (
+            "UPDATE items SET name = 'nope' WHERE id = 1",
+            "Update via PkPoint on items",
+        ),
+        (
+            "DELETE FROM items WHERE id > 1",
+            "Delete via PkRange on items",
+        ),
         ("WITH q AS (SELECT 1 AS n) SELECT n FROM q", "GamjaRdbPlan:"),
         ("SELECT relname FROM pg_catalog.pg_class", "GamjaRdbPlan:"),
         ("SELECT relname FROM pg_class", "GamjaRdbPlan:"),

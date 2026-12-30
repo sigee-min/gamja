@@ -10,7 +10,7 @@ use crate::{
         RdbEngine,
         pg_catalog::{VirtualTableData, scan_virtual_table},
         plan::{
-            PlanExecSpec, PlanRequest, StreamCapConfig, expr_is_side_effect_free,
+            PlanExecSpec, PlanRequest, PlanSource, StreamCapConfig, expr_is_side_effect_free,
             order_by_matches_pk, plan_table_access,
         },
         table_eval_columns,
@@ -47,13 +47,12 @@ pub(crate) fn relation_schema(rel: &ResolvedRelation, alias: &str) -> Option<Rel
 
 #[derive(Default)]
 pub(super) struct TableScanOpts<'a> {
-    pub(super) plan_selection: Option<&'a Expr>,
+    pub(super) source: PlanSource<'a>,
     pub(super) inline_filter: Option<&'a Expr>,
     pub(super) can_pushdown_order_limit: bool,
     pub(super) sql_offset: usize,
     pub(super) sql_limit: Option<usize>,
     pub(super) result_cap: Option<RdbResultCap>,
-    pub(super) allow_vector_topk: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,24 +186,13 @@ impl RdbEngine {
             tbl: &tbl,
             alias: Some(alias),
             indexes: &indexes,
-            selection: opts.plan_selection,
-            projection: &sctx.stmt.projection,
-            order_by: &sctx.stmt.order_by,
-            limit: sctx.stmt.limit.as_ref(),
-            offset: sctx.stmt.offset.as_ref(),
-            allow_vector_topk: opts.allow_vector_topk,
+            source: opts.source,
             session: sctx.session,
             params: sctx.params,
             region: &self.config.region,
         })?;
-        let pk_order_matched = !sctx.stmt.order_by.is_empty()
-            && order_by_matches_pk(
-                &sctx.stmt.order_by,
-                &sctx.stmt.projection,
-                &tbl,
-                Some(alias),
-            )
-            && plan.scans_in_pk_order();
+        let pk_order_matched =
+            order_by_matches_pk(sctx.stmt, &tbl, Some(alias)) && plan.scans_in_pk_order();
         let pushdown_order_limit =
             opts.can_pushdown_order_limit && (sctx.stmt.order_by.is_empty() || pk_order_matched);
         let streamable_cap = opts.result_cap.filter(|cap| {

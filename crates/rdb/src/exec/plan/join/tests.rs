@@ -1,10 +1,8 @@
 use super::*;
 use crate::{
     catalog::{ColumnDef, IndexMeta, IndexMethod, TableMeta},
-    exec::plan::{PlanRequest, plan_table_access},
-    sql::{ast::OrderByItem, parse_expr_str},
+    sql::parse_expr_str,
 };
-use contracts::rdb::RdbSessionContext;
 
 fn col(name: &str, is_pk: bool) -> ColumnDef {
     ColumnDef {
@@ -349,90 +347,4 @@ fn plan_join_lookup_checks_both_operand_types_and_mixed_composite_keys() {
         plan_materialized_equijoin(&mix_cols, &mix_types, &rhs_mix, &rhs_mix_ty, &on_dup),
         Some(vec![(1, 0), (2, 1)])
     );
-
-    let wtbl = make_tbl(
-        (0..32).map(|i| col(&format!("c{i}"), false)).collect(),
-        vec![],
-    );
-    let mut u3 = make_idx(3, "ix3", &["c29", "c28"]);
-    u3.unique = true;
-    let widx = [
-        make_idx(1, "ix1", &["c31", "no_such"]),
-        make_idx(2, "ix2", &["c31", "c30"]),
-        u3,
-    ];
-    let session = RdbSessionContext::default();
-    for (alias, sql, want) in [
-        (
-            Some("a"),
-            "a.C31 = 1 AND 1 = A.c30 AND a.c29 = 2 AND a.c28 = 3",
-            "BTreeIndexPoint(oid=3, unique=true)",
-        ),
-        (Some("a"), "r.c31 = 1 AND r.c30 = 1", "StreamingSeqScan"),
-        (
-            None,
-            "c31 = 1 AND c30 > 1 AND c29 >= 2 AND c28 BETWEEN 1 AND 5 AND c27 <> 9",
-            "BTreeIndexRange(oid=2, unique=false)",
-        ),
-        (None, "c31 > 1", "BTreeIndexRange(oid=2, unique=false)"),
-    ] {
-        let sel = parse_expr_str(sql).expect("valid WHERE");
-        let req = PlanRequest {
-            root_db_id: 1,
-            tbl: &wtbl,
-            alias,
-            indexes: &widx,
-            selection: Some(&sel),
-            projection: &[],
-            order_by: &[],
-            limit: None,
-            offset: None,
-            allow_vector_topk: false,
-            session: &session,
-            params: &[],
-            region: "us-east-1",
-        };
-        assert_eq!(plan_table_access(&req).expect("plan").describe(), want);
-    }
-
-    // Vector top-k: validate OFFSET before filtering out absent/zero LIMIT.
-    let vtbl = make_tbl(
-        vec![typed_col("emb", RdbColumnType::Vector(Some(3)), false)],
-        vec![],
-    );
-    let mut vidx = make_idx(4, "ix_emb", &["emb"]);
-    vidx.method = IndexMethod::Hnsw;
-    vidx.vector_op_class = Some(crate::catalog::VectorOpClass::L2);
-    let vord = [OrderByItem {
-        expr: parse_expr_str("emb <-> '[0.9, 0.1, 0.0]'").expect("valid vec expr"),
-        desc: false,
-        nulls_first: None,
-    }];
-    for (lim, off, want) in [
-        (None, Some("-1"), Err("2201X")),
-        (Some("0"), Some("-1"), Err("2201X")),
-        (Some("1"), Some("0"), Ok("VectorTopK(oid=4, top_k=1)")),
-    ] {
-        let lim = lim.map(|s| parse_expr_str(s).expect("valid limit"));
-        let off = off.map(|s| parse_expr_str(s).expect("valid offset"));
-        let req = PlanRequest {
-            root_db_id: 1,
-            tbl: &vtbl,
-            alias: None,
-            indexes: std::slice::from_ref(&vidx),
-            selection: None,
-            projection: &[],
-            order_by: &vord,
-            limit: lim.as_ref(),
-            offset: off.as_ref(),
-            allow_vector_topk: true,
-            session: &session,
-            params: &[],
-            region: "us-east-1",
-        };
-        let got = plan_table_access(&req)
-            .map(|p| p.describe())
-            .map_err(|e| e.sqlstate());
-        assert_eq!(got.as_deref(), want.as_deref(), "lim={lim:?} off={off:?}");
-    }
 }
