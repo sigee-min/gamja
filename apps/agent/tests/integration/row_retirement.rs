@@ -435,8 +435,17 @@ fn bodies_survive_takeover_collection_and_replacement() -> Result<()> {
 fn a_new_primary_returns_dropped_rows_and_keeps_shared_ones() -> Result<()> {
     use contracts::{
         agent::{AgentAdmin, SealSegmentRequest},
+        containers::Directory,
+        ops::{StorageProfile, StorageProtectionPolicy, StorageTier},
         rdb::{RdbPort, RdbSessionContext, RdbValue},
+        slab::{
+            ContentId, SlabId, SlabRef,
+            forward::{PREFIX, Piece, Plan, Write, encode_row, row_key},
+            publication::decide_moves,
+        },
+        table::PlatformTableClient,
     };
+    use model::{DatasetId, ObjectCondition};
     let mut pair = K4ReplicatedAgentPair::start("drop-slots", 85)?;
     let pki = replicated_pair::test_pki();
     let tokio = tokio::runtime::Builder::new_current_thread()
@@ -511,11 +520,97 @@ fn a_new_primary_returns_dropped_rows_and_keeps_shared_ones() -> Result<()> {
     };
     // One body the first dropped table also holds.
     keep(&pair, "kept", 0);
+    // On every shard one object to keep and one to drop, in a bound slab; and
+    // a bound slab with nothing but objects to drop.
+    let bound = StorageProfile {
+        profile_id: "two-nodes".into(),
+        revision: 7,
+        disk_class: "nvme".into(),
+        required_tags: Default::default(),
+        strict_tier: true,
+        tier_role: StorageTier::Hybrid,
+        protection: StorageProtectionPolicy::Replicated {
+            factor: 2,
+            write_quorum: 2,
+        },
+        rf1_risk_ack: None,
+        min_distinct_nodes: Some(2),
+        updated_at_ms: 0,
+    };
+    let slab = pair.primary().slab_fabric().active_slab_id();
+    // The disks these conditions name are known once a member lists them.
+    let tag = |pair: &K4ReplicatedAgentPair| -> Result<()> {
+        for node in [pair.primary(), pair.follower()] {
+            let mut targets = node.slab_fabric().targets_snapshot();
+            for target in &mut targets {
+                target.labels = [("disk_class".into(), "nvme".into())].into();
+                target.backing_devices = vec![target.node.clone()];
+            }
+            node.slab_fabric().update_targets(targets, None)?;
+        }
+        Ok(())
+    };
+    tag(&pair)?;
+    let object = |shard: u8, tag: u8| body(100 + 10 * shard + tag).repeat(1 + usize::from(tag));
+    let addr = pair.primary().rpc_addr();
+    let (catalog, tables) = (pki.catalog(addr)?, pki.platform_table(addr)?);
+    let tables = PlatformTableClient::from_unified(std::sync::Arc::new(tables));
+    let mut buckets = [None; 4];
+    for i in 0..48 {
+        let request = crate::outbox_fixture::create_bucket_req(&format!("bound-{i}"));
+        let made = catalog.create(replicated_pair::reserved(&tables, request)?)?;
+        let ds = DatasetId(made.dataset);
+        let router = pair.primary().microstore_router();
+        buckets[router.shard_for_dataset(ds).shard_id as usize] = Some(ds);
+        if !buckets.contains(&None) {
+            break;
+        }
+    }
+    let buckets = buckets.map(Option::unwrap);
+    let objects = |pair: &K4ReplicatedAgentPair, shard: u8| {
+        let shard = usize::from(shard);
+        let router = pair.primary().microstore_router();
+        (buckets[shard], router.shards()[shard].user_objects())
+    };
+    let write = |names: &[u8]| -> Result<()> {
+        let scope = pair
+            .primary()
+            .slab_fabric()
+            .prepare_profile_write_scope(&bound)?;
+        replication::slab::with_profile_write_scope(scope, || {
+            for shard in 0..4 {
+                for &name in names {
+                    let bytes = object(shard, name).into_bytes();
+                    let key = name.to_string();
+                    let any = ObjectCondition::Any;
+                    let (ds, objects) = objects(&pair, shard);
+                    objects.put_object_bytes(ds, &key, &bytes, any, b"")?;
+                }
+            }
+            Ok(())
+        })
+    };
+    write(&[0, 2])?;
+    write(&[1])?;
+    let bound_slabs = |pair: &K4ReplicatedAgentPair| -> Vec<_> {
+        let fabric = pair.primary().slab_fabric();
+        let dir = fabric.directory();
+        let mut slabs = dir.list_slab_ids(None, dir.slab_count());
+        slabs.retain(|&slab| fabric.slab_storage_profile(slab).is_some());
+        slabs
+    };
+    let written = bound_slabs(&pair);
+    assert_eq!(written.len(), 2);
+    for shard in 0..4 {
+        for name in ["1", "2"] {
+            let (ds, objects) = objects(&pair, shard);
+            objects.delete_object(ds, name, ObjectCondition::Any)?;
+        }
+    }
     let seal = |pair: &K4ReplicatedAgentPair| {
         pki.admin(pair.primary().rpc_addr())?
             .seal_segment(SealSegmentRequest { dry_run: false })
     };
-    let slab = pair.primary().slab_fabric().active_slab_id();
     seal(&pair)?;
     for db in &dbs {
         sql(&pair, db, "DROP TABLE docs");
@@ -526,9 +621,7 @@ fn a_new_primary_returns_dropped_rows_and_keeps_shared_ones() -> Result<()> {
             shards.iter().map(|shard| shard.size_bytes).sum::<u64>()
         })
     };
-    let collect = |pair: &K4ReplicatedAgentPair| -> Result<()> {
-        let admin = pki.admin(pair.primary().rpc_addr())?;
-        admin.trigger_online_gc(Default::default())?;
+    let level = |pair: &K4ReplicatedAgentPair| -> Result<()> {
         let follower = pair.follower().microstore_router();
         for (lane, shard) in pair
             .primary()
@@ -550,50 +643,96 @@ fn a_new_primary_returns_dropped_rows_and_keeps_shared_ones() -> Result<()> {
         }
         Ok(())
     };
-    let usage = |pair: &K4ReplicatedAgentPair| {
-        let fabric = pair.primary().slab_fabric();
-        fabric.cas_index().slab_usage(slab)
+    let collect = |pair: &K4ReplicatedAgentPair| -> Result<()> {
+        level(pair)?;
+        // Object manifests are each member's own; the primary decides what moves.
+        for node in [pair.follower(), pair.primary()] {
+            let admin = pki.admin(node.rpc_addr())?;
+            admin.trigger_online_gc(Default::default())?;
+        }
+        level(pair)
+    };
+    // Bytes of one slab on either disk.
+    let of = |pair: &K4ReplicatedAgentPair, slab: SlabRef| {
+        [pair.primary(), pair.follower()].map(|node| {
+            let shards = node.slab_fabric().transport().list_local_shards().unwrap();
+            let shards = shards.iter().filter(|shard| shard.slab_id == slab);
+            shards.map(|shard| shard.size_bytes).sum::<u64>()
+        })
+    };
+    let read = |pair: &K4ReplicatedAgentPair| {
+        let read = sql(pair, &dbs[0], "SELECT body FROM kept");
+        assert!(matches!(&read.rows[0].values[0], RdbValue::Text(text) if *text == body(0)));
+        for shard in 0..4 {
+            let mut got = Vec::new();
+            let (ds, objects) = objects(pair, shard);
+            let info = objects.head_object(ds, "0").unwrap();
+            objects.get_range(&info, 0, info.size, &mut got).unwrap();
+            assert_eq!(got, object(shard, 0).into_bytes());
+        }
     };
     let held = disks(&pair);
     pair.restart(true)?;
+    let stays = [slab, written[0]].map(|slab| (slab, of(&pair, slab)));
+    assert!(
+        stays.iter().all(|(_, bytes)| !bytes.contains(&0)),
+        "{stays:?} of {written:?}, before {held:?}"
+    );
 
-    // A frame the new primary cannot read hides what its disk holds.
+    // A frame the new primary cannot read hides what its disk holds, and no
+    // disk it knows meets the conditions of the bound slab.
     let transport = pair.primary().slab_fabric().transport().clone();
     let local = transport.list_local_shards()?;
     let local = local.iter().find(|shard| shard.slab_id == slab).unwrap();
     let described = transport.describe_slab(local.replica, slab)?.unwrap();
     let stripes = described.stripes;
-    let payload: u64 = stripes
-        .iter()
-        .map(|stripe| u64::from(stripe.frame.header.payload_bytes))
-        .sum();
     let last = &stripes[stripes.len() - 2];
     let frame = last.disk_offset + u64::from(last.frame.header.shard_bytes) + 4;
-    let index = local.shard_index;
-    let intact = transport.read_range(local.replica, slab, index, frame, 1)?;
-    transport.repair_range(local.replica, slab, index, frame, &[!intact[0]])?;
+    let index_of = local.shard_index;
+    let intact = transport.read_range(local.replica, slab, index_of, frame, 1)?;
+    transport.repair_range(local.replica, slab, index_of, frame, &[!intact[0]])?;
     collect(&pair)?;
-    assert_eq!(disks(&pair), held);
-    assert_eq!(usage(&pair).map(|(total, _)| total), Some(0));
-    transport.repair_range(local.replica, slab, index, frame, &intact)?;
+    for (slab, bytes) in stays {
+        assert_eq!(of(&pair, slab), bytes);
+    }
+    // The other member may still count what a lane it follows has not released.
+    assert_eq!(of(&pair, written[1])[0], 0);
+    let index = |pair: &K4ReplicatedAgentPair| {
+        let cas = pair.primary().slab_fabric().cas_index();
+        (cas.total_bytes(), cas.live_bytes())
+    };
+    assert_eq!(index(&pair).0, None);
+    read(&pair);
+    transport.repair_range(local.replica, slab, index_of, frame, &intact)?;
     drop(transport);
+
+    // With both removed only what is referred to is left, each kind in its own slab.
+    tag(&pair)?;
     collect(&pair)?;
-    let (total, live) = usage(&pair).unwrap();
-    assert!(
-        total == payload && live > 0 && live < total / 2,
-        "size {total} of {payload}, {live} referred, {:?} bytes on the disks",
-        disks(&pair)
-    );
+    for slab in [slab, written[0], written[1]] {
+        assert_eq!(of(&pair, slab), [0; 2]);
+    }
+    let moved = bound_slabs(&pair);
+    let profile = pair.primary().slab_fabric().slab_storage_profile(moved[0]);
+    assert_eq!((moved.len(), profile.as_ref()), (1, Some(&bound)));
+    let (total, live) = index(&pair);
+    assert!(total == Some(live) && live > 0, "{total:?} of {live}");
+    read(&pair);
+    let left = disks(&pair);
     pair.restart(false)?;
     collect(&pair)?;
-    assert_eq!(usage(&pair), Some((payload, live)));
-    let read = sql(&pair, &dbs[0], "SELECT body FROM kept");
-    assert!(matches!(&read.rows[0].values[0], RdbValue::Text(text) if *text == body(0)));
+    assert_eq!((index(&pair), disks(&pair)), ((total, live), left));
+    assert_eq!(bound_slabs(&pair), moved);
+    read(&pair);
 
     // The newcomer's own rows are foreign to the one that takes over from it.
     keep(&pair, "later", 200);
     seal(&pair)?;
     sql(&pair, &dbs[0], "DROP TABLE kept");
+    for shard in 0..4 {
+        let (ds, objects) = objects(&pair, shard);
+        objects.delete_object(ds, "0", ObjectCondition::Any)?;
+    }
     collect(&pair)?;
     pair.restart(true)?;
     sql(&pair, &dbs[0], "DROP TABLE later");
@@ -607,9 +746,48 @@ fn a_new_primary_returns_dropped_rows_and_keeps_shared_ones() -> Result<()> {
             let cas = node.slab_fabric();
             assert_eq!(
                 (cas.cas_index().total_bytes(), cas.cas_index().live_bytes()),
-                (0, 0)
+                (Some(0), 0)
             );
         }
+    }
+
+    // A move wider than one decision reaches both members whole.
+    let leader = std::sync::Arc::clone(&pair.primary().microstore_router().shards()[0]);
+    let durability = leader.kv_durability();
+    let fabric = pair.primary().slab_fabric();
+    let [source, to] = [1000, 1001].map(|n| fabric.slab_ref(SlabId(n)));
+    let moves: Vec<_> = (0..300u32)
+        .map(|at| {
+            let content = ContentId::from_bytes(&at.to_be_bytes());
+            let from = at;
+            Write {
+                key: row_key((source, at)),
+                before: None,
+                after: Some(encode_row(&[Piece {
+                    content,
+                    from,
+                    to,
+                    at,
+                }])),
+            }
+        })
+        .collect();
+    let plan = Plan {
+        epoch: durability.acquisition_epoch()?,
+        configuration: None,
+    };
+    decide_moves(
+        durability.as_ref(),
+        &*leader.runtime().pool().raw_store(),
+        0,
+        &plan,
+        &moves,
+    )?;
+    level(&pair)?;
+    for node in [pair.primary(), pair.follower()] {
+        let snap = node.microstore_router().shards()[0].snapshot()?;
+        let held = snap.scan_prefix_iter(PREFIX, volume::tree::MAX_SCAN);
+        assert_eq!(held.count(), moves.len());
     }
     pair.shutdown()
 }

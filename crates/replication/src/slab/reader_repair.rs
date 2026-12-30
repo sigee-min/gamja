@@ -311,17 +311,22 @@ impl Reader {
                 Error::NotFound
             }
         };
-        let Some(written) = payloads.first().map(|(_, p)| p.location.clone()) else {
+        let Some((written, binding)) = payloads
+            .first()
+            .map(|(_, p)| (p.location.clone(), Arc::new(p.binding.clone())))
+        else {
             return Err(absent());
         };
         let total = written.shards.len();
         let fits = |p: &SlabDescribePayload| {
             let mut stripes = p.stripes.iter();
             p.location.slab_id == slab_id
+                && p.binding == *binding
                 && p.location.shards.len() == total
                 && stripes.all(|s| s.frame.shard_digests.len() == total)
         };
-        if !payloads.iter().all(|(_, p)| fits(p)) {
+        let known = self.directory.binding(slab_id);
+        if known.is_some_and(|known| known != binding) || !payloads.iter().all(|(_, p)| fits(p)) {
             return Err(Error::conflict("holders disagree on the slab"));
         }
 
@@ -355,6 +360,7 @@ impl Reader {
                     .or_insert_with(|| StripeRecord {
                         header: s.frame.header,
                         location: Arc::clone(&location),
+                        binding: Arc::clone(&binding),
                         shard_disk_offsets: vec![None; total],
                         shard_digests: digests().collect(),
                     });

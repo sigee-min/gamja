@@ -1,6 +1,7 @@
 //! Stage a logical batch without taking durable references. Write pins keep
 //! every hit and newly packed stripe alive until journal projection finishes.
 use super::*;
+use crate::slab::cas::place;
 
 impl SlabFabric {
     pub(in crate::slab) fn stage_acquisition<T>(
@@ -36,11 +37,11 @@ impl SlabFabric {
             let idx = items.len();
             seen.insert(cid, idx);
             order.push(OrderSlot::Unique(idx));
-            let hit = self.cas.lookup_live_ptr(cid);
+            let hit = self.dedup_candidate(cid);
             let sketch = if let Some(ptr) = hit {
                 self.writable(ptr.slab_id)?;
                 pins.pin(ptr.slab_id)?;
-                if self.cas.lookup_live_ptr(cid) != hit {
+                if !self.cas.is_live_at(place(&ptr)) {
                     return Err(Error::Conflict("dedup candidate moved".into()));
                 }
                 Sketch::ZERO
@@ -64,8 +65,8 @@ impl SlabFabric {
                 self.stage_batch_misses(&items, &misses, limit, (&mut resolved, &mut pins), false)?;
             let ready =
                 self.append_staged_stripes(staged.stripes, self.cas.epoch(), limit, &mut pins)?;
-            for (_, extents, meta) in &ready {
-                for (&ptr, &(idx, _)) in extents.iter().zip(meta) {
+            for staged in &ready {
+                for (&ptr, &(idx, _)) in staged.extents.iter().zip(&staged.meta) {
                     resolved[idx as usize] = Some(ptr);
                 }
             }
@@ -75,19 +76,18 @@ impl SlabFabric {
                 || {
                     Ok((
                         (),
-                        ready.iter().map(|(r, _, _)| Arc::clone(r)).collect(),
-                        vec![],
+                        ready.iter().map(|s| Arc::clone(&s.record)).collect(),
                         vec![],
                     ))
                 },
                 |()| {
-                    for (record, _, _) in &ready {
-                        self.directory.enter(Arc::clone(record), &self.cas);
+                    for staged in &ready {
+                        self.directory.enter(Arc::clone(&staged.record), &self.cas);
                     }
                     Ok(())
                 },
             ) {
-                self.record_abandoned_records(ready.iter().map(|(r, _, _)| r.as_ref()));
+                self.record_abandoned_records(ready.iter().map(|s| s.record.as_ref()));
                 return Err(err);
             }
         }

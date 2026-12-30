@@ -1121,6 +1121,9 @@ impl SlabRpcHandler for Latch {
     fn describe_slab(&self, _: ReplicaId, _: SlabRef) -> Result<Vec<u8>> {
         self.hold()
     }
+    fn list_slabs(&self, _: ReplicaId, _: SlabRef) -> Result<Vec<SlabRef>> {
+        self.hold()
+    }
 }
 
 impl QuorumReplica for Latch {

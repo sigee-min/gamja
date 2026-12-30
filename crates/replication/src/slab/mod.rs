@@ -49,7 +49,7 @@ pub use codec::{
     global_codec_pool, is_all_zero, should_try_compress,
 };
 pub use format::{
-    ErasureProfile, SLAB_SHARD_ALIGN_BYTES, SLAB_STRIPE_ALIGN_BYTES, SegmentHeader,
+    ErasureProfile, SLAB_SHARD_ALIGN_BYTES, SLAB_STRIPE_ALIGN_BYTES, SegmentHeader, SlabBinding,
     SlabDescribePayload, SlabShardStripeFrame, SlabShardStripeLocation, StripeHeader,
 };
 pub use healer_ops::{ProbedStripe, ReconstructedStripe, ShardProbeState};

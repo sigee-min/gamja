@@ -2,14 +2,17 @@
 
 use super::{ClientConfig, Connection, impl_peer_client};
 pub use contracts::slab::SlabAppendItem;
-use contracts::{replication::ReplicaId, slab::SlabRef};
+use contracts::{
+    replication::ReplicaId,
+    slab::{MAX_SEGMENT_HEADER_BYTES, SLAB_LIST_PAGE, SlabRef},
+};
 use model::{
     Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian},
 };
 
 use crate::wire::{
-    MAX_MESSAGE as MAX_BATCH_RPC_BYTES, MAX_SLAB_HEADER_BYTES as MAX_HEADER_BYTES,
+    MAX_MESSAGE as MAX_BATCH_RPC_BYTES, MAX_SLAB_STRIPE_HEADER_BYTES as MAX_STRIPE_HEADER_BYTES,
     MAX_SLAB_INLINE_STRIPE_BYTES as MAX_INLINE_STRIPE_BYTES,
 };
 
@@ -18,6 +21,7 @@ pub(crate) const PATH_SLAB_APPEND_BATCH: &str = "/v1/slab/append_batch";
 pub(crate) const PATH_SLAB_READ_RANGE: &str = "/v1/slab/read_range";
 pub(crate) const PATH_SLAB_REPAIR_RANGE: &str = "/v1/slab/repair_range";
 pub(crate) const PATH_SLAB_DESCRIBE_SLAB: &str = "/v1/slab/describe_slab";
+pub(crate) const PATH_SLAB_LIST_SLABS: &str = "/v1/slab/list_slabs";
 const MAX_DESCRIBE_REPLY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Keep-alive RPC client targeting a single owning shard peer for `1-hop` slab operations.
@@ -67,11 +71,11 @@ impl SlabClient {
             return Ok(Vec::new());
         }
         for item in items {
-            if item.segment_header.len() > MAX_HEADER_BYTES
-                || item.stripe_header.len() > MAX_HEADER_BYTES
+            if item.segment_header.len() > MAX_SEGMENT_HEADER_BYTES
+                || item.stripe_header.len() > MAX_STRIPE_HEADER_BYTES
             {
                 return Err(Error::InvalidArgument(
-                    "slab segment/stripe header exceeds 4 KiB RPC bound".into(),
+                    "slab segment/stripe header exceeds its RPC bound".into(),
                 ));
             }
             if item.data.len() > MAX_INLINE_STRIPE_BYTES {
@@ -191,6 +195,22 @@ impl SlabClient {
             MAX_DESCRIBE_REPLY_BYTES,
         )
     }
+
+    /// One page of the slabs `replica` holds, above `after`.
+    pub fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {
+        let w = slab_prefix(48, replica, after, None);
+        let page = self.connection.raw_binary(
+            PATH_SLAB_LIST_SLABS,
+            w.into_bytes(),
+            SLAB_LIST_PAGE * SlabRef::BYTES,
+        )?;
+        let mut r = BinaryReader::new(&page, "slab_list_reply");
+        let mut slabs = Vec::with_capacity(page.len() / SlabRef::BYTES);
+        while !r.is_empty() {
+            slabs.push(SlabRef::read(&mut r)?);
+        }
+        Ok(slabs)
+    }
 }
 
 fn slab_prefix(
@@ -214,13 +234,13 @@ fn encode_append_item(w: &mut BinaryWriter, item: &SlabAppendItem<'_>) -> Result
     w.write_u8(item.shard_index);
     w.write_bytes_u16(
         item.segment_header,
-        MAX_HEADER_BYTES,
+        MAX_SEGMENT_HEADER_BYTES,
         "slab_segment_header",
         Endian::Big,
     )?;
     w.write_bytes_u16(
         item.stripe_header,
-        MAX_HEADER_BYTES,
+        MAX_STRIPE_HEADER_BYTES,
         "slab_stripe_header",
         Endian::Big,
     )?;

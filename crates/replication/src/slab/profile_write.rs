@@ -8,14 +8,15 @@
 //! All object writes route through [`with_profile_write_scope`] so `NativeBlob` writes each
 //! object version physically ONCE directly into the profile-selected slab, returning normal
 //! [`ExtentPtr`]s that `ObjectService::open_read` / `get_range`, snapshots, branches, overwrites,
-//! deletes, and GC reference-count and reclaim through the single canonical storage path.
+//! deletes, and GC reference-count and reclaim through the single canonical storage path. The
+//! packer of a scope opens its slabs bound to the profile; every holder keeps that binding.
 
 use super::{
     codec::is_all_zero,
+    format::SlabBinding,
     packer::{StagedChunk, StripePacker},
     store::SlabFabric,
-    topology::{PlacementPlan, plan_placement_for_storage_profile},
-    writer::{StripeRecord, write_packed_stripe_inner},
+    topology::PlacementPlan,
 };
 use contracts::{
     ops::StorageProfile,
@@ -29,8 +30,6 @@ use std::{
 };
 
 struct ProfileWriteState {
-    slab_id: SlabRef,
-    plan: Arc<PlacementPlan>,
     packer: StripePacker,
     written_placements: Vec<(SlabRef, Arc<PlacementPlan>)>,
     fail_after_verify: bool,
@@ -41,6 +40,7 @@ struct ProfileWriteState {
 #[derive(Clone)]
 pub struct ProfileWriteScope {
     profile: StorageProfile,
+    initial: (SlabRef, Arc<PlacementPlan>),
     verify_after_write: bool,
     state: Arc<Mutex<ProfileWriteState>>,
 }
@@ -53,22 +53,12 @@ impl ProfileWriteScope {
 
     /// Pre-allocated initial [`SlabRef`] verified against live cluster inventory.
     pub fn initial_slab_id(&self) -> SlabRef {
-        self.state.lock().slab_id
+        self.initial.0
     }
 
     /// Verified [`PlacementPlan`] for the initial slab segment.
     pub fn initial_plan(&self) -> Arc<PlacementPlan> {
-        Arc::clone(&self.state.lock().plan)
-    }
-
-    /// Every [`SlabRef`] that actually received a committed stripe during this scope.
-    pub fn written_slab_ids(&self) -> Vec<SlabRef> {
-        self.state
-            .lock()
-            .written_placements
-            .iter()
-            .map(|(sid, _)| *sid)
-            .collect()
+        Arc::clone(&self.initial.1)
     }
 
     /// Every committed [`SlabRef`] paired with the actual verified [`PlacementPlan`] used to
@@ -136,31 +126,6 @@ pub struct ProfileWriteReceipt {
 }
 
 impl SlabFabric {
-    /// Re-verify live cluster eligibility, distinct hosts, and capacity for `storage_profile`
-    /// through the single canonical placement path (`plan_placement_for_storage_profile`).
-    pub fn plan_for_storage_profile(
-        &self,
-        slab_id: SlabRef,
-        storage_profile: &StorageProfile,
-    ) -> Result<Arc<PlacementPlan>> {
-        let admission = self.admitted_placement()?;
-        let cfg = self.config.read();
-        let (targets, map) = super::store::placement_view(
-            &admission.excluded,
-            &cfg.targets,
-            cfg.cluster_map.as_ref(),
-        )?;
-        let plan = plan_placement_for_storage_profile(
-            slab_id,
-            &targets,
-            map.as_deref(),
-            cfg.primary_hint,
-            cfg.fault_tolerance,
-            storage_profile,
-        )?;
-        Ok(Arc::new(plan))
-    }
-
     /// Pre-allocate a fresh [`SlabRef`] and fail-closed verify live placement for
     /// `storage_profile` before entering `ObjectService` streaming writes.
     pub fn prepare_profile_write_scope(
@@ -172,14 +137,15 @@ impl SlabFabric {
         let slab_id = self.slab_ref(SlabId(
             (u64::from(self.replica_prefix) << 32) | u64::from(seq),
         ));
-        let plan = self.plan_for_storage_profile(slab_id, storage_profile)?;
-        let packer = StripePacker::with_initial_slab(slab_id, Arc::clone(&self.next_local_seq));
+        let binding = Arc::new(SlabBinding::Profile(storage_profile.clone()));
+        let plan = self.ensure_plan_for_slab(slab_id, &binding)?;
+        let next_seq = Arc::clone(&self.next_local_seq);
+        let packer = StripePacker::with_initial_slab(slab_id, next_seq, binding);
         Ok(ProfileWriteScope {
             profile: storage_profile.clone(),
+            initial: (slab_id, plan),
             verify_after_write: false,
             state: Arc::new(Mutex::new(ProfileWriteState {
-                slab_id,
-                plan,
                 packer,
                 written_placements: Vec::new(),
                 fail_after_verify: false,
@@ -187,222 +153,102 @@ impl SlabFabric {
         })
     }
 
-    /// Write `chunks` exclusively into `scope`'s isolated slab segment(s), bypassing shared
-    /// foreground packing and cross-profile CAS deduplication.
-    ///
-    /// Commits `OP_BIND_SLAB_PROFILE`, `OP_STRIPE`, and `OP_COMMIT_LIVE` atomically to `MetaWal`
-    /// and registers every extent in the profile-isolated slab table so `SlabPort::pin`,
-    /// `SlabPort::release`, snapshots, branches, GC, and compaction honor exact profile isolation
-    /// across restarts.
+    /// Write `chunks` exclusively into `scope`'s own slabs through the one append and
+    /// publication path. No chunk of a bound slab is shared with another write.
     pub(super) fn put_chunks_for_profile(
         &self,
         chunks: &[(&[u8], Sketch)],
         scope: &ProfileWriteScope,
     ) -> Result<Vec<ExtentPtr>> {
-        if chunks.is_empty() {
-            return Ok(Vec::new());
+        let mut resolved: Vec<Option<ExtentPtr>> = Vec::with_capacity(chunks.len());
+        let mut staged = Vec::new();
+        for &(raw, _sketch) in chunks {
+            if raw.is_empty() || raw.len() > MAX_CHUNK_BYTES as usize {
+                return Err(Error::InvalidArgument(
+                    "chunk length must be 1..=MAX_CHUNK_BYTES".into(),
+                ));
+            }
+            if is_all_zero(raw) {
+                self.record_zero_extent();
+                resolved.push(Some(ExtentPtr::zero(raw.len() as u32)));
+                continue;
+            }
+            staged.push(StagedChunk {
+                content_id: ContentId::from_bytes(raw),
+                codec: Codec::Raw,
+                raw_len: raw.len() as u32,
+                stored_len: raw.len() as u32,
+                delta_base: None,
+                stored_bytes: raw.to_vec(),
+                unique_idx: resolved.len() as u32,
+                refs: 1,
+            });
+            resolved.push(None);
         }
-        let profile = &scope.profile;
-        let epoch = self.cas.epoch().max(1);
 
-        let mut order: Vec<Option<ExtentPtr>> = Vec::with_capacity(chunks.len());
-        let mut records: Vec<Arc<StripeRecord>> = Vec::new();
-        let mut stripe_plans: Vec<Arc<PlacementPlan>> = Vec::new();
-        let mut all_extents: Vec<ExtentPtr> = Vec::new();
-
+        let mut committed = Vec::new();
+        if !staged.is_empty() {
+            let epoch = self.cas.epoch();
+            let mut slab_pins = self.cas.slab_write_pins();
+            let stripes =
+                self.pack_chunks(&mut scope.state.lock().packer, staged, &mut slab_pins)?;
+            self.checkpoint_wal_if_needed()?;
+            let limit = self.effective_max_slab_bytes();
+            let ready = self.append_staged_stripes(stripes, epoch, limit, &mut slab_pins)?;
+            let plans: Vec<_> = ready
+                .iter()
+                .map(|staged| Arc::clone(&staged.plan))
+                .collect();
+            self.publish_ready(ready, epoch, &mut resolved, &mut committed)?;
+            let placements = &mut scope.state.lock().written_placements;
+            for plan in plans {
+                let slab = plan.location.slab_id;
+                if !placements.iter().any(|(id, _)| *id == slab) {
+                    placements.push((slab, plan));
+                }
+            }
+        }
+        if scope.verify_after_write
+            && let Err(err) = self.verify_profile_write(&committed, scope)
         {
-            let mut st = scope.state.lock();
-            for (idx, &(raw, _sketch)) in chunks.iter().enumerate() {
-                if raw.is_empty() || raw.len() > MAX_CHUNK_BYTES as usize {
-                    st.packer.discard_pending();
-                    return Err(Error::InvalidArgument(
-                        "chunk length must be 1..=MAX_CHUNK_BYTES".into(),
-                    ));
-                }
-                if is_all_zero(raw) {
-                    self.record_zero_extent();
-                    order.push(Some(ExtentPtr::zero(raw.len() as u32)));
-                    continue;
-                }
-                order.push(None);
-                let active_id = st.packer.active_slab_id();
-                if active_id != st.slab_id {
-                    st.plan = self.plan_for_storage_profile(active_id, profile)?;
-                    st.slab_id = active_id;
-                }
-                let plan = Arc::clone(&st.plan);
-                let staged = StagedChunk {
-                    content_id: ContentId::from_bytes(raw),
-                    codec: Codec::Raw,
-                    raw_len: raw.len() as u32,
-                    stored_len: raw.len() as u32,
-                    delta_base: None,
-                    stored_bytes: raw.to_vec(),
-                    unique_idx: idx as u32,
-                    refs: 1,
-                };
-                if let Some(packed) = st.packer.push_chunk(staged, plan.profile)? {
-                    let stripe_plan = if packed.header.slab_id == st.slab_id {
-                        Arc::clone(&st.plan)
-                    } else {
-                        self.plan_for_storage_profile(packed.header.slab_id, profile)?
-                    };
-                    let (record, stripe_extents, _) =
-                        write_packed_stripe_inner(packed, &stripe_plan, epoch, &self.transport)
-                            .map_err(|f| f.error)?;
-                    all_extents.extend(stripe_extents);
-                    records.push(record);
-                    stripe_plans.push(stripe_plan);
-                }
-            }
-            if st.packer.has_pending() {
-                let active_id = st.packer.active_slab_id();
-                if active_id != st.slab_id {
-                    st.plan = self.plan_for_storage_profile(active_id, profile)?;
-                    st.slab_id = active_id;
-                }
-                let plan = Arc::clone(&st.plan);
-                if let Some(packed) = st.packer.flush_with_profile(plan.profile)? {
-                    let (record, stripe_extents, _) =
-                        write_packed_stripe_inner(packed, &plan, epoch, &self.transport)
-                            .map_err(|f| f.error)?;
-                    all_extents.extend(stripe_extents);
-                    records.push(record);
-                    stripe_plans.push(plan);
-                }
-            }
+            let ptrs: Vec<ExtentPtr> = committed.iter().map(|&(ptr, _)| ptr).collect();
+            let _ = contracts::slab::SlabPort::release_batch(self, &ptrs);
+            return Err(err);
         }
+        let missing = || Error::Corruption("profile write missing committed extent".into());
+        resolved
+            .into_iter()
+            .map(|ptr| ptr.ok_or_else(missing))
+            .collect()
+    }
 
-        if !records.is_empty() {
-            // Group by slab_id (normally exactly one slab per call) so MetaWal emits
-            // OP_BIND_SLAB_PROFILE before the first OP_STRIPE + OP_COMMIT_LIVE of each slab.
-            let committed_entries: Vec<(ExtentPtr, u64)> =
-                all_extents.iter().copied().map(|p| (p, 1u64)).collect();
-            let first_slab = records[0].header.slab_id;
-            let publish = || -> Result<()> {
-                let dir = &self.directory;
-                let cas = &self.cas;
-                for rec in &records {
-                    dir.enter(Arc::clone(rec), cas);
-                }
-                for &(ptr, refs) in &committed_entries {
-                    cas.insert_profile_live(ptr, refs)?;
-                }
-                let mut profiles = self.slab_profiles.lock();
-                let mut plans = self.slab_plans.lock();
-                let mut st = scope.state.lock();
-                for (rec, plan) in records.iter().zip(stripe_plans.iter()) {
-                    let sid = rec.header.slab_id;
-                    profiles.insert(sid, profile.clone());
-                    plans.insert(sid, Arc::clone(plan));
-                    if !st.written_placements.iter().any(|(id, _)| *id == sid) {
-                        st.written_placements.push((sid, Arc::clone(plan)));
-                    }
-                }
-                Ok(())
-            };
-            let _published = self
-                .publication(records.iter().map(|record| &*record.location))
-                .inspect_err(|_| {
-                    self.record_abandoned_records(records.iter().map(Arc::as_ref));
-                })?;
-            if let Some(wal) = &self.wal {
-                // Single-slab fast path (common case); split frames only on 64 MiB rotation.
-                let mut idx = 0usize;
-                while idx < records.len() {
-                    let sid = records[idx].header.slab_id;
-                    let end = records[idx..]
-                        .iter()
-                        .position(|r| r.header.slab_id != sid)
-                        .map_or(records.len(), |off| idx + off);
-                    let rec_slice = records[idx..end].to_vec();
-                    let ext_slice: Vec<(ExtentPtr, u64)> = committed_entries
-                        .iter()
-                        .copied()
-                        .filter(|(p, _)| p.slab_id == sid)
-                        .collect();
-                    let plan_slice = stripe_plans[idx].clone();
-                    let dir = Arc::clone(&self.directory);
-                    let cas = Arc::clone(&self.cas);
-                    wal.apply_committed_stripes_for_profile(
-                        Some((sid, profile)),
-                        || Ok((rec_slice.clone(), rec_slice, ext_slice.clone(), Vec::new())),
-                        |recs| {
-                            for rec in &recs {
-                                dir.enter(Arc::clone(rec), &cas);
-                            }
-                            for &(ptr, refs) in &ext_slice {
-                                cas.insert_profile_live(ptr, refs)?;
-                            }
-                            self.slab_profiles.lock().insert(sid, profile.clone());
-                            self.slab_plans.lock().insert(sid, Arc::clone(&plan_slice));
-                            let mut st = scope.state.lock();
-                            if !st.written_placements.iter().any(|(id, _)| *id == sid) {
-                                st.written_placements.push((sid, plan_slice));
-                            }
-                            Ok(())
-                        },
-                    )?;
-                    idx = end;
-                }
-                let _ = first_slab;
-            } else {
-                publish()?;
+    fn verify_profile_write(
+        &self,
+        committed: &[(ExtentPtr, u64)],
+        scope: &ProfileWriteScope,
+    ) -> Result<()> {
+        for (ptr, _) in committed {
+            let placed = self.directory.locate_arc(ptr.slab_id);
+            if placed.is_none_or(|loc| loc.shards.len() < scope.profile.required_distinct_nodes()) {
+                return Err(Error::Corruption(
+                    "profile write verification failed distinct-node check".into(),
+                ));
             }
-        }
-
-        // Map non-zero slots back to their exact committed ExtentPtrs in caller order.
-        let mut ext_iter = all_extents.iter().copied();
-        let mut out = Vec::with_capacity(order.len());
-        for slot in order {
-            match slot {
-                Some(zero) => out.push(zero),
-                None => {
-                    let ptr = ext_iter.next().ok_or_else(|| {
-                        Error::Corruption("profile write missing committed extent".into())
-                    })?;
-                    out.push(ptr);
-                }
-            }
-        }
-
-        if scope.verify_after_write {
-            for ptr in &all_extents {
-                let plan_opt = self.slab_plans.lock().get(&ptr.slab_id).cloned();
-                let plan_ok = plan_opt
-                    .as_ref()
-                    .is_some_and(|p| p.targets.len() >= profile.required_distinct_nodes());
-                if !plan_ok {
-                    let _ = contracts::slab::SlabPort::release_batch(self, &all_extents);
-                    return Err(Error::Corruption(
-                        "profile write verification failed distinct-node check".into(),
-                    ));
-                }
-                let bytes = match self.get_extent_bypass_cache(ptr) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        let _ = contracts::slab::SlabPort::release_batch(self, &all_extents);
-                        return Err(err);
-                    }
-                };
-                if bytes.len() != ptr.raw_len as usize
-                    || ContentId::from_bytes(&bytes) != ptr.content_id
-                {
-                    let _ = contracts::slab::SlabPort::release_batch(self, &all_extents);
-                    return Err(Error::Corruption(
-                        "profile write readback checksum verification failed".into(),
-                    ));
-                }
-            }
-            if scope.take_fail_after_verify() {
-                let _ = contracts::slab::SlabPort::release_batch(self, &all_extents);
-                return Err(Error::OutcomeUnknown(
-                    "injected interruption after ILM transition verification".into(),
+            let bytes = self.get_extent_bypass_cache(ptr)?;
+            if bytes.len() != ptr.raw_len as usize
+                || ContentId::from_bytes(&bytes) != ptr.content_id
+            {
+                return Err(Error::Corruption(
+                    "profile write readback checksum verification failed".into(),
                 ));
             }
         }
-
-        Ok(out)
+        if scope.take_fail_after_verify() {
+            return Err(Error::OutcomeUnknown(
+                "injected interruption after ILM transition verification".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Physically write `payload` into a fresh dedicated slab segment selected strictly by
@@ -413,8 +259,6 @@ impl SlabFabric {
         storage_profile: &StorageProfile,
     ) -> Result<ProfileWriteReceipt> {
         let scope = self.prepare_profile_write_scope(storage_profile)?;
-        let slab_id = scope.initial_slab_id();
-        let plan = scope.initial_plan();
         let verified_checksum = model::hex::encode(&ChunkId::from_bytes(payload).0);
         let chunk_max = MAX_CHUNK_BYTES as usize;
         let mut extents = Vec::new();
@@ -429,6 +273,8 @@ impl SlabFabric {
                 stored_bytes = stored_bytes.saturating_add(u64::from(ext.stored_len));
             }
         }
+        let written = scope.written_placements().into_iter().next();
+        let (slab_id, plan) = written.unwrap_or_else(|| scope.initial.clone());
         Ok(ProfileWriteReceipt {
             slab_id,
             extents,
@@ -462,8 +308,11 @@ impl SlabFabric {
         Ok(out)
     }
 
-    /// Return the bound [`StorageProfile`] recorded for `slab_id`, if any.
+    /// The [`StorageProfile`] revision `slab_id` was opened for, if any.
     pub fn slab_storage_profile(&self, slab_id: SlabRef) -> Option<StorageProfile> {
-        self.slab_profiles.lock().get(&slab_id).cloned()
+        match &*self.directory.binding(slab_id)? {
+            SlabBinding::General => None,
+            SlabBinding::Profile(profile) => Some(profile.clone()),
+        }
     }
 }

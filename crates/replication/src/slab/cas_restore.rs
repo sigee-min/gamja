@@ -1,7 +1,7 @@
 //! Deterministic CAS checkpoint snapshot and restore with base-edge validation.
 #![forbid(unsafe_code)]
 
-use super::cas::{CasEntry, CasIndex, CasState, entry_shard, slab_shard};
+use super::cas::{CasEntry, CasIndex, CasState, entry_shard, place};
 use contracts::slab::{Codec, ContentId, ExtentPtr, SlabRef};
 use model::{Error, Result};
 use std::{collections::HashMap, sync::atomic::Ordering};
@@ -39,14 +39,6 @@ impl CasIndex {
                 if !u.retired.load(Ordering::Acquire) && u.total_stored_bytes > 0 {
                     slab_totals.push((id, u.total_stored_bytes));
                 }
-                if !u.retired.load(Ordering::Acquire) && u.is_profile_bound.load(Ordering::Acquire)
-                {
-                    for &(ptr, rc) in u.profile_entries.values() {
-                        if rc > 0 {
-                            base_entries.push((ptr, rc));
-                        }
-                    }
-                }
             }
         }
         (slab_totals, base_entries)
@@ -62,7 +54,6 @@ impl CasIndex {
         &self,
         ptr: ExtentPtr,
         rc: u64,
-        profile: bool,
         delta_refs: &mut HashMap<ContentId, u64>,
     ) -> Result<()> {
         ptr.validate()?;
@@ -76,24 +67,11 @@ impl CasIndex {
                 "checkpoint RestoreLive entry has zero refcount".into(),
             ));
         }
-        if profile {
-            if self.lookup_profile_live_ptr(&ptr).is_some() {
-                return Err(Error::Corruption(
-                    "duplicate profile extent in MetaWal checkpoint RestoreLive entries".into(),
-                ));
-            }
-            self.insert_profile_live(ptr, rc)?;
-            return Ok(());
-        }
         // The base is identified by content: relocation moves it without rewriting its deltas.
         if let Some(base) = ptr.delta_base {
             let required = delta_refs.entry(base.content_id).or_insert(0);
             *required = required.saturating_add(1);
-            if !self.entries[entry_shard(base.content_id)]
-                .read()
-                .get(&base.content_id)
-                .is_some_and(|e| e.ptr.raw_len == base.raw_len && e.refcount >= *required)
-            {
+            if !self.covers_edges(&base, *required) {
                 return Err(Error::Corruption(
                     "checkpoint delta extent references missing or under-referenced base".into(),
                 ));
@@ -103,12 +81,7 @@ impl CasIndex {
     }
 
     fn insert_restored_entry(&self, ptr: ExtentPtr, rc: u64, epoch: u64) -> Result<()> {
-        if !ptr.slab_id.is_zero()
-            && self.slabs[slab_shard(ptr.slab_id)]
-                .read()
-                .get(&ptr.slab_id)
-                .is_some_and(|s| s.is_closed())
-        {
+        if self.slab_is_closed(ptr.slab_id) {
             return Err(Error::Corruption(
                 "checkpoint RestoreLive targets a closed or retired slab".into(),
             ));
@@ -116,13 +89,13 @@ impl CasIndex {
 
         let idx = entry_shard(ptr.content_id);
         let mut shard = self.entries[idx].write();
-        if shard.contains_key(&ptr.content_id) {
+        if shard.contains_key(&place(&ptr)) {
             return Err(Error::Corruption(
                 "checkpoint RestoreLive collided with an existing CAS entry".into(),
             ));
         }
         shard.insert(
-            ptr.content_id,
+            place(&ptr),
             CasEntry {
                 ptr,
                 state: CasState::Live,
@@ -132,23 +105,7 @@ impl CasIndex {
         );
         drop(shard);
 
-        if !ptr.slab_id.is_zero() {
-            let mut slabs = self.slabs[slab_shard(ptr.slab_id)].write();
-            let usage = slabs.entry(ptr.slab_id).or_default();
-            let bytes = u64::from(ptr.stored_len);
-            usage.live_stored_bytes.fetch_add(bytes, Ordering::AcqRel);
-            usage.live_extents.fetch_add(rc, Ordering::AcqRel);
-            usage.extents.insert(ptr.content_id, ptr);
-            self.live_stored_bytes.fetch_add(bytes, Ordering::AcqRel);
-        }
+        self.count_extent(ptr, rc);
         Ok(())
-    }
-
-    /// Return current live refcount for `content_id` (primarily for diagnostics and tests).
-    pub fn refcount_of(&self, content_id: ContentId) -> Option<u64> {
-        self.entries[entry_shard(content_id)]
-            .read()
-            .get(&content_id)
-            .map(|e| e.refcount)
     }
 }

@@ -195,6 +195,7 @@ pub(super) fn reconstruct_and_push_slab(
                 first.header.profile,
                 epoch,
                 &new_location,
+                &first.binding,
             )?)
         };
         // What a target already holds of this shard, from an earlier attempt or
@@ -297,6 +298,7 @@ pub(super) fn reconstruct_and_push_slab(
             Arc::new(StripeRecord {
                 header: old_rec.header,
                 location: Arc::clone(&new_location),
+                binding: Arc::clone(&old_rec.binding),
                 shard_disk_offsets: offsets,
                 shard_digests: old_rec.shard_digests.clone(),
             })

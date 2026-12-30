@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::format::{
-    ErasureProfile, SLAB_SHARD_ALIGN_BYTES, SLAB_STRIPE_ALIGN_BYTES, StripeHeader,
+    ErasureProfile, SLAB_SHARD_ALIGN_BYTES, SLAB_STRIPE_ALIGN_BYTES, SlabBinding, StripeHeader,
 };
 use contracts::{
     replication::ReplicaId,
@@ -49,6 +49,7 @@ pub struct PackedStripe {
     pub extents: Vec<ExtentPtr>,
     /// Parallel `(unique_idx, refs)` metadata for `O(1)` batch commit indexing (`C-4`).
     pub meta: Vec<(u32, u32)>,
+    pub binding: Arc<SlabBinding>,
 }
 
 /// Byte-exact log-structured packer packing variable-length chunks back-to-back into dense
@@ -61,10 +62,16 @@ pub struct StripePacker {
     active_logical_offset: u32,
     staging: Vec<u8>,
     staged_chunks: Vec<(u32, u32, ExtentPtr)>,
+    /// What every slab of this packer is opened for.
+    binding: Arc<SlabBinding>,
 }
 
 impl StripePacker {
-    pub(super) fn with_initial_slab(slab_id: SlabRef, next_local_seq: Arc<AtomicU32>) -> Self {
+    pub(super) fn with_initial_slab(
+        slab_id: SlabRef,
+        next_local_seq: Arc<AtomicU32>,
+        binding: Arc<SlabBinding>,
+    ) -> Self {
         Self {
             replica_prefix: (slab_id.slot.0 >> 32) as u32,
             next_local_seq,
@@ -73,6 +80,7 @@ impl StripePacker {
             active_logical_offset: 0,
             staging: Vec::with_capacity(SLAB_STRIPE_ALIGN_BYTES),
             staged_chunks: Vec::new(),
+            binding,
         }
     }
 
@@ -80,6 +88,7 @@ impl StripePacker {
         (store, generation): (StoreId, Generation),
         replica_prefix: u32,
         next_local_seq: Arc<AtomicU32>,
+        binding: Arc<SlabBinding>,
     ) -> Self {
         let first_seq = next_local_seq.fetch_add(1, Ordering::Relaxed).max(1);
         let slot = SlabId(((replica_prefix as u64) << 32) | u64::from(first_seq));
@@ -90,11 +99,16 @@ impl StripePacker {
                 generation,
             },
             next_local_seq,
+            binding,
         )
     }
 
     pub const fn active_slab_id(&self) -> SlabRef {
         self.active_slab_id
+    }
+
+    pub(super) fn binding(&self) -> &Arc<SlabBinding> {
+        &self.binding
     }
 
     pub fn has_pending(&self) -> bool {
@@ -255,6 +269,7 @@ impl StripePacker {
             stripe_bytes,
             extents,
             meta,
+            binding: Arc::clone(&self.binding),
         }))
     }
 }

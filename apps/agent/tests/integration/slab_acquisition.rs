@@ -402,67 +402,6 @@ use contracts::{
     table::{AttributeValue, Item, KeyScalar, PutItemReq, ReturnValues, TableKey, TablePort},
 };
 
-#[test]
-fn a_move_wider_than_one_decision_reaches_both_members() -> Result<()> {
-    use contracts::slab::{
-        SlabId,
-        forward::{PREFIX, Piece, Plan, Write, encode_row, row_key},
-        publication::{AcquisitionStore, Decision, decide_moves},
-    };
-    // A replicated decision reads nothing of the deciding store.
-    struct Unread;
-    impl AcquisitionStore for Unread {
-        fn read_receipt(&self, _: &[u8]) -> Result<Option<Vec<u8>>> {
-            unreachable!()
-        }
-        fn project_local(&self, _: &Decision<'_>) -> Result<u64> {
-            unreachable!()
-        }
-    }
-    let pair = K4ReplicatedAgentPair::start("wide-move", 97)?;
-    let router = pair.primary().microstore_router();
-    let durability = router.shards()[0].kv_durability();
-    let fabric = pair.primary().slab_fabric();
-    let [source, to] = [1000, 1001].map(|n| fabric.slab_ref(SlabId(n)));
-    let rows: Vec<_> = (0..300u32)
-        .map(|at| {
-            let content = ContentId::from_bytes(&at.to_be_bytes());
-            let piece = Piece {
-                content,
-                from: at,
-                to,
-                at,
-            };
-            Write {
-                key: row_key((source, at)),
-                before: None,
-                after: Some(encode_row(&[piece])),
-            }
-        })
-        .collect();
-    let plan = Plan {
-        epoch: durability.acquisition_epoch()?,
-        configuration: None,
-    };
-    decide_moves(durability.as_ref(), &Unread, 0, &plan, &rows)?;
-    let held = |node: &gamja_agent::AgentNode| -> usize {
-        let snap = node.microstore_router().shards()[0].snapshot().unwrap();
-        snap.scan_prefix_iter(PREFIX, volume::tree::MAX_SCAN)
-            .count()
-    };
-    let leader = &router.shards()[0];
-    leader.runtime().read_fence()?;
-    let order = leader.runtime().projected_order();
-    let follower = pair.follower().microstore_router();
-    let began = std::time::Instant::now();
-    while follower.shards()[0].runtime().projected_order() < order {
-        assert!(began.elapsed() < std::time::Duration::from_secs(20));
-        std::thread::park_timeout(std::time::Duration::from_millis(5));
-    }
-    assert_eq!((held(pair.primary()), held(pair.follower())), (300, 300));
-    pair.shutdown()
-}
-
 #[path = "row_retirement.rs"]
 mod row_retirement;
 

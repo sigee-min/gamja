@@ -76,4 +76,8 @@ impl SlabRpcHandler for SlabRpcService {
             None => Ok(Vec::new()),
         }
     }
+
+    fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {
+        self.local.list_slabs(replica, after)
+    }
 }

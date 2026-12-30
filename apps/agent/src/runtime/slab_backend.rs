@@ -121,6 +121,10 @@ impl ShardTransport for LocalSlabBackend {
         self.block.describe_slab(replica, slab_id)
     }
 
+    fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {
+        self.block.list_slabs(replica, after)
+    }
+
     fn is_healthy(&self, replica: ReplicaId) -> bool {
         self.block.is_healthy(replica)
     }
@@ -369,6 +373,15 @@ impl ShardTransport for PeerTransport {
         } else {
             Ok(Some(SlabDescribePayload::decode(&raw)?))
         }
+    }
+
+    fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {
+        if self.local.owns_replica(replica) {
+            return self.local.list_slabs(replica, after);
+        }
+        let addr = self.peer_addr(replica)?;
+        let client = self.pool.slab_client(addr, self.rpc_timeout)?;
+        self.note_peer_result(replica, client.list_slabs(replica, after))
     }
 
     fn is_healthy(&self, replica: ReplicaId) -> bool {

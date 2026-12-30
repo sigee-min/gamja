@@ -1,7 +1,10 @@
 //! Durable identity of a slab allocation. Fragment frames bind the shard index and digest.
 
 use super::SlabId;
-use crate::shared_ids::define_hex_id;
+use crate::{
+    ops::{MAX_PROFILE_REQUIRED_TAGS, MAX_STORAGE_PROFILE_ID_BYTES},
+    shared_ids::define_hex_id,
+};
 use model::{Error, Result, binary::BinaryReader};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -9,6 +12,15 @@ use std::num::NonZeroU64;
 
 /// Maximum shards of one stripe.
 pub const MAX_SHARDS_PER_STRIPE: usize = 32;
+
+/// Slab identities one answer of a holder lists at most.
+pub const SLAB_LIST_PAGE: usize = 1024;
+
+/// The largest segment header: fixed fields, one location of the most shards on the
+/// longest node names, and one binding to the largest valid storage profile.
+pub const MAX_SEGMENT_HEADER_BYTES: usize = 512
+    + (MAX_SHARDS_PER_STRIPE + 1) * (1 + 16 + 2 + 256)
+    + (MAX_PROFILE_REQUIRED_TAGS + 2) * 2 * (2 + MAX_STORAGE_PROFILE_ID_BYTES);
 
 define_hex_id!(
     /// Minted once when a store is formatted and never issued again. A

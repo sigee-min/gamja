@@ -879,9 +879,8 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     }
     assert_eq!(fabric.cas_index().slab_live_extents(gc_old).unwrap_or(0), 0);
 
-    // Non-profile positive control (< 50% live) alongside a live profile-bound slab (< 50% live):
-    // A pass must compact the non-profile slab while keeping the live profile slab EXCLUDED
-    // with its binding, placement, and contents intact.
+    // A general and a bound slab, both < 50% live: one pass moves both, the bound
+    // one only into a slab with its own profile and placement.
     let _ = fabric.seal_active_slab()?;
     let fill_incomp = |seed: u64, len: usize| -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
@@ -924,16 +923,19 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
             })
             .collect()
     };
-    let frag_shards = stripe_shards(&fabric, frag_slab);
     collect()?;
-    assert!(
-        fabric.directory().slab_stripes(pos_slab).is_empty(),
-        "positive control slab must be compacted"
-    );
+    for slab in [pos_slab, frag_slab] {
+        assert!(fabric.directory().slab_stripes(slab).is_empty(), "{slab:?}");
+    }
     assert_eq!(fabric.get(&pos_keep)?.as_ref(), pos_keep_bytes.as_slice());
+    let moved_ptr = fabric.resolve(&kept_ptr);
+    let moved_slab = moved_ptr.slab_id;
+    let frag_shards = stripe_shards(&fabric, moved_slab);
+    let nodes: BTreeSet<_> = frag_shards[0].iter().map(|(_, _, node)| node).collect();
+    assert_eq!((frag_shards.len(), nodes.len()), (1, 3));
+    assert_ne!(fabric.resolve(&pos_keep).slab_id, moved_slab);
     assert!(
-        fabric.slab_storage_profile(frag_slab).as_ref() == Some(&rf3)
-            && stripe_shards(&fabric, frag_slab) == frag_shards
+        fabric.slab_storage_profile(moved_slab).as_ref() == Some(&rf3)
             && fabric.read_verified_profile_bytes(&[kept_ptr], Some(&kept_sum))? == kept_chunk
     );
 
@@ -1020,7 +1022,7 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
                 == "hdd-cold"
     );
 
-    // 4. Reopen with Cold RF1 node removed: MetaWal tags 21/22, compact, legacy extent, HA OK / RF1 fail closed.
+    // 4. Reopen with Cold RF1 node removed: bindings, compact, legacy extent, HA OK / RF1 fail closed.
     drop((gc_engine, obj_router, router, workers, owner, fabric));
     let degraded: Vec<_> = targets
         .iter()
@@ -1056,9 +1058,9 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     )?
     .run_once(Default::default())?;
     assert!(
-        fab2.slab_storage_profile(frag_slab).as_ref() == Some(&rf3)
-            && stripe_shards(&fab2, frag_slab) == frag_shards
-            && fab2.read_verified_profile_bytes(&[kept_ptr], Some(&kept_sum))? == kept_chunk
+        fab2.slab_storage_profile(moved_slab).as_ref() == Some(&rf3)
+            && stripe_shards(&fab2, moved_slab) == frag_shards
+            && fab2.read_verified_profile_bytes(&[moved_ptr], Some(&kept_sum))? == kept_chunk
             && fab2.slab_storage_profile(written_slabs[0]).as_ref() == Some(&rf3)
             && fab2.get(&legacy_ptr)?.as_ref() == vec![0x7Eu8; 16 * 1024].as_slice()
     );
@@ -1467,20 +1469,22 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
     let shared = fabric.put(&noise(13, 64))?;
     twin.pin(&shared)?;
     fabric.release(&dead)?;
-    // Compaction fails after the seal, which still counts and reports no error of its own.
+    // Without room for a move the seal still counts, and the slab stays open to all.
     let counts = || (stats().sealed_segments_total, stats().errors_total);
     let (sealed, errors) = counts();
+    let targets = fabric.targets_snapshot();
     fabric.block_placement();
     assert_eq!(seal(false)?.segments_sealed, 1);
-    assert!(matches!(compact(), Err(Error::Corruption(_))));
+    assert_eq!(compact()?, 0);
     assert_eq!(counts(), (sealed + 1, errors));
-    // The failed pass gave itself up. One whose lane 0 leader moved on cannot.
     let lane = stand_in(1, None);
     fabric.release(&fabric.pin(&shared)?)?;
     drop(lane);
     restore(1);
+    // A pass whose lane 0 leader moved on cannot give itself up.
+    fabric.update_targets(targets, None)?;
     let lane = install(&fabric, 0, moved_on(real[0].clone()));
-    assert!(matches!(compact(), Err(Error::Corruption(_))));
+    assert!(matches!(compact(), Err(Error::Conflict(_))));
     drop(lane);
     // A restarted member, here the promoted one, finds moved bytes by the rows.
     drop((cluster, fabric, twin, orders, real));

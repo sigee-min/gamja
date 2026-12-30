@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    format::{ErasureProfile, SegmentHeader, SlabShardStripeFrame},
+    format::{ErasureProfile, SegmentHeader, SlabBinding, SlabShardStripeFrame},
     store::SlabFabric,
     writer::{StripeRecord, get_lrc_codec, get_rs_codec},
 };
@@ -345,6 +345,7 @@ impl SlabFabric {
         profile: ErasureProfile,
         epoch: u64,
         location: &SlabLoc,
+        binding: &SlabBinding,
     ) -> Result<Vec<u8>> {
         SegmentHeader {
             version: SegmentHeader::VERSION,
@@ -354,6 +355,7 @@ impl SlabFabric {
             epoch,
             created_at_ms: now_ms(),
             location: location.clone(),
+            binding: binding.clone(),
         }
         .encode()
     }

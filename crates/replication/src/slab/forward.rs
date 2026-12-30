@@ -1,6 +1,6 @@
 //! One resolver from a stored pointer to the bytes, fed by the ledger's move
 //! rows, and the one place a decided move is applied to a member.
-use super::store::SlabFabric;
+use super::{cas::place, store::SlabFabric};
 use contracts::{
     replication::ReplicaId,
     slab::{
@@ -208,7 +208,7 @@ impl SlabFabric {
                 {
                     continue;
                 }
-                let mut current = self.cas.refcount_of(ptr.content_id).unwrap_or_default();
+                let mut current = self.cas.refs_at(place(&ptr));
                 if current == 0 {
                     inserts.push(ptr);
                     current = 1;
@@ -217,15 +217,9 @@ impl SlabFabric {
                         wal.apply_pins(&self.cas, &inserts, true)?;
                         inserts.clear();
                     }
-                } else if self.cas.entry_ptr(ptr.content_id).is_none_or(|held| {
-                    (held.slab_id, held.byte_offset) != (ptr.slab_id, ptr.byte_offset)
-                }) {
-                    return Err(Error::conflict(
-                        "different placements for the same acquisition",
-                    ));
                 }
                 if needed > current {
-                    hits.push((0, ptr.content_id, needed - current));
+                    hits.push((0, ptr, needed - current));
                 }
             }
         }
@@ -412,9 +406,7 @@ impl SlabFabric {
             // Against every row just read: a member that projects several
             // moves at once takes an entry to its last place.
             for (slab, from, content) in sources {
-                if let Some(old) = self.cas.entry_ptr(content)
-                    && (old.slab_id, old.byte_offset) == (slab, from)
-                {
+                if let Some(old) = self.cas.entry_at((content, slab, from)) {
                     let mut new = old;
                     (new.slab_id, new.byte_offset) = forwards.follow((slab, from), content);
                     relocations.push((old, new));
@@ -444,7 +436,6 @@ impl SlabFabric {
                 }
             }
             self.slab_plans.lock().remove(&slab);
-            self.slab_profiles.lock().remove(&slab);
         }
         Ok(())
     }
@@ -497,7 +488,7 @@ impl SlabFabric {
             // An abandoned slab holds a reservation, which its retirement resolves.
             let nothing_left = shards.is_empty()
                 && known.is_none()
-                && self.cas.slab_usage(slab).is_none()
+                && self.cas.slab_live_extents(slab).is_none()
                 && !self.abandoned_slabs.lock().contains_key(&slab);
             if nothing_left || !self.cas.claim_retirement(slab) {
                 continue;

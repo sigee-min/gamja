@@ -331,6 +331,7 @@ impl SlabFabric {
                     record.header.profile,
                     self.cas.epoch(),
                     &written,
+                    &record.binding,
                 )?;
                 self.transport
                     .append_stripe(disk, ptr.slab_id, index, &segment, &frame, data)?;

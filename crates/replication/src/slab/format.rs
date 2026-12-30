@@ -1,11 +1,19 @@
 //! Binary on-disk headers, stripe geometry, and adaptive erasure profile definitions for `SlabFabric`.
 #![forbid(unsafe_code)]
 
-use contracts::slab::{SLAB_BYTES, ShardLoc, SlabLoc, SlabRef};
+use contracts::{
+    ops::{
+        ColdRf1RiskAcknowledgement, MAX_PROFILE_REQUIRED_TAGS, StorageProfile,
+        StorageProtectionPolicy, StorageTier,
+    },
+    replication::ErasureScheme,
+    slab::{SLAB_BYTES, ShardLoc, SlabLoc, SlabRef},
+};
 use model::{
     Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian, Magic, seal_blake3_frame, verify_blake3_frame},
 };
+use std::collections::BTreeMap;
 
 /// Target log-packed stripe size (`64 KiB`).
 pub const SLAB_STRIPE_ALIGN_BYTES: usize = 64 * 1024;
@@ -170,6 +178,219 @@ impl ErasureProfile {
     }
 }
 
+/// What a slab was opened for. Fixed before its first frame and never looked up
+/// again: a later revision of the profile does not change a written slab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlabBinding {
+    General,
+    Profile(StorageProfile),
+}
+
+impl SlabBinding {
+    pub(super) fn encode_into(&self, w: &mut BinaryWriter) -> Result<()> {
+        let Self::Profile(profile) = self else {
+            w.write_u8(0);
+            return Ok(());
+        };
+        profile.validate()?;
+        w.write_u8(1);
+        w.write_str_u16(&profile.profile_id, 256, "profile_id", Endian::Big)?;
+        w.write_u64_be(profile.revision);
+        w.write_str_u16(&profile.disk_class, 256, "disk_class", Endian::Big)?;
+        let tag_count = u16::try_from(profile.required_tags.len()).map_err(|_| {
+            Error::InvalidArgument("profile required_tags count exceeds u16".into())
+        })?;
+        w.write_u16_be(tag_count);
+        for (k, v) in &profile.required_tags {
+            w.write_str_u16(k, 256, "tag_key", Endian::Big)?;
+            w.write_str_u16(v, 256, "tag_val", Endian::Big)?;
+        }
+        w.write_u8(u8::from(profile.strict_tier));
+        w.write_u8(match profile.tier_role {
+            StorageTier::Hot => 0,
+            StorageTier::Hybrid => 1,
+            StorageTier::Cold => 2,
+        });
+        match profile.protection {
+            StorageProtectionPolicy::Adaptive => w.write_u8(0),
+            StorageProtectionPolicy::Replicated {
+                factor,
+                write_quorum,
+            } => {
+                w.write_u8(1);
+                w.write_u8(factor);
+                w.write_u8(write_quorum);
+            }
+            StorageProtectionPolicy::Erasure {
+                scheme:
+                    ErasureScheme::Rs {
+                        data_shards,
+                        parity_shards,
+                    },
+                write_quorum,
+            } => {
+                w.write_u8(2);
+                w.write_u8(data_shards);
+                w.write_u8(parity_shards);
+                w.write_u8(write_quorum);
+            }
+            StorageProtectionPolicy::Erasure {
+                scheme:
+                    ErasureScheme::Lrc {
+                        data_shards,
+                        local_parities,
+                        global_parities,
+                    },
+                write_quorum,
+            } => {
+                w.write_u8(3);
+                w.write_u8(data_shards);
+                w.write_u8(local_parities);
+                w.write_u8(global_parities);
+                w.write_u8(write_quorum);
+            }
+        }
+        match &profile.rf1_risk_ack {
+            None => w.write_u8(0),
+            Some(ack) => {
+                w.write_u8(1);
+                w.write_u8(u8::from(ack.acknowledged));
+                w.write_str_u16(&ack.accepted_by, 256, "accepted_by", Endian::Big)?;
+                match ack.accepted_at_ms {
+                    None => w.write_u8(0),
+                    Some(ts) => {
+                        w.write_u8(1);
+                        w.write_u64_be(ts);
+                    }
+                }
+            }
+        }
+        match profile.min_distinct_nodes {
+            None => w.write_u8(0),
+            Some(n) => {
+                w.write_u8(1);
+                w.write_u8(n);
+            }
+        }
+        w.write_u64_be(profile.updated_at_ms);
+        Ok(())
+    }
+
+    pub(super) fn decode(r: &mut BinaryReader<'_>) -> Result<Self> {
+        match r.read_u8()? {
+            0 => Ok(Self::General),
+            1 => decode_storage_profile(r).map(Self::Profile),
+            _ => Err(Error::Corruption("unknown slab binding tag".into())),
+        }
+    }
+}
+
+fn decode_storage_profile(r: &mut BinaryReader<'_>) -> Result<StorageProfile> {
+    let profile_id = r.read_str_u16(256, "profile_id", Endian::Big)?.to_owned();
+    let revision = r.read_u64_be()?;
+    let disk_class = r.read_str_u16(256, "disk_class", Endian::Big)?.to_owned();
+    let tag_count = usize::from(r.read_u16_be()?);
+    if tag_count > MAX_PROFILE_REQUIRED_TAGS {
+        return Err(Error::Corruption(
+            "storage profile required_tags exceeds bound".into(),
+        ));
+    }
+    let mut required_tags = BTreeMap::new();
+    for _ in 0..tag_count {
+        let k = r.read_str_u16(256, "tag_key", Endian::Big)?.to_owned();
+        let v = r.read_str_u16(256, "tag_val", Endian::Big)?.to_owned();
+        required_tags.insert(k, v);
+    }
+    let strict_tier = match r.read_u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::Corruption("invalid profile strict_tier flag".into())),
+    };
+    let tier_role = match r.read_u8()? {
+        0 => StorageTier::Hot,
+        1 => StorageTier::Hybrid,
+        2 => StorageTier::Cold,
+        _ => return Err(Error::Corruption("invalid profile tier_role tag".into())),
+    };
+    let protection = match r.read_u8()? {
+        0 => StorageProtectionPolicy::Adaptive,
+        1 => StorageProtectionPolicy::Replicated {
+            factor: r.read_u8()?,
+            write_quorum: r.read_u8()?,
+        },
+        2 => StorageProtectionPolicy::Erasure {
+            scheme: ErasureScheme::Rs {
+                data_shards: r.read_u8()?,
+                parity_shards: r.read_u8()?,
+            },
+            write_quorum: r.read_u8()?,
+        },
+        3 => StorageProtectionPolicy::Erasure {
+            scheme: ErasureScheme::Lrc {
+                data_shards: r.read_u8()?,
+                local_parities: r.read_u8()?,
+                global_parities: r.read_u8()?,
+            },
+            write_quorum: r.read_u8()?,
+        },
+        _ => return Err(Error::Corruption("invalid profile protection tag".into())),
+    };
+    let rf1_risk_ack = match r.read_u8()? {
+        0 => None,
+        1 => {
+            let acknowledged = match r.read_u8()? {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(Error::Corruption(
+                        "invalid profile rf1 acknowledged flag".into(),
+                    ));
+                }
+            };
+            let accepted_by = r.read_str_u16(256, "accepted_by", Endian::Big)?.to_owned();
+            let accepted_at_ms = match r.read_u8()? {
+                0 => None,
+                1 => Some(r.read_u64_be()?),
+                _ => {
+                    return Err(Error::Corruption(
+                        "invalid profile rf1 timestamp flag".into(),
+                    ));
+                }
+            };
+            Some(ColdRf1RiskAcknowledgement {
+                acknowledged,
+                accepted_by,
+                accepted_at_ms,
+            })
+        }
+        _ => return Err(Error::Corruption("invalid profile rf1 flag".into())),
+    };
+    let min_distinct_nodes = match r.read_u8()? {
+        0 => None,
+        1 => Some(r.read_u8()?),
+        _ => {
+            return Err(Error::Corruption(
+                "invalid profile min_distinct_nodes flag".into(),
+            ));
+        }
+    };
+    let updated_at_ms = r.read_u64_be()?;
+    let profile = StorageProfile {
+        profile_id,
+        revision,
+        disk_class,
+        required_tags,
+        strict_tier,
+        tier_role,
+        protection,
+        rf1_risk_ack,
+        min_distinct_nodes,
+        updated_at_ms,
+    };
+    profile.validate()?;
+    Ok(profile)
+}
+
 pub fn encode_slab_loc_into(w: &mut BinaryWriter, loc: &SlabLoc) -> Result<()> {
     if loc.slab_id.is_zero() || loc.primary_node.is_empty() {
         return Err(Error::InvalidArgument(
@@ -227,6 +448,7 @@ pub struct SegmentHeader {
     pub epoch: u64,
     pub created_at_ms: u64,
     pub location: SlabLoc,
+    pub binding: SlabBinding,
 }
 
 impl SegmentHeader {
@@ -283,6 +505,7 @@ impl SegmentHeader {
         writer.write_u64_be(self.epoch);
         writer.write_u64_be(self.created_at_ms);
         encode_slab_loc_into(&mut writer, &self.location)?;
+        self.binding.encode_into(&mut writer)?;
         Ok(seal_blake3_frame(
             &Magic::SlabSegmentHeader.as_8(),
             writer.as_bytes(),
@@ -299,6 +522,7 @@ impl SegmentHeader {
         let epoch = reader.read_u64_be()?;
         let created_at_ms = reader.read_u64_be()?;
         let location = decode_slab_loc(&mut reader, "seg_primary_node")?;
+        let binding = SlabBinding::decode(&mut reader)?;
         reader.finish()?;
         let hdr = Self {
             version,
@@ -308,6 +532,7 @@ impl SegmentHeader {
             epoch,
             created_at_ms,
             location,
+            binding,
         };
         hdr.validate()?;
         Ok(hdr)
@@ -483,6 +708,7 @@ pub struct SlabShardStripeLocation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabDescribePayload {
     pub location: SlabLoc,
+    pub binding: SlabBinding,
     pub stripes: Vec<SlabShardStripeLocation>,
 }
 
@@ -510,6 +736,7 @@ impl SlabDescribePayload {
         self.validate()?;
         let mut w = BinaryWriter::with_capacity(128 + self.stripes.len() * 192 + 32);
         encode_slab_loc_into(&mut w, &self.location)?;
+        self.binding.encode_into(&mut w)?;
         let count = u32::try_from(self.stripes.len())
             .map_err(|_| Error::InvalidArgument("describe stripe count exceeds u32".into()))?;
         w.write_u32_be(count);
@@ -526,6 +753,7 @@ impl SlabDescribePayload {
         let body = verify_blake3_frame(bytes, &[], 0)?;
         let mut r = BinaryReader::new(body, "SlabDescribePayload");
         let location = decode_slab_loc(&mut r, "describe_primary_node")?;
+        let binding = SlabBinding::decode(&mut r)?;
         let count = r.read_u32_be()? as usize;
         if count > r.len() {
             return Err(Error::Corruption(
@@ -545,7 +773,11 @@ impl SlabDescribePayload {
             });
         }
         r.finish()?;
-        let payload = Self { location, stripes };
+        let payload = Self {
+            location,
+            binding,
+            stripes,
+        };
         payload.validate()?;
         Ok(payload)
     }

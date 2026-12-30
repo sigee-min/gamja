@@ -6,7 +6,7 @@ use super::{
     cache::ReadCache,
     cas::CasIndex,
     codec::{DeltaDict, DeltaIndex, decode_chunk_bytes},
-    format::ErasureProfile,
+    format::{ErasureProfile, SlabBinding},
     reader_repair::verify_plaintext,
     store::SlabConfig,
     transport::ShardTransport,
@@ -105,22 +105,28 @@ impl Reader {
             return resolve_zero_extent(ptr);
         }
 
-        let opts = ReadOpts {
-            bypass_cache: opts.bypass_cache || self.cas.is_profile_slab(ptr.slab_id),
-        };
-        if opts.bypass_cache {
-            self.cache.record_bypass();
-        } else if self.cas.entry_ptr(ptr.content_id) == Some(self.cas.forwards.read().resolve(*ptr))
-            && let Some(cached) = self.cache.get(ptr.content_id)
-        {
-            if cached.len() == ptr.raw_len as usize {
-                return Ok(cached);
-            }
-            return Err(Error::Corruption(
-                "cached slab chunk length failed verification".into(),
-            ));
+        if let Some(cached) = self.cached(ptr, opts)? {
+            return Ok(cached);
         }
         self.get_uncached(ptr, opts)
+    }
+
+    /// The plaintext cache serves a counted copy of a slab known to be general.
+    fn cached(&self, ptr: &ExtentPtr, opts: ReadOpts) -> Result<Option<Bytes>> {
+        let place = self.cas.forwards.read().resolve(*ptr);
+        if opts.bypass_cache || !self.cas.is_shared(place.slab_id) {
+            self.cache.record_bypass();
+            return Ok(None);
+        }
+        if self.cas.entry_at(super::cas::place(&place)) != Some(place) {
+            return Ok(None);
+        }
+        match self.cache.get(ptr.content_id) {
+            Some(cached) if cached.len() != ptr.raw_len as usize => Err(Error::Corruption(
+                "cached slab chunk length failed verification".into(),
+            )),
+            cached => Ok(cached),
+        }
     }
 
     fn get_uncached(&self, ptr: &ExtentPtr, opts: ReadOpts) -> Result<Bytes> {
@@ -147,7 +153,7 @@ impl Reader {
         };
         let mut record = match lookup() {
             Ok(rec) => rec,
-            Err(Error::NotFound) if !self.cas.is_profile_slab(active_ptr.slab_id) => {
+            Err(Error::NotFound) => {
                 self.discover_slab_directory(active_ptr.slab_id)?;
                 lookup()?
             }
@@ -217,7 +223,7 @@ impl Reader {
             }
         };
 
-        if !opts.bypass_cache {
+        if !opts.bypass_cache && *record.binding == SlabBinding::General {
             self.cache.insert(active_ptr.content_id, out.clone());
         }
         Ok(out)
@@ -241,37 +247,20 @@ impl Reader {
                 out[idx] = Some(resolve_zero_extent(ptr)?);
                 continue;
             }
-            let eff_bypass = opts.bypass_cache || self.cas.is_profile_slab(ptr.slab_id);
-            if eff_bypass {
-                self.cache.record_bypass();
-            } else if self.cas.entry_ptr(ptr.content_id)
-                == Some(self.cas.forwards.read().resolve(*ptr))
-                && let Some(cached) = self.cache.get(ptr.content_id)
-            {
-                if cached.len() == ptr.raw_len as usize {
-                    out[idx] = Some(cached);
-                    continue;
-                }
-                return Err(Error::Corruption(
-                    "cached slab chunk length failed verification".into(),
-                ));
+            if let Some(cached) = self.cached(ptr, opts)? {
+                out[idx] = Some(cached);
+                continue;
             }
             miss_jobs.push((idx, *ptr));
         }
 
         if miss_jobs.len() == 1 {
             let (idx, ptr) = miss_jobs[0];
-            let eff = ReadOpts {
-                bypass_cache: opts.bypass_cache || self.cas.is_profile_slab(ptr.slab_id),
-            };
-            out[idx] = Some(self.get_uncached(&ptr, eff)?);
+            out[idx] = Some(self.get_uncached(&ptr, opts)?);
         } else if miss_jobs.len() > 1 {
             let reader = self.clone();
             let fetched = global_fanout_pool().map(miss_jobs, move |(idx, ptr)| {
-                let eff = ReadOpts {
-                    bypass_cache: opts.bypass_cache || reader.cas.is_profile_slab(ptr.slab_id),
-                };
-                (idx, reader.get_uncached(&ptr, eff))
+                (idx, reader.get_uncached(&ptr, opts))
             })?;
             for (idx, res) in fetched {
                 out[idx] = Some(res?);

@@ -1,7 +1,10 @@
 //! 16-shard thread-safe stripe directory mapping `(SlabRef, logical_offset)` -> `Arc<StripeRecord>`.
 #![forbid(unsafe_code)]
 
-use super::{cas::CasIndex, format::StripeHeader};
+use super::{
+    cas::CasIndex,
+    format::{SlabBinding, StripeHeader},
+};
 use contracts::slab::{SlabLoc, SlabRef};
 use model::{CachePadded, ChunkId, Error, Result};
 use parking_lot::RwLock;
@@ -19,6 +22,7 @@ const DIR_SHARD_MASK: usize = DIR_SHARDS - 1;
 pub struct StripeRecord {
     pub header: StripeHeader,
     pub location: Arc<SlabLoc>,
+    pub binding: Arc<SlabBinding>,
     /// Exact on-disk byte offset in each shard file (`None` if shard missed straggler quorum).
     pub shard_disk_offsets: Vec<Option<u64>>,
     /// BLAKE3 digest of each full shard slice (`0..total_shards`) for fail-closed verification/repair.
@@ -34,6 +38,7 @@ impl StripeRecord {
 
 struct SlabDirEntry {
     location: Arc<SlabLoc>,
+    binding: Arc<SlabBinding>,
     stripes: Vec<Arc<StripeRecord>>,
 }
 
@@ -79,6 +84,7 @@ impl StripeDir {
         let mut guard = self.shards[dir_shard(slab_id)].write();
         let entry = guard.entry(slab_id).or_insert_with(|| SlabDirEntry {
             location: Arc::clone(&record.location),
+            binding: Arc::clone(&record.binding),
             stripes: Vec::new(),
         });
         let arc_rec = if entry.location != record.location {
@@ -153,6 +159,12 @@ impl StripeDir {
             .read()
             .get(&slab_id)
             .map(|e| Arc::clone(&e.location))
+    }
+
+    /// What `slab_id` was opened for; `None` while no record of it is held here.
+    pub fn binding(&self, slab_id: SlabRef) -> Option<Arc<SlabBinding>> {
+        let shard = self.shards[dir_shard(slab_id)].read();
+        shard.get(&slab_id).map(|entry| Arc::clone(&entry.binding))
     }
 
     pub fn remove_slab(&self, slab_id: SlabRef) -> Option<Arc<SlabLoc>> {

@@ -5,10 +5,10 @@
 use super::{
     cas::CasIndex,
     cas_pins::{ActiveDeleteGuard, SlabWritePinGuard},
-    format::{ErasureProfile, StripeHeader},
+    format::{ErasureProfile, SlabBinding, StripeHeader},
     packer::{PackedStripe, StripePacker},
     store::{PlacementGeneration, SlabFabric},
-    topology::{PlacementPlan, plan_placement_with_policy},
+    topology::{PlacementPlan, plan_placement_for_binding},
     wal::MetaWal,
     writer::{
         StagedStripe, StripeDir, StripeRecord, StripeWriteFailure, write_packed_stripe_inner,
@@ -51,7 +51,7 @@ pub(super) fn reconcile_on_open(
     let mut abandoned_slabs = HashMap::new();
     for (slab_id, loc) in reservations {
         if directory.locate_arc(slab_id).is_some()
-            || cas.slab_usage(slab_id).is_some()
+            || cas.slab_live_extents(slab_id).is_some()
             || pending_ids.contains(&slab_id)
         {
             continue;
@@ -81,7 +81,7 @@ impl SlabFabric {
         slab_pins: &mut SlabWritePinGuard<'_>,
     ) -> Result<StagedStripe> {
         let new_slab_id = self.mint_pinned_slab(slab_pins)?;
-        let (generation, plan) = self.plan_for_admission(new_slab_id)?;
+        let (generation, plan) = self.plan_for_admission(new_slab_id, &packed.binding)?;
         match self.retry_fresh_slab(packed, new_slab_id, &plan, &generation, epoch)? {
             Ok(out) => Ok(out),
             Err(failure) => self.degrade_write_failure(failure, epoch, slab_pins),
@@ -122,6 +122,7 @@ impl SlabFabric {
     pub(super) fn plan_degraded_targets(
         &self,
         slab_id: SlabRef,
+        binding: &SlabBinding,
         failed_replicas: &[ReplicaId],
     ) -> Result<DegradedPlacement> {
         let (
@@ -158,13 +159,13 @@ impl SlabFabric {
         let candidate_map = ClusterMap::build(epoch, candidate_targets.clone(), overrides)?;
         let (targets, map) =
             super::store::placement_view(&excluded, &candidate_targets, Some(&candidate_map))?;
-        let plan = plan_placement_with_policy(
+        let plan = plan_placement_for_binding(
             slab_id,
             &targets,
             map.as_deref(),
-            primary_hint,
-            fault_tolerance,
+            (primary_hint, fault_tolerance),
             &policy,
+            binding,
         )?;
         Ok(DegradedPlacement {
             generation,
@@ -280,7 +281,7 @@ impl SlabFabric {
                 // Any slab with committed stripes belongs to StripeDir / CasIndex / GC,
                 // never to uncommitted abandoned-slab cleanup.
                 if self.directory.locate_arc(slab_id).is_some()
-                    || self.cas.slab_usage(slab_id).is_some()
+                    || self.cas.slab_live_extents(slab_id).is_some()
                 {
                     self.cas.nominate_tail(slab_id);
                     return false;
@@ -372,7 +373,8 @@ impl SlabFabric {
                     }
                 }
                 let new_slab_id = self.mint_pinned_slab(slab_pins)?;
-                let (generation, plan) = self.plan_for_admission(new_slab_id)?;
+                let (generation, plan) =
+                    self.plan_for_admission(new_slab_id, &failure.packed.binding)?;
                 return self
                     .retry_fresh_slab(*failure.packed, new_slab_id, &plan, &generation, epoch)?
                     .map_err(|f| {
@@ -386,7 +388,9 @@ impl SlabFabric {
             return Err(failure.error);
         }
         let new_slab_id = self.mint_pinned_slab(slab_pins)?;
-        let candidate = self.plan_degraded_targets(new_slab_id, &failure.failed_replicas)?;
+        let binding = Arc::clone(&failure.packed.binding);
+        let candidate =
+            self.plan_degraded_targets(new_slab_id, &binding, &failure.failed_replicas)?;
         let (generation, new_plan) =
             self.publish_degraded_placement(candidate, failure.packed.header.slab_id, new_slab_id)?;
         match self.retry_fresh_slab(*failure.packed, new_slab_id, &new_plan, &generation, epoch)? {
@@ -396,7 +400,7 @@ impl SlabFabric {
                 self.slab_plans.lock().remove(&new_slab_id);
                 if !f.failed_replicas.is_empty()
                     && let Err(plan_err) =
-                        self.plan_degraded_targets(new_slab_id, &f.failed_replicas)
+                        self.plan_degraded_targets(new_slab_id, &binding, &f.failed_replicas)
                 {
                     return Err(plan_err);
                 }

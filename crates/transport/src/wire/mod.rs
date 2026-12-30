@@ -45,7 +45,7 @@ impl ObjectRoute {
 const RESPONSE_PREFIX_BYTES: usize = RESPONSE_MAGIC.len() + 2 + 1;
 /// The largest encoded error reply: the prefix, the kind tag and a length-prefixed detail.
 pub(crate) const MAX_ERROR_REPLY: usize = RESPONSE_PREFIX_BYTES + 1 + 4 + MAX_ERROR;
-pub(crate) const MAX_SLAB_HEADER_BYTES: usize = 4096;
+pub(crate) const MAX_SLAB_STRIPE_HEADER_BYTES: usize = 4096;
 pub(crate) const MAX_SLAB_INLINE_STRIPE_BYTES: usize = 960 * 1024;
 
 crate::cfg_items! {

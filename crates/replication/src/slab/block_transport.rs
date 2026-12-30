@@ -9,13 +9,13 @@ use super::{
 use arc_swap::ArcSwap;
 use contracts::{
     replication::ReplicaId,
-    slab::{SlabAppendItem, SlabRef, SlabShardIo},
+    slab::{MAX_SEGMENT_HEADER_BYTES, SLAB_LIST_PAGE, SlabAppendItem, SlabRef, SlabShardIo},
 };
 use model::{Error, ErrorKind, Result};
 use parking_lot::Mutex;
 use placement::{MediaClass, TierRole, replication::ReplicaTarget};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -360,11 +360,12 @@ impl ShardTransport for BlockTransport {
             return Ok(None);
         }
         shards.sort_unstable_by_key(|(idx, _)| *idx);
-        let mut location = None;
+        let mut opening = None;
         let mut stripes = Vec::new();
         for (shard_idx, written_bytes) in shards {
+            let at = (slab_id, shard_idx, written_bytes);
             let Some(seg_buf) =
-                self.read_len_prefixed_slot(&entry, slab_id, shard_idx, 0, written_bytes)?
+                self.read_len_prefixed_slot(&entry, at, 0, MAX_SEGMENT_HEADER_BYTES)?
             else {
                 continue;
             };
@@ -374,13 +375,11 @@ impl ShardTransport for BlockTransport {
             if seg_hdr.slab_id != slab_id || seg_hdr.shard_index != shard_idx {
                 continue;
             }
-            if location.is_none() {
-                location = Some(seg_hdr.location);
+            if opening.is_none() {
+                opening = Some((seg_hdr.location, seg_hdr.binding));
             }
             let mut pos = 4 + (seg_buf.len() as u64);
-            while let Some(frame_buf) =
-                self.read_len_prefixed_slot(&entry, slab_id, shard_idx, pos, written_bytes)?
-            {
+            while let Some(frame_buf) = self.read_len_prefixed_slot(&entry, at, pos, 4096)? {
                 let Ok(frame) = SlabShardStripeFrame::decode(&frame_buf) else {
                     break;
                 };
@@ -397,13 +396,24 @@ impl ShardTransport for BlockTransport {
                 pos = next_pos;
             }
         }
-        let Some(loc) = location else {
+        let Some((location, binding)) = opening else {
             return Ok(None);
         };
         Ok(Some(SlabDescribePayload {
-            location: loc,
+            location,
+            binding,
             stripes,
         }))
+    }
+
+    fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {
+        let shards = self.healthy_entry(replica)?.slab_region.list_shards();
+        let above: BTreeSet<SlabRef> = shards
+            .into_iter()
+            .map(|(slab, _, _)| slab)
+            .filter(|&slab| slab > after)
+            .collect();
+        Ok(above.into_iter().take(SLAB_LIST_PAGE).collect())
     }
 
     fn is_healthy(&self, replica: ReplicaId) -> bool {
@@ -422,10 +432,9 @@ impl BlockTransport {
     fn read_len_prefixed_slot(
         &self,
         entry: &BlockDiskEntry,
-        slab_id: SlabRef,
-        shard_idx: u8,
+        (slab_id, shard_idx, written_bytes): (SlabRef, u8, u64),
         pos: u64,
-        written_bytes: u64,
+        max: usize,
     ) -> Result<Option<Vec<u8>>> {
         if pos + 4 > written_bytes {
             return Ok(None);
@@ -440,7 +449,7 @@ impl BlockTransport {
             Err(err) => return Err(err),
         };
         let len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]) as usize;
-        if len == 0 || len > 4096 || pos + 4 + (len as u64) > written_bytes {
+        if len == 0 || len > max || pos + 4 + (len as u64) > written_bytes {
             return Ok(None);
         }
         match self.run_disk_op(entry, || {

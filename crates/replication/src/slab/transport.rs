@@ -53,6 +53,13 @@ pub trait ShardTransport: SlabShardIo {
         Ok(None)
     }
 
+    /// The slabs `replica` holds a fragment of, above `after` in ascending order, at
+    /// most one page. It finds candidates: what it does not name may still be there.
+    fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {
+        let _ = (replica, after);
+        Ok(Vec::new())
+    }
+
     /// Fast health hint so readers can bypass known-unhealthy peers without waiting for timeout.
     fn is_healthy(&self, replica: ReplicaId) -> bool {
         let _ = replica;

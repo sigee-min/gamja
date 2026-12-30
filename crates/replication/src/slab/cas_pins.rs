@@ -28,8 +28,8 @@
 //!   `cas.slabs`.
 #![forbid(unsafe_code)]
 
-use crate::slab::cas::{CasIndex, CasState, SlabUsage, entry_shard, slab_shard};
-use contracts::slab::{Codec, ContentId, ExtentPtr, SlabRef};
+use crate::slab::cas::{CasIndex, SlabUsage, is_counted, place, slab_shard};
+use contracts::slab::{BasePtr, ContentId, ExtentPtr, SlabRef};
 use model::{Error, Result};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet};
@@ -304,7 +304,7 @@ impl CasIndex {
     /// a concurrent release, then pin them in memory until the returned guard is dropped.
     pub(super) fn try_pin_live_bases(
         &self,
-        bases: &HashSet<ContentId>,
+        bases: &HashSet<BasePtr>,
     ) -> Option<DeltaBasePinGuard<'_>> {
         if bases.is_empty() {
             return Some(DeltaBasePinGuard {
@@ -314,25 +314,12 @@ impl CasIndex {
         }
         let mut state = self.base_pins.state.lock();
         let mut pinned = Vec::with_capacity(bases.len());
-        for &cid in bases {
-            if state.active_releases.contains_key(&cid) {
+        for base in bases {
+            let held = place(&base.into_ptr());
+            if state.active_releases.contains_key(&base.content_id) || !self.is_live_at(held) {
                 return None;
             }
-            let shard = self.entries[entry_shard(cid)].read();
-            let entry = shard.get(&cid)?;
-            if entry.state != CasState::Live || entry.ptr.codec == Codec::Delta {
-                return None;
-            }
-            let slab_id = entry.ptr.slab_id;
-            if !slab_id.is_zero()
-                && self.slabs[slab_shard(slab_id)]
-                    .read()
-                    .get(&slab_id)
-                    .is_none_or(SlabUsage::is_closed)
-            {
-                return None;
-            }
-            pinned.push((cid, slab_id));
+            pinned.push((base.content_id, base.slab_id));
         }
         for &(cid, slab_id) in &pinned {
             *state.pinned_bases.entry(cid).or_default() += 1;
@@ -366,24 +353,13 @@ impl CasIndex {
         let mut seen = HashSet::new();
         let mut cids = Vec::new();
         for ptr in ptrs {
-            if ptr.codec == Codec::Zero || ptr.raw_len == 0 || ptr.content_id == ContentId::ZERO {
+            if !is_counted(ptr) {
                 continue;
             }
             if seen.insert(ptr.content_id) {
                 cids.push(ptr.content_id);
             }
-            let base_cid = ptr
-                .delta_base
-                .filter(|b| b.raw_len != 0 && b.content_id != ContentId::ZERO)
-                .map(|b| b.content_id)
-                .or_else(|| {
-                    self.entries[entry_shard(ptr.content_id)]
-                        .read()
-                        .get(&ptr.content_id)
-                        .and_then(|e| e.ptr.delta_base)
-                        .filter(|b| b.raw_len != 0 && b.content_id != ContentId::ZERO)
-                        .map(|b| b.content_id)
-                });
+            let base_cid = ptr.delta_base.map(|base| base.content_id);
             if let Some(cid) = base_cid
                 && seen.insert(cid)
             {

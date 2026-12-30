@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    format::{ErasureProfile, SegmentHeader, SlabShardStripeFrame, StripeHeader},
+    format::{ErasureProfile, SegmentHeader, SlabBinding, SlabShardStripeFrame, StripeHeader},
     packer::PackedStripe,
     topology::PlacementPlan,
     transport::ShardTransport,
@@ -43,7 +43,13 @@ pub(super) struct PreparedStripeWrite {
     pub(super) plan: Arc<PlacementPlan>,
 }
 
-pub(super) type StagedStripe = (Arc<StripeRecord>, Vec<ExtentPtr>, Vec<(u32, u32)>);
+/// A stripe its write quorum holds, not yet published.
+pub(super) struct StagedStripe {
+    pub(super) record: Arc<StripeRecord>,
+    pub(super) plan: Arc<PlacementPlan>,
+    pub(super) extents: Vec<ExtentPtr>,
+    pub(super) meta: Vec<(u32, u32)>,
+}
 
 pub(super) struct StripeBatchOutcome {
     pub(super) committed: Vec<StagedStripe>,
@@ -60,7 +66,7 @@ pub fn write_packed_stripe(
     directory: &StripeDir,
 ) -> Result<Arc<StripeRecord>> {
     write_packed_stripe_inner(packed, plan, epoch, transport)
-        .map(|(record, _, _)| directory.insert_arc(record))
+        .map(|staged| directory.insert_arc(staged.record))
         .map_err(|f| f.error)
 }
 
@@ -126,6 +132,7 @@ pub(super) fn write_packed_stripes_batch(
                                 stripe_bytes: Vec::new(),
                                 extents: Vec::new(),
                                 meta: Vec::new(),
+                                binding: Arc::new(SlabBinding::General),
                             }),
                         }],
                     };
@@ -279,10 +286,16 @@ pub(super) fn write_packed_stripes_batch(
         let record = Arc::new(StripeRecord {
             header: prep.header,
             location: Arc::clone(&prep.plan.location),
+            binding: Arc::clone(&prep.plan.binding),
             shard_disk_offsets: offsets,
             shard_digests: prep.shard_digests,
         });
-        committed.push((record, prep.extents, prep.meta));
+        committed.push(StagedStripe {
+            record,
+            plan: prep.plan,
+            extents: prep.extents,
+            meta: prep.meta,
+        });
     }
 
     StripeBatchOutcome {
@@ -334,10 +347,10 @@ fn prepare_stripe(
     let total = profile.total_shards();
     let shard_len = packed.header.shard_bytes as usize;
 
-    if plan.targets.len() != total {
+    if plan.targets.len() != total || plan.binding != packed.binding {
         return Err(StripeWriteFailure {
             error: Error::InvalidArgument(
-                "PlacementPlan target count disagrees with erasure profile".into(),
+                "PlacementPlan disagrees with erasure profile or slab binding".into(),
             ),
             failed_replicas: Vec::new(),
             location: None,
@@ -393,6 +406,7 @@ fn prepare_stripe(
         stripe_bytes,
         extents,
         meta,
+        binding,
     } = packed;
     let shared_stripe = Bytes::from(stripe_bytes);
     let mut shard_payloads = Vec::with_capacity(total);
@@ -413,6 +427,7 @@ fn prepare_stripe(
             epoch,
             created_at_ms: now_ms,
             location: (*plan.location).clone(),
+            binding: (*plan.binding).clone(),
         }
         .encode())
         {
@@ -431,6 +446,7 @@ fn prepare_stripe(
                         stripe_bytes: rebuilt,
                         extents,
                         meta,
+                        binding,
                     }),
                 });
             }
@@ -470,6 +486,7 @@ fn rebuild_failure(
             stripe_bytes,
             extents: prep.extents,
             meta: prep.meta,
+            binding: Arc::clone(&prep.plan.binding),
         }),
     }
 }
