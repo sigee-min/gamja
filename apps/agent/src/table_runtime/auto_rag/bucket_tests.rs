@@ -1380,24 +1380,60 @@ mod scale {
         let ok = |k: &str| (0..40).all(|i| idx(&format!("p-{i:03}"), k));
         assert!(q() == 4 && ok("all/b.txt") && ok("all/d.txt"));
         // Scan failure discards tentative page matches; handler failure keeps the suffix.
-        let att = || -> Vec<u64> {
-            (0..40)
-                .map(|i| rt.stats(&format!("p-{i:03}")).unwrap().indexed_objects)
-                .collect()
-        };
-        let dlt =
-            |b: &[u64]| -> Vec<u64> { att().into_iter().zip(b).map(|(a, x)| a - x).collect() };
-        let b1 = att();
-        assert!(rc() == 2);
+        let sample = || (0..40).map(|i| rt.stats(&format!("p-{i:03}")).unwrap());
+        let att = || sample().map(|s| s.indexed_objects).collect::<Vec<_>>();
+        // No bucket jobs or recovery work may contribute to this event's turns.
+        assert_eq!(rt.step_once(1)?, 0);
+        let b1: Vec<_> = sample().collect();
+        assert_eq!(rc(), 2);
+        let failures = rt.queue_stats().failed_events_total;
         st.put_kv(&pk20, b"corrupt")?;
         assert!(rt.enqueue_cloud_event(ev("6", "all/b.txt"), Some(b"four".into()))?);
-        assert!(rt.step_once(1)? >= 1 && dlt(&b1) == [0; 40]);
-        assert!(rt.step_once(1)? >= 1 && dlt(&b1)[..12] == [1; 12] && dlt(&b1)[12..] == [0; 28]);
-        assert!(is_c(rt.step_once(1).err()) && is_c(rt.step_once(1).err()));
-        assert!(dlt(&b1)[..12] == [1; 12] && dlt(&b1)[12..] == [0; 28] && q() == 4 && rc() == 0);
-        st.put_kv(&pk20, &saved20)?;
-        assert!(rt.step_once(1)? >= 1 && dlt(&b1)[..28] == [1; 28] && dlt(&b1)[28..] == [0; 12]);
-        assert!(rt.step_once(1)? >= 1 && q() == 5 && dlt(&b1) == [1; 40] && rc() == 0);
+        // Twenty shadowed rows consume the first page and four slots of the second.
+        for (turn, end) in [0, 12, 12, 12, 28, 40].into_iter().enumerate() {
+            if turn == 4 {
+                st.put_kv(&pk20, &saved20)?;
+            }
+            let work = rt.step_once(1);
+            if matches!(turn, 2 | 3) {
+                assert!(
+                    matches!(work, Err(Error::Corruption(_))),
+                    "turn {turn}: {work:?}"
+                );
+            } else {
+                assert_eq!(work?, 1, "turn {turn} including background work");
+            }
+            let state = rt.queue_stats();
+            let done = u64::from(end == 40);
+            assert_eq!(state.processed_events_total, 4 + done, "turn {turn}");
+            assert_eq!(state.queue_len, usize::from(end != 40), "turn {turn}");
+            assert_eq!(rc(), 0, "turn {turn} payload reads");
+            for (i, (before, stats)) in b1.iter().zip(sample()).enumerate() {
+                let id = &stats.policy_id;
+                let published = w.get_index_record(id, "docs", "all/b.txt")?;
+                let published = published.and_then(|record| record.source_etag);
+                let expected = if i < end { "e-6" } else { "e-4" };
+                assert_eq!(
+                    (
+                        stats.indexed_objects - before.indexed_objects,
+                        stats.failed_events - before.failed_events
+                    ),
+                    (u64::from(i < end), 0),
+                    "turn {turn} prefix {end} {id} dispatch (indexed, failed), last error {:?}",
+                    stats.last_error
+                );
+                assert_eq!(
+                    published.as_deref(),
+                    Some(expected),
+                    "turn {turn} {id} publication"
+                );
+            }
+            assert_eq!(
+                state.failed_events_total - failures,
+                [0, 0, 1, 2, 2, 2][turn],
+                "turn {turn}"
+            );
+        }
         let b2 = att();
         let sk20 = [ar::AUTO_RAG_STATS_PREFIX, b"p-020"].concat();
         let snap = st.snapshot()?;
@@ -1425,8 +1461,18 @@ mod scale {
         for (k, v) in &bad {
             st.put_kv(k, v)?;
         }
-        assert!(rt.step_once(1)? >= 1 && dlt(&b2)[..28] == [1; 28] && dlt(&b2)[28..] == [0; 12]);
-        assert!(rt.step_once(1)? >= 1 && q() == 6 && dlt(&b2) == [1; 40] && rc() == 0);
+        for end in [28, 40] {
+            assert_eq!(rt.step_once(1)?, 1);
+            assert_eq!(q(), 5 + u64::from(end == 40));
+            for (i, (n, base)) in att().into_iter().zip(&b2).enumerate() {
+                assert_eq!(
+                    n - base,
+                    u64::from(i < end),
+                    "handler prefix {end} p-{i:03}"
+                );
+            }
+            assert_eq!(rc(), 0);
+        }
         // C4n: snapshot replacement recomputes the uncommitted suffix and its read.
         let lim = |lo: usize, hi: usize, cap: u64| -> Result<()> {
             (lo..hi).try_for_each(|i| {
