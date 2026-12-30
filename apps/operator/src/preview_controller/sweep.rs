@@ -106,6 +106,19 @@ struct OrphanCandidate {
     cr_name: String,
 }
 
+impl OrphanCandidate {
+    async fn preview_exists(
+        &self,
+        ctx: &ControllerContext,
+        resource: &kube::core::ApiResource,
+    ) -> Result<bool, kube::Error> {
+        Api::<DynamicObject>::namespaced_with(ctx.client.clone(), &self.cr_namespace, resource)
+            .get_opt(&self.cr_name)
+            .await
+            .map(|cr| cr.is_some())
+    }
+}
+
 /// Pure eligibility filter refusing non-branch targets (incl. `main`), `cli`, and other clusters.
 fn orphan_candidate(
     this_cluster_uid: &str,
@@ -146,10 +159,16 @@ enum AccountStatus {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AccountEpoch {
+    sweep: u64,
+    account: u64,
+}
+
 struct AccountSweep {
     scopes: Vec<SweepScope>,
     scope_idx: usize,
-    epoch: u64,
+    epoch: AccountEpoch,
     status: AccountStatus,
     cursor: Option<String>,
     seen_cursors: BTreeSet<[u8; 32]>,
@@ -159,7 +178,7 @@ struct AccountSweep {
 }
 
 impl AccountSweep {
-    fn new(scopes: Vec<SweepScope>, epoch: u64) -> Self {
+    fn new(scopes: Vec<SweepScope>, epoch: AccountEpoch) -> Self {
         Self {
             scopes,
             scope_idx: 0,
@@ -173,7 +192,7 @@ impl AccountSweep {
         }
     }
 
-    fn fail(&mut self, next_epoch: u64) {
+    fn fail(&mut self, next_epoch: AccountEpoch) {
         self.epoch = next_epoch;
         self.status = AccountStatus::Failed;
         self.cursor = None;
@@ -249,8 +268,7 @@ impl MissingEntry {
 }
 
 struct CleanupTask {
-    epoch: u64,
-    acct_epoch: u64,
+    epoch: AccountEpoch,
     target: StackTarget,
     candidate: OrphanCandidate,
     selected: SelectedScope,
@@ -268,6 +286,19 @@ enum SweepPhase {
         last_listing_account: Option<String>,
         last_cleanup_account: Option<String>,
     },
+}
+
+impl SweepPhase {
+    fn account_mut(&mut self, account: &str) -> Option<&mut AccountSweep> {
+        let Self::Active { accounts, .. } = self else {
+            return None;
+        };
+        accounts.get_mut(account)
+    }
+
+    fn current_account(&mut self, account: &str, epoch: AccountEpoch) -> Option<&mut AccountSweep> {
+        self.account_mut(account).filter(|a| a.epoch == epoch)
+    }
 }
 
 impl Default for SweepPhase {
@@ -289,9 +320,12 @@ pub(super) struct SweepState {
 }
 
 impl SweepState {
-    fn alloc_account_epoch(&mut self) -> u64 {
+    fn alloc_account_epoch(&mut self) -> AccountEpoch {
         self.next_account_epoch = self.next_account_epoch.wrapping_add(1);
-        self.next_account_epoch
+        AccountEpoch {
+            sweep: self.epoch,
+            account: self.next_account_epoch,
+        }
     }
 
     fn alloc_scope_rev(&mut self) -> u64 {
@@ -299,41 +333,9 @@ impl SweepState {
         self.next_scope_rev
     }
 
-    fn account_if_current(
-        &self,
-        epoch: u64,
-        account: &str,
-        acct_epoch: u64,
-    ) -> Option<&AccountSweep> {
-        if self.epoch != epoch {
-            return None;
-        }
-        let SweepPhase::Active { accounts, .. } = &self.phase else {
-            return None;
-        };
-        accounts.get(account).filter(|a| a.epoch == acct_epoch)
-    }
-
-    fn account_mut_if_current(
-        &mut self,
-        epoch: u64,
-        account: &str,
-        acct_epoch: u64,
-    ) -> Option<&mut AccountSweep> {
-        if self.epoch != epoch {
-            return None;
-        }
-        let SweepPhase::Active { accounts, .. } = &mut self.phase else {
-            return None;
-        };
-        accounts.get_mut(account).filter(|a| a.epoch == acct_epoch)
-    }
-
     fn fail_account(&mut self, account: &str) {
         let next_epoch = self.alloc_account_epoch();
-        if let SweepPhase::Active { accounts, .. } = &mut self.phase
-            && let Some(acct) = accounts.get_mut(account)
-        {
+        if let Some(acct) = self.phase.account_mut(account) {
             acct.fail(next_epoch);
         }
     }
@@ -349,9 +351,8 @@ impl SweepState {
         }
     }
 
-    fn is_cleanup_current(&self, task: &CleanupTask, now_ms: u64, grace_ms: u64) -> bool {
-        let Some(acct) = self.account_if_current(task.epoch, &task.target.account, task.acct_epoch)
-        else {
+    fn is_cleanup_current(&mut self, task: &CleanupTask, now_ms: u64, grace_ms: u64) -> bool {
+        let Some(acct) = self.phase.current_account(&task.target.account, task.epoch) else {
             return false;
         };
         if acct.status != AccountStatus::Complete {
@@ -361,7 +362,7 @@ impl SweepState {
             .first_missing
             .get(&task.target.account)
             .and_then(|m| m.get(&task.target))
-            .and_then(|e| e.eligible(task.acct_epoch, now_ms, grace_ms))
+            .and_then(|e| e.eligible(task.epoch.account, now_ms, grace_ms))
             .is_some_and(|cand| cand.manager == task.candidate.manager);
         missing_ok
             && resolve_cleanup_scope(
@@ -419,16 +420,16 @@ impl SweepState {
         self.phase = SweepPhase::default();
     }
 
-    fn finish_account_listing(&mut self, account: &str) {
-        let SweepPhase::Active { accounts, .. } = &mut self.phase else {
+    fn finish_listing_if_ready(&mut self, account: &str) {
+        let Some(acct) = self.phase.account_mut(account) else {
             return;
         };
-        let Some(acct) = accounts.get_mut(account) else {
+        if !acct.pending.is_empty() || acct.cursor.is_some() {
             return;
-        };
+        }
         acct.status = AccountStatus::Complete;
         acct.cleanup_cursor = self.first_missing.get_mut(account).and_then(|entries| {
-            entries.retain(|_, entry| entry.seen_epoch == acct.epoch);
+            entries.retain(|_, entry| entry.seen_epoch == acct.epoch.account);
             (!entries.is_empty()).then_some(Bound::Unbounded)
         });
         if acct.cleanup_cursor.is_none() {
@@ -489,14 +490,13 @@ impl SweepState {
             };
             acct.cleanup_cursor = targets.next().map(|_| Bound::Excluded(target.clone()));
             *remaining_visits -= 1;
-            let Some(cand) = entry.eligible(acct.epoch, now_ms, grace_ms) else {
+            let Some(cand) = entry.eligible(acct.epoch.account, now_ms, grace_ms) else {
                 continue;
             };
             return Some(
                 match resolve_cleanup_scope(&self.known_scopes, target, cand, &acct.scopes) {
                     Ok(selected) => NextCleanup::Task(Box::new(CleanupTask {
-                        epoch: self.epoch,
-                        acct_epoch: acct.epoch,
+                        epoch: acct.epoch,
                         target: target.clone(),
                         candidate: cand.clone(),
                         selected,
@@ -732,41 +732,29 @@ impl PreviewController {
         now_ms: u64,
         budget: &mut SweepLimits,
     ) {
-        let (epoch, acct_epoch, cand) = {
+        let (epoch, cand) = {
             let mut state = self.sweep.lock();
-            let epoch = state.epoch;
-            let SweepPhase::Active { accounts, .. } = &mut state.phase else {
-                return;
-            };
-            let Some(acct) = accounts.get_mut(account) else {
+            let Some(acct) = state.phase.account_mut(account) else {
                 return;
             };
             let Some(cand) = acct.pending.pop_front() else {
                 return;
             };
-            (epoch, acct.epoch, cand)
+            (acct.epoch, cand)
         };
         budget.max_candidates -= 1;
         budget.max_lookups -= 1;
 
         let target = StackTarget::new(account, &cand.stack, cand.branch.registry_target());
-        let api = Api::<DynamicObject>::namespaced_with(
-            ctx.client.clone(),
-            &cand.cr_namespace,
-            preview_res,
-        );
-        let lookup = api.get_opt(&cand.cr_name).await;
+        let lookup = cand.preview_exists(ctx, preview_res).await;
 
         let mut state = self.sweep.lock();
-        let Some(complete) = state
-            .account_if_current(epoch, account, acct_epoch)
-            .map(|a| a.pending.is_empty() && a.cursor.is_none())
-        else {
+        if state.phase.current_account(account, epoch).is_none() {
             return;
-        };
+        }
         match lookup {
-            Ok(Some(_)) => {
-                state.clear_missing(epoch, &target);
+            Ok(true) => {
+                state.clear_missing(epoch.sweep, &target);
             }
             // Never destroy on a transient K8s API error, and keep recorded missing entries alive.
             Err(_) => {
@@ -775,11 +763,11 @@ impl PreviewController {
                     .get_mut(account)
                     .and_then(|m| m.get_mut(&target))
                 {
-                    entry.seen_epoch = acct_epoch;
+                    entry.seen_epoch = epoch.account;
                     entry.candidate = None;
                 }
             }
-            Ok(None) => {
+            Ok(false) => {
                 let entry = state
                     .first_missing
                     .entry(account.to_owned())
@@ -787,16 +775,14 @@ impl PreviewController {
                     .entry(target)
                     .or_insert(MissingEntry {
                         first_seen_ms: now_ms,
-                        seen_epoch: acct_epoch,
+                        seen_epoch: epoch.account,
                         candidate: None,
                     });
-                entry.seen_epoch = acct_epoch;
+                entry.seen_epoch = epoch.account;
                 entry.candidate = Some(cand);
             }
         }
-        if complete {
-            state.finish_account_listing(account);
-        }
+        state.finish_listing_if_ready(account);
         drop(state);
         if lookup.is_err() {
             report_failure("candidate_lookup", false);
@@ -809,12 +795,9 @@ impl PreviewController {
         account: &str,
         budget: &mut SweepLimits,
     ) {
-        let (epoch, acct_epoch, scope, has_next_scope, cursor, cached_client) = {
+        let (epoch, scope, has_next_scope, cursor, cached_client) = {
             let mut state = self.sweep.lock();
-            let SweepPhase::Active { accounts, .. } = &state.phase else {
-                return;
-            };
-            let Some(acct) = accounts.get(account) else {
+            let Some(acct) = state.phase.account_mut(account) else {
                 return;
             };
             let Some(scope) = acct.scopes.get(acct.scope_idx).cloned() else {
@@ -822,7 +805,6 @@ impl PreviewController {
                 return;
             };
             (
-                state.epoch,
                 acct.epoch,
                 scope,
                 acct.scope_idx + 1 < acct.scopes.len(),
@@ -846,7 +828,7 @@ impl PreviewController {
         };
 
         let mut state = self.sweep.lock();
-        let Some(acct) = state.account_mut_if_current(epoch, account, acct_epoch) else {
+        let Some(acct) = state.phase.current_account(account, epoch) else {
             return;
         };
         let (client, (items, next)) = match page_result {
@@ -879,14 +861,11 @@ impl PreviewController {
                 .into_iter()
                 .filter_map(|(k, s)| orphan_candidate(&self.cluster_uid, &k, s.manager.as_deref())),
         );
-        let finished = acct.pending.is_empty() && acct.cursor.is_none();
         if let SweepPhase::Active { accounts, .. } = &state.phase {
             let buffered = accounts.values().map(|a| a.pending.len()).sum();
             state.peak_buffered_rows = state.peak_buffered_rows.max(buffered);
         }
-        if finished {
-            state.finish_account_listing(account);
-        }
+        state.finish_listing_if_ready(account);
     }
 
     async fn advance_cleanup(
@@ -951,15 +930,12 @@ impl PreviewController {
             false
         };
         // Revalidate live CR absence immediately before destroy.
-        let api = Api::<DynamicObject>::namespaced_with(
-            ctx.client.clone(),
-            &task.candidate.cr_namespace,
-            preview_res,
-        );
-        match api.get_opt(&task.candidate.cr_name).await {
-            Ok(None) => {}
-            Ok(Some(_)) => {
-                self.sweep.lock().clear_missing(task.epoch, &task.target);
+        match task.candidate.preview_exists(ctx, preview_res).await {
+            Ok(false) => {}
+            Ok(true) => {
+                self.sweep
+                    .lock()
+                    .clear_missing(task.epoch.sweep, &task.target);
                 return false;
             }
             Err(_) => return deferred("final_lookup"),
@@ -989,7 +965,9 @@ impl PreviewController {
         if !orphan_candidate(&self.cluster_uid, &key, summary.manager.as_deref())
             .is_some_and(|fresh| fresh.manager == task.candidate.manager)
         {
-            self.sweep.lock().clear_missing(task.epoch, &task.target);
+            self.sweep
+                .lock()
+                .clear_missing(task.epoch.sweep, &task.target);
             return false;
         }
 
@@ -1015,8 +993,8 @@ impl PreviewController {
         {
             Ok(_) => {
                 let mut state = self.sweep.lock();
-                if state.epoch == task.epoch {
-                    state.clear_missing(task.epoch, &task.target);
+                if state.epoch == task.epoch.sweep {
+                    state.clear_missing(task.epoch.sweep, &task.target);
                     if state
                         .known_scopes
                         .get(&task.candidate.manager)
