@@ -343,7 +343,13 @@ impl<R: FunctionRuntime> FunctionService<R> {
             .prepare_code_update(ns, name, expected, code_source, s3_fetcher, None)
             .await?;
         let blob_key = update.code.blob_key.clone();
-        let committed = self.commit_code(ns, name, expected, update).await;
+        let committed = retry_commit(name, expected.is_none(), || async {
+            let current = self.load_at_revision(ns, name, expected).await?;
+            self.metadata
+                .update_function_code(ns, name, update.clone(), &current.revision_id)
+                .await
+        })
+        .await;
         let (record, intent) = self.discard_if_rejected(committed, blob_key).await?;
         self.try_cleanup(&intent).await;
         self.committed_configuration(ns, name, record, request.publish)
@@ -382,23 +388,6 @@ impl<R: FunctionRuntime> FunctionService<R> {
                 last_modified_ms: now_ms(),
             },
         ))
-    }
-
-    /// Swap in new code, returning the updated record and its durable cleanup intent.
-    async fn commit_code(
-        &self,
-        ns: &str,
-        name: &str,
-        expected: Option<&str>,
-        update: CodeUpdate,
-    ) -> FunctionResult<(FunctionRecord, crate::ports::CleanupIntent)> {
-        retry_commit(name, expected.is_none(), || async {
-            let current = self.load_at_revision(ns, name, expected).await?;
-            self.metadata
-                .update_function_code(ns, name, update.clone(), &current.revision_id)
-                .await
-        })
-        .await
     }
 
     fn configuration_update(
@@ -445,7 +434,10 @@ impl<R: FunctionRuntime> FunctionService<R> {
                 self.configuration_update(current.settings, &request, runtime)?;
             let record = self
                 .metadata
-                .update_function_configuration(ns, name, update, &current.revision_id)
+                .update_latest(ns, name, Some(&current.revision_id), move |record| {
+                    record.apply_configuration(update.clone());
+                    Ok(())
+                })
                 .await?;
             Ok((record, role_changed))
         })
@@ -501,7 +493,12 @@ impl<R: FunctionRuntime> FunctionService<R> {
     ) -> FunctionResult<()> {
         let tags = request.tags.ok_or_else(|| missing_member("tags"))?;
         validate_tags(&tags)?;
-        self.metadata.tag_resource(ns, name, tags).await
+        self.metadata
+            .update_latest(ns, name, None, move |record| {
+                record.apply_tags(tags.clone())
+            })
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn untag_resource(
@@ -510,7 +507,14 @@ impl<R: FunctionRuntime> FunctionService<R> {
         name: &str,
         tag_keys: &[String],
     ) -> FunctionResult<()> {
-        self.metadata.untag_resource(ns, name, tag_keys).await
+        let tag_keys = tag_keys.to_vec();
+        self.metadata
+            .update_latest(ns, name, None, move |record| {
+                record.remove_tags(&tag_keys);
+                Ok(())
+            })
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn list_tags(&self, ns: &str, name: &str) -> FunctionResult<ListTagsResponse> {
