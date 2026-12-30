@@ -23,7 +23,7 @@ use crate::{
         handle_enroll, handle_issue_token, handle_list_audit, handle_list_certs,
         handle_list_tokens, handle_renew, handle_revoke_cert, handle_revoke_token,
     },
-    consensus::{ConsensusEngine, ReadConsistency},
+    consensus::{ConsensusEngine, ProposeError, ReadConsistency},
     enroll_k8s::{K8sEnrollConfig, handle_enroll_k8s},
     failover,
     ops_api::{
@@ -212,6 +212,13 @@ fn json_result<T: Serialize>(res: model::Result<T>) -> ControllerHttpResponse {
     }
 }
 
+fn proposal_result<T: Serialize>(res: Result<T, ProposeError>) -> ControllerHttpResponse {
+    match res {
+        Ok(reply) => ok_json(&reply),
+        Err(err) => propose_error_response(err),
+    }
+}
+
 fn json_arcs_result<T: Serialize>(res: model::Result<Vec<Arc<T>>>) -> ControllerHttpResponse {
     match res {
         Ok(val) => ok_json_arcs(&val),
@@ -306,7 +313,7 @@ impl Dispatch {
         .await
     }
 
-    async fn write<Req, F>(
+    async fn json<Req, F>(
         self,
         roles: &[PeerRole],
         label: &'static str,
@@ -323,27 +330,6 @@ impl Dispatch {
             label,
             |r| transport::http_json::parse_json_body(&r.body).map_err(error_response),
             move |peer, body| handler(&c, peer, body),
-        )
-        .await
-    }
-
-    async fn read_role<Req, F>(
-        self,
-        roles: &[PeerRole],
-        label: &'static str,
-        handler: F,
-    ) -> ControllerHttpResponse
-    where
-        Req: DeserializeOwned + Send + 'static,
-        F: FnOnce(&ConsensusEngine, PeerRole, Req) -> ControllerHttpResponse + Send + 'static,
-    {
-        let c = Arc::clone(&self.state.consensus);
-        dispatch_decoded(
-            self.req,
-            roles,
-            label,
-            |r| transport::http_json::parse_json_body(&r.body).map_err(error_response),
-            move |peer, body| handler(&c, peer.role, body),
         )
         .await
     }
@@ -408,23 +394,16 @@ impl Dispatch {
         Req: DeserializeOwned + Send + 'static,
         F: FnOnce(&ShieldService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
     {
-        let c = Arc::clone(&self.state.consensus);
-        dispatch_decoded(
-            self.req,
-            OPS_ADMIN_ROLES,
-            label,
-            |r| transport::http_json::parse_json_body(&r.body).map_err(error_response),
-            move |peer, body: Req| {
-                if let Err(err) = validate(&body) {
-                    return error_response(err);
-                }
-                if let Err(err) = c.require_leader() {
-                    return propose_error_response(err);
-                }
-                let svc = ShieldService::new(&c, peer.node_id, peer.role);
-                op(&svc, body)
-            },
-        )
+        self.json(OPS_ADMIN_ROLES, label, move |c, peer, body: Req| {
+            if let Err(err) = validate(&body) {
+                return error_response(err);
+            }
+            if let Err(err) = c.require_leader() {
+                return propose_error_response(err);
+            }
+            let svc = ShieldService::new(c, peer.node_id, peer.role);
+            op(&svc, body)
+        })
         .await
     }
 
@@ -443,8 +422,7 @@ impl Dispatch {
             (@arm $d:ident, roles ($roles:expr, $label:literal, $h:expr)) => { $d.roles_only($roles, $label, $h).await };
             (@arm $d:ident, req_id ($roles:expr, $label:literal, $h:expr)) => { $d.with_req_id($roles, $label, $h).await };
             (@arm $d:ident, optional ($roles:expr, $label:literal, $h:expr)) => { $d.optional($roles, $label, $h).await };
-            (@arm $d:ident, write ($roles:expr, $label:literal, $h:expr)) => { $d.write($roles, $label, $h).await };
-            (@arm $d:ident, read_role ($roles:expr, $label:literal, $h:expr)) => { $d.read_role($roles, $label, $h).await };
+            (@arm $d:ident, json ($roles:expr, $label:literal, $h:expr)) => { $d.json($roles, $label, $h).await };
             (@arm $d:ident, binary ($roles:expr, $label:literal, $dec:expr, $h:expr)) => { $d.binary($roles, $label, $dec, $h).await };
             (@arm $d:ident, ops_read ($roles:expr, $h:expr)) => { $d.ops_read($roles, $h).await };
             (@arm $d:ident, ops_read_blocking ($roles:expr, $label:literal, $h:expr)) => { $d.ops_read_blocking($roles, $label, $h).await };
@@ -464,10 +442,7 @@ impl Dispatch {
                     Ok(v) => v,
                     Err(err) => return error_response(err),
                 };
-                match self.state.consensus.handle_read_index_async(body).await {
-                    Ok(reply) => ok_json(&reply),
-                    Err(err) => propose_error_response(err),
-                }
+                proposal_result(self.state.consensus.handle_read_index_async(body).await)
             },
             ConsensusReplicate => consensus("consensus replicate worker failed", |c, b: ReplicatedBatch| json_result(c.replicate_batch(&b))),
 
@@ -527,20 +502,17 @@ impl Dispatch {
             // Topology, heartbeat & autopilot (11)
             TreePosition => optional(READ_AND_AGENT_ROLES, "tree-position worker failed", |s, p, b: TreePositionRequest| tree::handle_tree_position(&s.consensus, &p, b)),
             LivenessDelta => binary(&[PeerRole::Agent], "liveness-delta worker failed", binary_codec::decode_liveness_delta_request, |s, p, b| tree::handle_liveness_delta(&s.consensus, &p, b)),
-            PromotionAudit => write(&[PeerRole::Agent, PeerRole::Controller], "promotion-audit worker failed", |c, p, b: PromotionAuditRequest| failover::handle_promotion_audit(c, &p, b)),
-            Drain => write(ADMIN_ROLES, "drain worker failed", |c, p, b: DrainNodeRequest| autopilot::handle_drain(c, &p, b)),
-            PlacementPolicyUpsert => write(ADMIN_ROLES, "placement-policy worker failed", |c, p, b: PlacementPolicyRecord| autopilot::handle_upsert_placement_policy(c, &p, b)),
-            PlacementPolicyErasure => write(ADMIN_ROLES, "erasure policy worker failed", |c, p, b| autopilot::handle_update_erasure_policy(c, &p, b)),
+            PromotionAudit => json(&[PeerRole::Agent, PeerRole::Controller], "promotion-audit worker failed", |c, p, b: PromotionAuditRequest| failover::handle_promotion_audit(c, &p, b)),
+            Drain => json(ADMIN_ROLES, "drain worker failed", |c, p, b: DrainNodeRequest| autopilot::handle_drain(c, &p, b)),
+            PlacementPolicyUpsert => json(ADMIN_ROLES, "placement-policy worker failed", |c, p, b: PlacementPolicyRecord| autopilot::handle_upsert_placement_policy(c, &p, b)),
+            PlacementPolicyErasure => json(ADMIN_ROLES, "erasure policy worker failed", |c, p, b| autopilot::handle_update_erasure_policy(c, &p, b)),
             PlacementPolicyGet => optional(READ_AND_AGENT_ROLES, "placement-policy get worker failed", |s, _, b: PlacementPolicyGetRequest| autopilot::handle_get_placement_policy(&s.consensus, b)),
             ErasureStatus => roles(READ_AND_AGENT_ROLES, "erasure-status worker failed", |s| autopilot::handle_erasure_status(&s.consensus)),
             EventsList => roles(ADMIN_ROLES, "events worker failed", |s| autopilot::handle_list_events(&s.consensus)),
             Heartbeat => binary(&[PeerRole::Agent], "heartbeat worker failed", binary_codec::decode_heartbeat_batch_request, |s, p, b| {
                 heartbeat::handle_agent_heartbeat_batch(s, p, b, |cmd| s.consensus.propose(cmd))
             }),
-            AdminForceRecover => write(ADMIN_ROLES, "force-recover worker failed", |c, p, b: ForceRecoverRequest| match failover::execute_force_recover(c, &p, b) {
-                Ok(reply) => ok_json(&reply),
-                Err(err) => propose_error_response(err),
-            }),
+            AdminForceRecover => json(ADMIN_ROLES, "force-recover worker failed", |c, p, b: ForceRecoverRequest| proposal_result(failover::execute_force_recover(c, &p, b))),
 
             // Admin execute (1)
             AdminExecute => req_id(ADMIN_ROLES, "admin execute worker failed", |s, p, b: AdminOpRequest, r| match admin_proxy::execute_admin_op(&s.consensus, &p, b, r) {
@@ -550,33 +522,30 @@ impl Dispatch {
             }),
 
             // Tables & generations (16)
-            TablePublication => write(&[PeerRole::Agent], "publication worker failed", publication::dispatch),
-            TablesCreate => write(TABLE_MUTATE_ROLES, "table create worker failed", crud::handle_create_table),
-            TablesUpdate => write(TABLE_MUTATE_ROLES, "table update worker failed", crud::handle_update_table_schema),
-            TablesDescribe => read_role(TABLE_READ_ROLES, "table describe worker failed", crud::handle_describe_table),
+            TablePublication => json(&[PeerRole::Agent], "publication worker failed", publication::dispatch),
+            TablesCreate => json(TABLE_MUTATE_ROLES, "table create worker failed", crud::handle_create_table),
+            TablesUpdate => json(TABLE_MUTATE_ROLES, "table update worker failed", crud::handle_update_table_schema),
+            TablesDescribe => json(TABLE_READ_ROLES, "table describe worker failed", |c, p, b| crud::handle_describe_table(c, p.role, b)),
             TablesList => custom { table_api::handle_list_tables(&self.state.consensus, self.req).await },
-            TablesDelete => write(TABLE_MUTATE_ROLES, "table delete worker failed", crud::handle_delete_table),
-            TablesDirectory => read_role(TABLE_READ_ROLES, "table directory worker failed", crud::handle_table_directory),
-            TablesSplit => write(TABLE_ADMIN_ROLES, "table split worker failed", |c, p, b: SplitPartitionRequest| match execute_split_partition(c, &p, b) {
-                Ok(reply) => ok_json(&reply),
-                Err(err) => propose_error_response(err),
-            }),
-            TablesCompact => read_role(TABLE_ADMIN_ROLES, "table compact worker failed", crud::handle_compact_vectors),
-            TablesPlatformEnsure => write(platform_ids::PLATFORM_TABLE_ID_ROLES, "platform table ensure worker failed", platform_ids::handle_ensure_platform_table),
-            TablesPlatformAdopt => write(platform_ids::PLATFORM_TABLE_ID_ROLES, "platform table adopt worker failed", platform_ids::handle_adopt_platform_tables),
-            TablesBoundRagCreate => write(generations::GENERATION_OWNER_ROLES, "bound generation create failed", generations::create_bound),
-            TablesBoundRagDrop => write(generations::GENERATION_OWNER_ROLES, "bound generation drop failed", generations::drop_bound),
-            TablesGenerationCreate => write(generations::GENERATION_OWNER_ROLES, "table generation create worker failed", generations::handle_create_generation_table),
-            TablesGenerationSwap => write(generations::GENERATION_OWNER_ROLES, "table generation swap worker failed", generations::handle_swap_table_generation),
-            TablesGenerationDrop => write(generations::GENERATION_OWNER_ROLES, "table generation drop worker failed", generations::handle_drop_generation_table),
+            TablesDelete => json(TABLE_MUTATE_ROLES, "table delete worker failed", crud::handle_delete_table),
+            TablesDirectory => json(TABLE_READ_ROLES, "table directory worker failed", |c, p, b| crud::handle_table_directory(c, p.role, b)),
+            TablesSplit => json(TABLE_ADMIN_ROLES, "table split worker failed", |c, p, b: SplitPartitionRequest| proposal_result(execute_split_partition(c, &p, b))),
+            TablesCompact => json(TABLE_ADMIN_ROLES, "table compact worker failed", |c, p, b| crud::handle_compact_vectors(c, p.role, b)),
+            TablesPlatformEnsure => json(platform_ids::PLATFORM_TABLE_ID_ROLES, "platform table ensure worker failed", platform_ids::handle_ensure_platform_table),
+            TablesPlatformAdopt => json(platform_ids::PLATFORM_TABLE_ID_ROLES, "platform table adopt worker failed", platform_ids::handle_adopt_platform_tables),
+            TablesBoundRagCreate => json(generations::GENERATION_OWNER_ROLES, "bound generation create failed", generations::create_bound),
+            TablesBoundRagDrop => json(generations::GENERATION_OWNER_ROLES, "bound generation drop failed", generations::drop_bound),
+            TablesGenerationCreate => json(generations::GENERATION_OWNER_ROLES, "table generation create worker failed", generations::handle_create_generation_table),
+            TablesGenerationSwap => json(generations::GENERATION_OWNER_ROLES, "table generation swap worker failed", generations::handle_swap_table_generation),
+            TablesGenerationDrop => json(generations::GENERATION_OWNER_ROLES, "table generation drop worker failed", generations::handle_drop_generation_table),
 
             // Ops events & hooks (9)
             EventsOutbox => custom { lifecycle::handle_outbox(&self.state.consensus, self.req).await },
-            EventsIngest => write(OPS_EVENT_INGEST_ROLES, "ingest event worker failed", mutations::handle_ingest_outbox_event),
+            EventsIngest => json(OPS_EVENT_INGEST_ROLES, "ingest event worker failed", mutations::handle_ingest_outbox_event),
             EventsReplay => custom { lifecycle::handle_replay_outbox(&self.state.consensus, self.req).await },
             HooksList => ops_read(OPS_ADMIN_ROLES, |c| json_result(c.store().list_hooks())),
-            HooksUpsert => write(OPS_ADMIN_ROLES, "hook upsert worker failed", mutations::handle_upsert_hook),
-            HooksDelete => write(OPS_ADMIN_ROLES, "hook delete worker failed", mutations::handle_delete_hook),
+            HooksUpsert => json(OPS_ADMIN_ROLES, "hook upsert worker failed", mutations::handle_upsert_hook),
+            HooksDelete => json(OPS_ADMIN_ROLES, "hook delete worker failed", mutations::handle_delete_hook),
             HooksDlqList => custom { lifecycle::handle_list_hook_dlq(&self.state.consensus, self.req).await },
             HooksDlqReplay => custom { lifecycle::handle_replay_hook_dlq(&self.state.consensus, self.req).await },
             HooksTest => custom { lifecycle::handle_test_hook(&self.state.consensus, self.req).await },
@@ -608,21 +577,18 @@ impl Dispatch {
                 }
                 self.ops_read(OPS_ADMIN_ROLES, move |c| json_result(ops_svc::build_upgrade_plan(c, &body.target_version))).await
             },
-            OpsUpgradeVerify => write(OPS_ADMIN_ROLES, "upgrade verify worker failed", |c, peer, body: UpgradeTargetRequest| {
+            OpsUpgradeVerify => json(OPS_ADMIN_ROLES, "upgrade verify worker failed", |c, peer, body: UpgradeTargetRequest| {
                 if let Err(err) = body.validate() {
                     return error_response(err);
                 }
-                match ops_svc::verify_and_activate_upgrade(c, &peer, &body.target_version) {
-                    Ok(report) => ok_json(&report),
-                    Err(err) => propose_error_response(err),
-                }
+                proposal_result(ops_svc::verify_and_activate_upgrade(c, &peer, &body.target_version))
             }),
             OpsRuntimeLimits => ops_read(OPS_READ_ROLES, |c| ok_json(&c.store().runtime_limits())),
-            OpsQuotasUpsert => write(OPS_ADMIN_ROLES, "quota upsert worker failed", mutations::handle_upsert_quota),
+            OpsQuotasUpsert => json(OPS_ADMIN_ROLES, "quota upsert worker failed", mutations::handle_upsert_quota),
             OpsQuotasList => ops_read(OPS_READ_ROLES, |c| json_arcs_result(c.store().list_tenant_quotas())),
-            OpsIlmUpsert => write(OPS_ADMIN_ROLES, "ilm upsert worker failed", mutations::handle_upsert_ilm),
+            OpsIlmUpsert => json(OPS_ADMIN_ROLES, "ilm upsert worker failed", mutations::handle_upsert_ilm),
             OpsIlmList => ops_read(OPS_READ_ROLES, |c| json_arcs_result(c.store().list_ilm_policies())),
-            OpsStorageProfileUpsert => write(OPS_ADMIN_ROLES, "storage profile upsert worker failed", mutations::handle_upsert_storage_profile),
+            OpsStorageProfileUpsert => json(OPS_ADMIN_ROLES, "storage profile upsert worker failed", mutations::handle_upsert_storage_profile),
             OpsStorageProfileList => ops_read(OPS_READ_ROLES, |c| json_arcs_result(c.store().list_storage_profiles())),
             OpsStorageProfileGet => custom {
                 if let Err(resp) = require_roles(self.req.peer_principal(), OPS_READ_ROLES) {
@@ -641,15 +607,15 @@ impl Dispatch {
                     Err(err) => error_response(err),
                 }).await
             },
-            OpsStorageProfileDelete => write(OPS_ADMIN_ROLES, "storage profile delete worker failed", mutations::handle_delete_storage_profile),
-            OpsStorageProfileBind => write(OPS_ADMIN_ROLES, "storage profile bind worker failed", mutations::handle_bind_bucket_profile),
+            OpsStorageProfileDelete => json(OPS_ADMIN_ROLES, "storage profile delete worker failed", mutations::handle_delete_storage_profile),
+            OpsStorageProfileBind => json(OPS_ADMIN_ROLES, "storage profile bind worker failed", mutations::handle_bind_bucket_profile),
             OpsStorageProfileBindingsList => ops_read(OPS_READ_ROLES, |c| json_arcs_result(c.store().list_bucket_profile_bindings())),
-            OpsBackupsScheduleUpsert => write(OPS_ADMIN_ROLES, "backup schedule upsert worker failed", mutations::handle_upsert_schedule),
+            OpsBackupsScheduleUpsert => json(OPS_ADMIN_ROLES, "backup schedule upsert worker failed", mutations::handle_upsert_schedule),
             OpsBackupsScheduleList => ops_read(OPS_READ_ROLES, |c| json_arcs_result(c.store().list_snapshot_schedules())),
             OpsAuthGet => ops_read(OPS_ADMIN_ROLES, |c| ok_json(&c.store().external_auth_config())),
             OpsAuthRuntime => ops_read(OPS_CONSOLE_ONLY_ROLES, |c| ok_json(&c.store().external_auth_runtime_config())),
-            OpsAuthUpsert => write(OPS_ADMIN_ROLES, "external auth upsert worker failed", mutations::handle_upsert_external_auth),
-            OpsAuthScimRotate => write(OPS_ADMIN_ROLES, "scim token rotate worker failed", |c, p, _: serde_json::Value| mutations::handle_rotate_scim_token(c, p)),
+            OpsAuthUpsert => json(OPS_ADMIN_ROLES, "external auth upsert worker failed", mutations::handle_upsert_external_auth),
+            OpsAuthScimRotate => json(OPS_ADMIN_ROLES, "scim token rotate worker failed", |c, p, _: serde_json::Value| mutations::handle_rotate_scim_token(c, p)),
 
             // Ops shield (7)
             OpsShieldStatus => custom {
