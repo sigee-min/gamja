@@ -39,7 +39,6 @@ use state::{
     owned_override_path, prepare_state_env, purge_state_dir, resolve_admin_password_path,
 };
 use std::{
-    collections::BTreeSet,
     ffi::OsString,
     fs::File,
     path::{Path, PathBuf},
@@ -176,14 +175,11 @@ pub(crate) fn verify_project_ownership(
 }
 
 struct AcquiredProject {
+    project_guard: std::sync::Arc<File>,
     _state_guard: File,
-    project_guard: File,
-    abs_state_dir: PathBuf,
     compose_dir: PathBuf,
-    project: String,
-    profile: StackProfile,
-    owner_id: String,
-    saved: Option<StackState>,
+    abs_state_dir: PathBuf,
+    stack: StackState,
     inventory: ProjectInventory,
 }
 
@@ -205,9 +201,8 @@ fn acquire_project(
     let state_guard = state::lock_state_dir(&abs_state_dir)?;
     let saved = StackState::load(&abs_state_dir)?;
 
-    let (owner_id, profile, compose_dir, project, expected_owner) = if let Some(existing) =
-        saved.as_ref()
-    {
+    let existed = saved.is_some();
+    let (stack, compose_dir) = if let Some(existing) = saved {
         if let Some(req_profile) = requested_profile
             && req_profile != existing.profile
         {
@@ -239,13 +234,7 @@ fn acquire_project(
             &existing.compose_dir,
             &abs_state_dir,
         )?;
-        (
-            existing.owner_id.clone(),
-            existing.profile,
-            compose_dir,
-            existing.project.clone(),
-            Some(existing.owner_id.clone()),
-        )
+        (existing, compose_dir)
     } else {
         if let Some(msg) = missing_state_err {
             return Err(Error::InvalidArgument(
@@ -261,66 +250,69 @@ fn acquire_project(
         let project = requested_project
             .map(str::to_owned)
             .unwrap_or_else(|| compose_project_name(&compose_dir));
-        (generate_owner_id()?, profile, compose_dir, project, None)
+        let stack = StackState {
+            owner_id: generate_owner_id()?,
+            profile,
+            compose_dir: compose_dir.clone(),
+            project,
+            with: Vec::new(),
+            owned_files: Default::default(),
+            pending_direct_tls_files: Default::default(),
+            node_ids: Default::default(),
+            pending_owner_override_sha256: None,
+            staging: None,
+        };
+        (stack, compose_dir)
     };
 
-    let project_guard = runner.lock_project(&project)?;
-    if StackState::load(&abs_state_dir)? != saved {
+    let project_guard = runner.lock_project(&stack.project)?;
+    if StackState::load(&abs_state_dir)?.as_ref() != existed.then_some(&stack) {
         return Err(Error::Conflict(
             "local stack state changed during project acquisition".into(),
         ));
     }
-    let inventory =
-        verify_project_ownership(runner, &project, expected_owner.as_deref(), &abs_state_dir)?;
+    let inventory = verify_project_ownership(
+        runner,
+        &stack.project,
+        existed.then_some(stack.owner_id.as_str()),
+        &abs_state_dir,
+    )?;
 
     Ok(AcquiredProject {
+        project_guard: project_guard.into(),
         _state_guard: state_guard,
-        project_guard,
-        abs_state_dir,
         compose_dir,
-        project,
-        profile,
-        owner_id,
-        saved,
+        abs_state_dir,
+        stack,
         inventory,
     })
 }
 
-fn build_existing_context(
-    saved: Option<StackState>,
-    abs_state_dir: &Path,
-    compose_dir: PathBuf,
-    project_guard: File,
-) -> Result<(StackState, EnvFile, PathBuf, ComposeContext)> {
-    let saved = saved
-        .ok_or_else(|| Error::backend_message("existing stack state missing after acquisition"))?;
-    let env_path = abs_state_dir.join(ENV_FILE_NAME);
-    let env_file = EnvFile::load(&env_path)?.unwrap_or_default();
-    let ctx = ComposeContext {
-        compose_dir: compose_dir.clone(),
-        env_file: state::compose_env_path(abs_state_dir, &compose_dir)?,
-        project: saved.project.clone(),
-        profile: saved.profile,
-        with: saved.with.clone(),
-        cli_image: resolve_cli_image(&env_file),
-        owner_override_file: owned_override_path(abs_state_dir, &saved)?,
-        project_lock: Some(project_guard.into()),
-    };
-    Ok((saved, env_file, env_path, ctx))
+impl AcquiredProject {
+    fn compose_context(&self, cli_image: String) -> Result<ComposeContext> {
+        Ok(ComposeContext {
+            compose_dir: self.compose_dir.clone(),
+            env_file: state::compose_env_path(&self.abs_state_dir, &self.compose_dir)?,
+            project: self.stack.project.clone(),
+            profile: self.stack.profile,
+            with: self.stack.with.clone(),
+            cli_image,
+            owner_override_file: None,
+            project_lock: Some(self.project_guard.clone()),
+        })
+    }
+
+    fn existing_context(&self) -> Result<(EnvFile, PathBuf, ComposeContext)> {
+        let env_path = self.abs_state_dir.join(ENV_FILE_NAME);
+        let env_file = EnvFile::load(&env_path)?.unwrap_or_default();
+        let mut ctx = self.compose_context(resolve_cli_image(&env_file))?;
+        ctx.owner_override_file = owned_override_path(&self.abs_state_dir, &self.stack)?;
+        Ok((env_file, env_path, ctx))
+    }
 }
 
 pub fn execute_up(runner: &DockerComposeRunner, args: &UpArgs) -> Result<UpSummary> {
-    let AcquiredProject {
-        _state_guard,
-        project_guard,
-        abs_state_dir,
-        compose_dir,
-        project,
-        profile,
-        owner_id,
-        saved,
-        inventory: initial_inventory,
-    } = acquire_project(
+    let mut acquired = acquire_project(
         runner,
         args.state_dir.as_deref(),
         args.profile,
@@ -328,80 +320,44 @@ pub fn execute_up(runner: &DockerComposeRunner, args: &UpArgs) -> Result<UpSumma
         args.compose_dir.as_deref(),
         None,
     )?;
-    let prior_owned_files = saved
-        .as_ref()
-        .map(|s| s.owned_files.clone())
-        .unwrap_or_default();
+    let stack = &mut acquired.stack;
+    let profile = stack.profile;
+    stack.with.extend_from_slice(&args.with);
+    let mut seen = std::collections::BTreeSet::new();
+    stack.with.retain(|service| seen.insert(*service));
+    validate_with_services(&acquired.compose_dir, &stack.with)?;
+    let workloads = enabled_workloads(profile, &stack.with);
 
-    let with = merge_with_services(saved.as_ref().map(|s| s.with.as_slice()), &args.with);
-    validate_with_services(&compose_dir, &with)?;
-    let workloads = enabled_workloads(profile, &with);
-
-    let owner_override_path = abs_state_dir.join(OWNER_OVERRIDE_FILE_NAME);
-    let pending_override_sha = saved
-        .as_ref()
-        .and_then(|s| s.pending_owner_override_sha256.as_deref());
     state::validate_owner_override_path(
-        &owner_override_path,
-        &prior_owned_files,
-        pending_override_sha,
+        &acquired.abs_state_dir.join(OWNER_OVERRIDE_FILE_NAME),
+        &stack.owned_files,
+        stack.pending_owner_override_sha256.as_deref(),
     )?;
 
-    let mut ctx = ComposeContext {
-        compose_dir: compose_dir.clone(),
-        env_file: state::compose_env_path(&abs_state_dir, &compose_dir)?,
-        project: project.clone(),
-        profile,
-        with: with.clone(),
-        cli_image: DEFAULT_CLI_IMAGE.to_owned(),
-        owner_override_file: None,
-        project_lock: Some(project_guard.into()),
-    };
-    // Carry forward recorded identities for existing workloads so later invocations preserve
-    // enrolled node IDs even if original interpolation inputs change; resolve only new workloads.
-    let mut effective_node_ids = saved
-        .as_ref()
-        .map(|s| s.node_ids.clone())
-        .unwrap_or_default();
+    let mut ctx = acquired.compose_context(DEFAULT_CLI_IMAGE.to_owned())?;
+    let mut stack = acquired.stack;
+    stack.compose_dir = acquired.compose_dir;
+    let abs_state_dir = acquired.abs_state_dir;
+    // Resolve only new workloads so interpolation changes cannot replace enrolled identities.
     let unresolved_workloads: Vec<ServiceSpec> = workloads
         .iter()
         .copied()
-        .filter(|w| !effective_node_ids.contains_key(w.service))
+        .filter(|w| !stack.node_ids.contains_key(w.service))
         .collect();
     if !unresolved_workloads.is_empty() {
-        effective_node_ids.extend(runner.resolve_node_ids(&ctx, &unresolved_workloads)?);
+        stack
+            .node_ids
+            .extend(runner.resolve_node_ids(&ctx, &unresolved_workloads)?);
     }
-    let owner_override_yaml =
-        render_owner_override_yaml(&compose_dir, profile, &owner_id, &effective_node_ids)?;
-
-    let (pending_direct_tls_files, pending_owner_override_sha256, staging) = match saved {
-        Some(state) => (
-            state.pending_direct_tls_files,
-            state.pending_owner_override_sha256,
-            state.staging,
-        ),
-        None => (BTreeSet::new(), None, None),
-    };
-    let mut stack_state = StackState {
-        owner_id,
+    let owner_override_yaml = render_owner_override_yaml(
+        &stack.compose_dir,
         profile,
-        with,
-        compose_dir,
-        project: project.clone(),
-        owned_files: prior_owned_files,
-        pending_direct_tls_files,
-        node_ids: effective_node_ids.clone(),
-        pending_owner_override_sha256,
-        staging,
-    };
-    let mut prepared = prepare_state_env(
-        &abs_state_dir,
-        &mut stack_state,
-        &workloads,
-        &effective_node_ids,
+        &stack.owner_id,
+        &stack.node_ids,
     )?;
+    let mut prepared = prepare_state_env(&abs_state_dir, &mut stack, &workloads)?;
     let owner_override_path =
-        state::publish_owner_override(&abs_state_dir, &mut stack_state, &owner_override_yaml)?;
+        state::publish_owner_override(&abs_state_dir, &mut stack, &owner_override_yaml)?;
 
     ctx.env_file = prepared.env_path.clone();
     ctx.cli_image = resolve_cli_image(&prepared.env_file);
@@ -421,7 +377,7 @@ pub fn execute_up(runner: &DockerComposeRunner, args: &UpArgs) -> Result<UpSumma
         started_services.extend(services.iter().map(|s| (*s).to_owned()));
         Ok(())
     };
-    let mut existing_volumes = index_project_volumes(&initial_inventory.volumes);
+    let mut existing_volumes = index_project_volumes(&acquired.inventory.volumes);
 
     ensure_initialized_targets(runner, &ctx, profile, &mut existing_volumes)?;
 
@@ -447,7 +403,7 @@ pub fn execute_up(runner: &DockerComposeRunner, args: &UpArgs) -> Result<UpSumma
                 Error::backend_message("controller profile missing seeds URL".to_owned())
             })?;
 
-            existing_volumes = index_project_volumes(&runner.list_project_volumes(&project)?);
+            existing_volumes = index_project_volumes(&runner.list_project_volumes(&stack.project)?);
             let controller_ca_pem = runner.read_controller_ca_pem(
                 &ctx,
                 controller_svc,
@@ -460,7 +416,7 @@ pub fn execute_up(runner: &DockerComposeRunner, args: &UpArgs) -> Result<UpSumma
             let token_keys = resolve_service_token_env_keys(&ctx.compose_dir, profile)?;
             let mut env_dirty = false;
             for svc in &workloads_to_start {
-                let effective_node_id = effective_node_ids.get(svc.service).ok_or_else(|| {
+                let effective_node_id = stack.node_ids.get(svc.service).ok_or_else(|| {
                     Error::backend_message(format!(
                         "Compose identity missing for `{}`",
                         svc.service
@@ -519,7 +475,7 @@ pub fn execute_up(runner: &DockerComposeRunner, args: &UpArgs) -> Result<UpSumma
     let endpoints: StackEndpoints = derive_endpoints(&prepared.env_file, &prepared.admin_pw_path);
     Ok(UpSummary {
         profile: profile.as_str().to_owned(),
-        project,
+        project: stack.project,
         state_dir: abs_state_dir,
         user_console_url: endpoints.user_console_url,
         admin_console_url: endpoints.admin_console_url,
@@ -541,12 +497,8 @@ pub fn execute_down(runner: &DockerComposeRunner, args: &DownArgs) -> Result<Dow
         args.compose_dir.as_deref(),
         Some("no managed Gamja stack found"),
     )?;
-    let (saved, _env_file, env_path, ctx) = build_existing_context(
-        acquired.saved,
-        &acquired.abs_state_dir,
-        acquired.compose_dir,
-        acquired.project_guard,
-    )?;
+    let (_env_file, env_path, ctx) = acquired.existing_context()?;
+    let saved = acquired.stack;
 
     // Refuse `down --purge` without `--volumes` whenever ANY persistent volume is retained:
     // deleting `state.json` and `.env` would strand ordinary volumes (breaking future `up`/`down`
@@ -606,12 +558,8 @@ pub fn execute_status(
         args.compose_dir.as_deref(),
         Some("no local Gamja stack found"),
     )?;
-    let (saved, env_file, _env_path, ctx) = build_existing_context(
-        acquired.saved,
-        &acquired.abs_state_dir,
-        acquired.compose_dir,
-        acquired.project_guard,
-    )?;
+    let (env_file, _env_path, ctx) = acquired.existing_context()?;
+    let saved = acquired.stack;
 
     let ps_by_service = runner.compose_ps(&ctx)?;
     let workloads = enabled_workloads(saved.profile, &saved.with);
@@ -696,23 +644,6 @@ pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
     ca == cb
 }
 
-fn merge_with_services(
-    saved: Option<&[OptionalService]>,
-    explicit: &[OptionalService],
-) -> Vec<OptionalService> {
-    let mut seen = 0u16;
-    let cap = saved.map_or(0, <[OptionalService]>::len) + explicit.len();
-    let mut out = Vec::with_capacity(cap.min(OptionalService::CATALOG.len()));
-    for &s in saved.into_iter().flatten().chain(explicit) {
-        let bit = 1u16 << (s as usize);
-        if seen & bit == 0 {
-            seen |= bit;
-            out.push(s);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::{OptionalService::*, *};
@@ -741,9 +672,6 @@ mod tests {
         assert_eq!(OptionalService::parse("VAULT").unwrap(), IdVault);
         let e = "invalid argument: unknown --with service `foo` (expected one of: nfs, registry, webdav, table, sqs, function, rdb, id-vault, kvstore)";
         assert_eq!(OptionalService::parse(" FOO ").unwrap_err().to_string(), e);
-        let m = merge_with_services(Some(&[Rdb, IdVault, Rdb]), &[Nfs, Rdb]);
-        assert_eq!(m, [Rdb, IdVault, Nfs]);
-        assert!(merge_with_services(None, &[]).is_empty());
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/deploy/docker");
         assert_eq!(all_defined_down_profiles(&dir)[1..], p);
     }

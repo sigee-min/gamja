@@ -19,7 +19,6 @@ use pki::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     fs,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
@@ -78,16 +77,25 @@ impl DirectCaSeed {
     }
 }
 
+impl StackState {
+    fn direct_node_id(&self, service: &ServiceSpec) -> &str {
+        self.node_ids
+            .get(service.service)
+            .map(String::as_str)
+            .unwrap_or(service.node_id)
+    }
+}
+
 pub(crate) fn reconcile_direct_tls_material(
     state_dir: &Path,
     stack: &mut StackState,
     env_file: &EnvFile,
     workloads: &[ServiceSpec],
-    effective_node_ids: &BTreeMap<String, String>,
 ) -> Result<PathBuf> {
     let secrets_dir = state_dir.join(SECRETS_DIR_NAME);
     let managed_root = secrets_dir.join(DIRECT_TLS_DIR_NAME);
-    let agent_node_id = effective_node_ids
+    let agent_node_id = stack
+        .node_ids
         .get("gamja-agent")
         .map(String::as_str)
         .unwrap_or("gamja-agent-1");
@@ -114,12 +122,7 @@ pub(crate) fn reconcile_direct_tls_material(
             .canonicalize()
             .unwrap_or_else(|_| managed_root.clone());
         if norm_configured != norm_managed {
-            validate_external_direct_tls_tree(
-                &configured_path,
-                workloads,
-                agent_node_id,
-                effective_node_ids,
-            )?;
+            validate_external_direct_tls_tree(&configured_path, workloads, agent_node_id, stack)?;
             return Ok(configured_path);
         }
     }
@@ -144,17 +147,14 @@ pub(crate) fn reconcile_direct_tls_material(
 
     let mut to_issue = Vec::new();
     if root_ca_pin.is_none() {
-        to_issue.push((None, agent_node_id));
+        to_issue.push((None, agent_node_id.to_owned()));
     }
     for svc in workloads.iter().filter(|svc| !svc.direct_uses_root_tls) {
-        let node_id = effective_node_ids
-            .get(svc.service)
-            .map(String::as_str)
-            .unwrap_or(svc.node_id);
+        let node_id = stack.direct_node_id(svc);
         let leaf_dir = managed_root.join(svc.service);
         if path_absent(&leaf_dir)? || incomplete_pending_leaf(&leaf_dir, Some(svc.service), stack)?
         {
-            to_issue.push((Some(svc), node_id));
+            to_issue.push((Some(svc), node_id.to_owned()));
         } else {
             let pin = root_ca_pin.as_ref().ok_or_else(|| {
                 Error::Conflict(
@@ -240,9 +240,9 @@ pub(crate) fn reconcile_direct_tls_material(
     for (idx, (service, node_id)) in to_issue.into_iter().enumerate() {
         let serial = start_serial + idx as u64;
         if let Some(svc) = service {
-            write_direct_service_leaf(&mut publication, serial, svc, node_id)?;
+            write_direct_service_leaf(&mut publication, serial, svc, &node_id)?;
         } else {
-            write_direct_agent_root_leaf(&mut publication, serial, node_id)?;
+            write_direct_agent_root_leaf(&mut publication, serial, &node_id)?;
         }
     }
     finish_leaf_publication(state_dir, stack)?;
@@ -311,7 +311,7 @@ fn validate_external_direct_tls_tree(
     tls_root: &Path,
     workloads: &[ServiceSpec],
     agent_node_id: &str,
-    effective_node_ids: &BTreeMap<String, String>,
+    stack: &StackState,
 ) -> Result<()> {
     let root_ca_pin = validate_direct_leaf_dir(
         tls_root,
@@ -324,10 +324,7 @@ fn validate_external_direct_tls_tree(
         if svc.direct_uses_root_tls {
             continue;
         }
-        let node_id = effective_node_ids
-            .get(svc.service)
-            .map(String::as_str)
-            .unwrap_or(svc.node_id);
+        let node_id = stack.direct_node_id(svc);
         validate_direct_leaf_dir(
             &tls_root.join(svc.service),
             svc.service,
