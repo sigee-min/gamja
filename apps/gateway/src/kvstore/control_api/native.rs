@@ -19,7 +19,7 @@ use kvstore::{ClusterPage, KvstoreClusterRecord, validate_cluster_id};
 use model::ErrorKind;
 use serde::Serialize;
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 const COLLECTION_PATH: &str = "/v1/kvstore/clusters";
 const ITEM_PREFIX: &str = "/v1/kvstore/clusters/";
@@ -29,32 +29,22 @@ struct NativeClusterView {
     #[serde(flatten)]
     identity: Option<kvstore::control::ClusterIdentity>,
     arn: String,
-    namespace: String,
-    cluster_id: String,
-    status: String,
-    engine: String,
-    endpoint_host: String,
-    endpoint_port: u16,
-    tls_enabled: bool,
-    created_at_secs: u64,
-    tags: BTreeMap<String, String>,
+    #[serde(flatten)]
+    record: KvstoreClusterRecord,
 }
 
 impl NativeClusterView {
-    fn from_record(region: &str, rec: KvstoreClusterRecord) -> Self {
-        let arn = Arn::kvstore_cluster(region, &rec.namespace, &rec.cluster_id).to_gamja_arn();
+    fn from_record(
+        region: &str,
+        record: KvstoreClusterRecord,
+        identity: Option<kvstore::control::ClusterIdentity>,
+    ) -> Self {
+        let arn =
+            Arn::kvstore_cluster(region, &record.namespace, &record.cluster_id).to_gamja_arn();
         Self {
-            identity: None,
+            identity,
             arn,
-            namespace: rec.namespace,
-            cluster_id: rec.cluster_id,
-            status: rec.status,
-            engine: rec.engine,
-            endpoint_host: rec.endpoint_host,
-            endpoint_port: rec.endpoint_port,
-            tls_enabled: rec.tls_enabled,
-            created_at_secs: rec.created_at_secs,
-            tags: rec.tags,
+            record,
         }
     }
 }
@@ -228,27 +218,21 @@ pub(crate) async fn handle_native(
             } else {
                 StatusCode::OK
             };
-            json_ok(
+            json_response(
                 status,
-                &NativeClusterView::from_record(&app.region, rec),
+                &NativeClusterView::from_record(&app.region, rec, None),
                 req.req_id,
             )
         }
         Ok(ControlOutput::Page(page)) => list_response(&app.region, page, req.req_id),
-        Ok(ControlOutput::Snapshot(Some((rec, identity)))) => json_ok(
+        Ok(ControlOutput::Snapshot(Some((rec, identity)))) => json_response(
             StatusCode::OK,
-            &NativeClusterView {
-                identity,
-                ..NativeClusterView::from_record(&app.region, rec)
-            },
+            &NativeClusterView::from_record(&app.region, rec, identity),
             req.req_id,
         ),
-        Ok(ControlOutput::Snapshot(None) | ControlOutput::OptionalCluster(None)) => json_error(
-            StatusCode::NOT_FOUND,
-            "NotFound",
-            "KVStore cluster not found",
-            req.req_id,
-        ),
+        Ok(ControlOutput::Snapshot(None) | ControlOutput::OptionalCluster(None)) => {
+            op_error_response(ControlError::Store(model::Error::NotFound), req.req_id)
+        }
         Ok(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalError",
@@ -298,11 +282,11 @@ fn list_response(region: &str, page: ClusterPage, req_id: &str) -> Response<Full
         clusters: page
             .records
             .into_iter()
-            .map(|record| NativeClusterView::from_record(region, record))
+            .map(|record| NativeClusterView::from_record(region, record, None))
             .collect(),
         next_token: page.next_token,
     };
-    json_ok(StatusCode::OK, &view, req_id)
+    json_response(StatusCode::OK, &view, req_id)
 }
 
 fn list_params(query: &str) -> model::Result<(Option<usize>, Option<String>)> {
@@ -367,7 +351,11 @@ fn op_error_response(err: ControlError, req_id: &str) -> Response<Full<Bytes>> {
     json_error(status, code, &msg, req_id)
 }
 
-fn json_ok<T: Serialize>(status: StatusCode, value: &T, req_id: &str) -> Response<Full<Bytes>> {
+fn json_response<T: Serialize>(
+    status: StatusCode,
+    value: &T,
+    req_id: &str,
+) -> Response<Full<Bytes>> {
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     response_with_request_id(status, "application/json", body, req_id)
 }
@@ -378,10 +366,9 @@ pub(crate) fn json_error(
     message: &str,
     req_id: &str,
 ) -> Response<Full<Bytes>> {
-    let body = serde_json::to_vec(&json!({
+    let body = json!({
         "error": { "code": code, "message": message },
         "RequestId": req_id,
-    }))
-    .unwrap_or_else(|_| b"{}".to_vec());
-    response_with_request_id(status, "application/json", body, req_id)
+    });
+    json_response(status, &body, req_id)
 }
