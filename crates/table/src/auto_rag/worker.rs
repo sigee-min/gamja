@@ -270,6 +270,12 @@ pub struct AutoRagWorker {
     pub(super) worker_lock: Arc<Mutex<()>>,
 }
 
+enum ReplayOutcome {
+    Missing,
+    Pending,
+    Recovered(String),
+}
+
 impl AutoRagWorker {
     /// Create a worker wired with a custom [`Embedder`] (Mode 1 or Mode 2).
     pub fn new(engine: TableEngine, embedder: Arc<dyn Embedder>) -> Self {
@@ -616,65 +622,56 @@ impl AutoRagWorker {
         }
         io::with_class(io::Class::Background, || {
             let mut report = AutoRagDlqReplayReport::default();
-            if let (Some(policy), Some(entry)) = (policy_id, entry_id) {
-                let key = dlq_key(policy, entry);
-                self.replay_record(&key, &mut report, expected, true)?;
-                return Ok(report);
-            }
             let prefix = dlq_prefix(policy_id);
             let mut after = None;
             while report.attempted < limit {
-                let count = DLQ_PAGE_SIZE.min(limit - report.attempted);
-                let page = self.engine.store().snapshot()?.scan_prefix(
-                    &prefix,
-                    after.as_deref(),
-                    count,
-                )?;
-                after = page.next_cursor.clone();
-                let keys: Vec<Vec<u8>> = page.into_entries().map(|(key, _)| key).collect();
+                let keys = if let (Some(policy), Some(entry)) = (policy_id, entry_id) {
+                    vec![dlq_key(policy, entry)]
+                } else {
+                    let count = DLQ_PAGE_SIZE.min(limit - report.attempted);
+                    let page = self.engine.store().snapshot()?.scan_prefix(
+                        &prefix,
+                        after.as_deref(),
+                        count,
+                    )?;
+                    after = page.next_cursor.clone();
+                    page.into_entries().map(|(key, _)| key).collect()
+                };
                 for key in keys {
-                    self.replay_record(&key, &mut report, expected, false)?;
-                    if report.attempted == limit {
-                        break;
+                    let guard = self.worker_lock.lock();
+                    let result = self.replay_record_locked(&key, expected);
+                    parking_lot::MutexGuard::unlock_fair(guard);
+                    match result? {
+                        ReplayOutcome::Missing if entry_id.is_some() => {
+                            return Err(Error::NotFound);
+                        }
+                        ReplayOutcome::Missing => continue,
+                        ReplayOutcome::Pending => report.still_failing += 1,
+                        ReplayOutcome::Recovered(id) => report.replayed_ids.push(id),
                     }
+                    report.attempted += 1;
                 }
                 if after.is_none() {
                     break;
                 }
             }
+            report.recovered = report.replayed_ids.len();
             Ok(report)
         })
-    }
-
-    fn replay_record(
-        &self,
-        key: &[u8],
-        report: &mut AutoRagDlqReplayReport,
-        expected: Option<&contracts::auto_rag::PolicyBinding>,
-        exact: bool,
-    ) -> Result<()> {
-        let guard = self.worker_lock.lock();
-        let result = self.replay_record_locked(key, report, expected, exact);
-        parking_lot::MutexGuard::unlock_fair(guard);
-        result
     }
 
     fn replay_record_locked(
         &self,
         key: &[u8],
-        report: &mut AutoRagDlqReplayReport,
         expected: Option<&contracts::auto_rag::PolicyBinding>,
-        exact: bool,
-    ) -> Result<()> {
+    ) -> Result<ReplayOutcome> {
         let snap = self.engine.store().snapshot()?;
         let Some(raw) = snap.get(key)? else {
-            return if exact { Err(Error::NotFound) } else { Ok(()) };
+            return Ok(ReplayOutcome::Missing);
         };
         let (policy_id, entry_id) = dlq_identity(key)?;
-        report.attempted += 1;
         let Some(policy) = load_policy_snap(&snap, policy_id)? else {
-            report.still_failing += 1;
-            return Ok(());
+            return Ok(ReplayOutcome::Pending);
         };
         if let Some(binding) = expected {
             binding.check(&policy)?;
@@ -697,24 +694,19 @@ impl AutoRagWorker {
                 Some(dataset)
             }
             DlqSource::Offline if !self.has_source() && !bucket => None,
-            _ => {
-                report.still_failing += 1;
-                return Ok(());
-            }
+            _ => return Ok(ReplayOutcome::Pending),
         };
         if !policy.matches_object(&rec.event.bucket, &rec.event.object_key)
             || (bucket && dlq_entry_id(&policy, &rec.event.event_id)? != entry_id)
         {
-            report.still_failing += 1;
-            return Ok(());
+            return Ok(ReplayOutcome::Pending);
         }
         let (target, generation) = if bucket {
             let Some(job) = job.filter(|j| {
                 j.policy_id == policy_id
                     && j.active_provider_fingerprint == policy.provider_fingerprint()
             }) else {
-                report.still_failing += 1;
-                return Ok(());
+                return Ok(ReplayOutcome::Pending);
             };
             (Some(job.active_table_id), job.active_generation)
         } else {
@@ -733,13 +725,8 @@ impl AutoRagWorker {
                 &policy, &rec.event, target, generation, completion,
             ) {
                 Ok(success) => {
-                    if worker.finish_publication(&success.intent)? {
-                        report.recovered += 1;
-                        report.replayed_ids.push(entry_id.to_owned());
-                    } else if pass == 0 {
+                    if !worker.finish_publication(&success.intent)? {
                         continue;
-                    } else {
-                        report.still_failing += 1;
                     }
                 }
                 Err(Error::Conflict(ref reason))
@@ -755,8 +742,6 @@ impl AutoRagWorker {
                         }) =>
                 {
                     self.clear_absent_delete(&policy, &rec.event, key, &raw)?;
-                    report.recovered += 1;
-                    report.replayed_ids.push(entry_id.to_owned());
                 }
                 Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
                 Err(err) => {
@@ -764,12 +749,12 @@ impl AutoRagWorker {
                     rec.entry.error = bound_dlq_error(&err.to_string());
                     rec.entry.failed_at_ms = now_ms();
                     self.commit_dlq_failure(&policy, &rec, Some(&raw))?;
-                    report.still_failing += 1;
+                    return Ok(ReplayOutcome::Pending);
                 }
             }
-            break;
+            return Ok(ReplayOutcome::Recovered(entry_id.to_owned()));
         }
-        Ok(())
+        Ok(ReplayOutcome::Pending)
     }
 
     pub(super) fn record_policy_error_locked(
