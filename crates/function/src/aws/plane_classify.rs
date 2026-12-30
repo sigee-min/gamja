@@ -111,24 +111,6 @@ fn normalize_path(path: &str) -> &str {
     path.strip_suffix('/').unwrap_or(path)
 }
 
-/// Split the path below `prefix` into decoded segments, or `None` outside `prefix`.
-fn decode_segments(path: &str, prefix: &str) -> FunctionResult<Option<Vec<String>>> {
-    let Some(rest) = path.strip_prefix(prefix) else {
-        return Ok(None);
-    };
-    if rest.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    let Some(rest) = rest.strip_prefix('/') else {
-        return Ok(None);
-    };
-    let segments = rest
-        .split('/')
-        .map(|seg| percent_decode_utf8(seg).map_err(FunctionError::from))
-        .collect::<FunctionResult<_>>()?;
-    Ok(Some(segments))
-}
-
 fn invocation_type(headers: &HeaderMap) -> FunctionResult<InvocationType> {
     match header_str(headers, &X_AMZ_INVOCATION_TYPE)? {
         None => Ok(InvocationType::default()),
@@ -237,6 +219,8 @@ fn plane_kind(matched: &FunctionResult<RouteMatch>) -> RoutePlaneKind {
 
 /// Match a Lambda HTTP request against the canonical method+segment route table.
 fn match_route(method: &Method, path: &str, headers: &HeaderMap) -> FunctionResult<RouteMatch> {
+    use RouteMatch::*;
+
     let path = normalize_path(path);
     if let Some(target) = header_str(headers, &X_AMZ_TARGET)?
         && let Some(op) = target.strip_prefix(GAMJA_FUNCTION_TARGET_PREFIX)
@@ -252,105 +236,98 @@ fn match_route(method: &Method, path: &str, headers: &HeaderMap) -> FunctionResu
             ));
         }
         return match op {
-            "ListInvocations" => Ok(RouteMatch::ListInvocations),
-            "GetInvocation" => Ok(RouteMatch::GetInvocation),
-            "ListDeadLetters" => Ok(RouteMatch::ListDeadLetters),
-            "RedriveDeadLetters" => Ok(RouteMatch::RedriveDeadLetters),
+            "ListInvocations" => Ok(ListInvocations),
+            "GetInvocation" => Ok(GetInvocation),
+            "ListDeadLetters" => Ok(ListDeadLetters),
+            "RedriveDeadLetters" => Ok(RedriveDeadLetters),
             _ => Err(FunctionError::ResourceNotFound(format!(
                 "Unknown GamjaFunction API operation '{op}'"
             ))),
         };
     }
 
-    if let Some(segments) = decode_segments(path, FUNCTIONS_PREFIX)? {
-        let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
-        return match (method.as_str(), segs.as_slice()) {
-            ("POST", []) => Ok(RouteMatch::CreateFunction),
-            ("GET", []) => Ok(RouteMatch::ListFunctions),
-            ("GET", [name]) => Ok(RouteMatch::GetFunction((*name).to_owned())),
-            ("DELETE", [name]) => Ok(RouteMatch::DeleteFunction((*name).to_owned())),
-            ("GET", [name, "configuration"]) => {
-                Ok(RouteMatch::GetFunctionConfiguration((*name).to_owned()))
-            }
-            ("PUT", [name, "configuration"]) => {
-                Ok(RouteMatch::UpdateFunctionConfiguration((*name).to_owned()))
-            }
-            ("PUT", [name, "code"]) => Ok(RouteMatch::UpdateFunctionCode((*name).to_owned())),
-            ("POST", [name, "versions"]) => Ok(RouteMatch::PublishVersion((*name).to_owned())),
-            ("GET", [name, "versions"]) => {
-                Ok(RouteMatch::ListVersionsByFunction((*name).to_owned()))
-            }
-            ("POST", [name, "invocations"]) => Ok(RouteMatch::Invoke(
-                (*name).to_owned(),
-                invocation_type(headers),
-            )),
-            ("POST", [name, "aliases"]) => Ok(RouteMatch::CreateAlias((*name).to_owned())),
-            ("GET", [name, "aliases"]) => Ok(RouteMatch::ListAliases((*name).to_owned())),
-            ("GET", [name, "aliases", alias]) => Ok(RouteMatch::GetAlias {
-                name: (*name).to_owned(),
-                alias: (*alias).to_owned(),
-            }),
-            ("PUT", [name, "aliases", alias]) => Ok(RouteMatch::UpdateAlias {
-                name: (*name).to_owned(),
-                alias: (*alias).to_owned(),
-            }),
-            ("DELETE", [name, "aliases", alias]) => Ok(RouteMatch::DeleteAlias {
-                name: (*name).to_owned(),
-                alias: (*alias).to_owned(),
-            }),
-            ("POST", [name, "policy"]) => Ok(RouteMatch::AddPermission((*name).to_owned())),
-            ("GET", [name, "policy"]) => Ok(RouteMatch::GetPolicy((*name).to_owned())),
-            ("DELETE", [name, "policy", statement_id]) => Ok(RouteMatch::RemovePermission {
-                name: (*name).to_owned(),
-                statement_id: (*statement_id).to_owned(),
-            }),
-            _ => Err(unknown_operation()),
-        };
+    let (prefix, suffix) = [
+        FUNCTIONS_PREFIX,
+        EVENT_INVOKE_FUNCTIONS_PREFIX,
+        EVENT_SOURCE_MAPPINGS_PREFIX,
+        TAGS_PREFIX,
+    ]
+    .into_iter()
+    .find_map(|prefix| {
+        let suffix = path.strip_prefix(prefix)?;
+        (suffix.is_empty() || suffix.starts_with('/')).then_some((prefix, suffix))
+    })
+    .ok_or_else(unknown_operation)?;
+
+    let mut segments = suffix
+        .split('/')
+        .skip(1)
+        .map(percent_decode_utf8)
+        .peekable();
+    let name = segments.next().transpose()?;
+    let resource = segments.next().transpose()?;
+    let child = segments.next().transpose()?;
+    if segments.peek().is_some() {
+        // Malformed escapes take precedence even on overlong paths.
+        for segment in segments {
+            segment?;
+        }
+        return Err(unknown_operation());
     }
 
-    if let Some(segments) = decode_segments(path, EVENT_INVOKE_FUNCTIONS_PREFIX)? {
-        let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
-        return match (method.as_str(), segs.as_slice()) {
-            ("PUT", [name, "event-invoke-config"]) => {
-                Ok(RouteMatch::PutFunctionEventInvokeConfig((*name).to_owned()))
+    let method = method.as_str();
+    let route = match (prefix, name, resource.as_deref(), child) {
+        (FUNCTIONS_PREFIX, None, None, None) => match method {
+            "POST" => CreateFunction,
+            "GET" => ListFunctions,
+            _ => return Err(unknown_operation()),
+        },
+        (FUNCTIONS_PREFIX, Some(name), resource, child) => match (method, resource, child) {
+            ("GET", None, None) => GetFunction(name),
+            ("DELETE", None, None) => DeleteFunction(name),
+            ("GET", Some("configuration"), None) => GetFunctionConfiguration(name),
+            ("PUT", Some("configuration"), None) => UpdateFunctionConfiguration(name),
+            ("PUT", Some("code"), None) => UpdateFunctionCode(name),
+            ("POST", Some("versions"), None) => PublishVersion(name),
+            ("GET", Some("versions"), None) => ListVersionsByFunction(name),
+            ("POST", Some("invocations"), None) => Invoke(name, invocation_type(headers)),
+            ("POST", Some("aliases"), None) => CreateAlias(name),
+            ("GET", Some("aliases"), None) => ListAliases(name),
+            ("GET", Some("aliases"), Some(alias)) => GetAlias { name, alias },
+            ("PUT", Some("aliases"), Some(alias)) => UpdateAlias { name, alias },
+            ("DELETE", Some("aliases"), Some(alias)) => DeleteAlias { name, alias },
+            ("POST", Some("policy"), None) => AddPermission(name),
+            ("GET", Some("policy"), None) => GetPolicy(name),
+            ("DELETE", Some("policy"), Some(statement_id)) => {
+                RemovePermission { name, statement_id }
             }
-            ("GET", [name, "event-invoke-config"]) => {
-                Ok(RouteMatch::GetFunctionEventInvokeConfig((*name).to_owned()))
+            _ => return Err(unknown_operation()),
+        },
+        (EVENT_INVOKE_FUNCTIONS_PREFIX, Some(name), Some("event-invoke-config"), child) => {
+            match (method, child.as_deref()) {
+                ("PUT", None) => PutFunctionEventInvokeConfig(name),
+                ("GET", None) => GetFunctionEventInvokeConfig(name),
+                ("POST", None) => UpdateFunctionEventInvokeConfig(name),
+                ("DELETE", None) => DeleteFunctionEventInvokeConfig(name),
+                ("GET", Some("list")) => ListFunctionEventInvokeConfigs(name),
+                _ => return Err(unknown_operation()),
             }
-            ("POST", [name, "event-invoke-config"]) => Ok(
-                RouteMatch::UpdateFunctionEventInvokeConfig((*name).to_owned()),
-            ),
-            ("DELETE", [name, "event-invoke-config"]) => Ok(
-                RouteMatch::DeleteFunctionEventInvokeConfig((*name).to_owned()),
-            ),
-            ("GET", [name, "event-invoke-config", "list"]) => Ok(
-                RouteMatch::ListFunctionEventInvokeConfigs((*name).to_owned()),
-            ),
-            _ => Err(unknown_operation()),
-        };
-    }
-
-    if let Some(segments) = decode_segments(path, EVENT_SOURCE_MAPPINGS_PREFIX)? {
-        let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
-        return match (method.as_str(), segs.as_slice()) {
-            ("POST", []) => Ok(RouteMatch::CreateEventSourceMapping),
-            ("GET", []) => Ok(RouteMatch::ListEventSourceMappings),
-            ("GET", [uuid]) => Ok(RouteMatch::GetEventSourceMapping((*uuid).to_owned())),
-            ("PUT", [uuid]) => Ok(RouteMatch::UpdateEventSourceMapping((*uuid).to_owned())),
-            ("DELETE", [uuid]) => Ok(RouteMatch::DeleteEventSourceMapping((*uuid).to_owned())),
-            _ => Err(unknown_operation()),
-        };
-    }
-
-    if let Some(segments) = decode_segments(path, TAGS_PREFIX)? {
-        let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
-        return match (method.as_str(), segs.as_slice()) {
-            ("POST", [arn]) => Ok(RouteMatch::TagResource((*arn).to_owned())),
-            ("DELETE", [arn]) => Ok(RouteMatch::UntagResource((*arn).to_owned())),
-            ("GET", [arn]) => Ok(RouteMatch::ListTags((*arn).to_owned())),
-            _ => Err(unknown_operation()),
-        };
-    }
-
-    Err(unknown_operation())
+        }
+        (EVENT_SOURCE_MAPPINGS_PREFIX, uuid, None, None) => match (method, uuid) {
+            ("POST", None) => CreateEventSourceMapping,
+            ("GET", None) => ListEventSourceMappings,
+            ("GET", Some(uuid)) => GetEventSourceMapping(uuid),
+            ("PUT", Some(uuid)) => UpdateEventSourceMapping(uuid),
+            ("DELETE", Some(uuid)) => DeleteEventSourceMapping(uuid),
+            _ => return Err(unknown_operation()),
+        },
+        (TAGS_PREFIX, Some(arn), None, None) => match method {
+            "POST" => TagResource(arn),
+            "DELETE" => UntagResource(arn),
+            "GET" => ListTags(arn),
+            _ => return Err(unknown_operation()),
+        },
+        _ => return Err(unknown_operation()),
+    };
+    Ok(route)
 }
