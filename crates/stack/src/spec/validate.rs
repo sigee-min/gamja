@@ -119,38 +119,19 @@ struct Validator<'a> {
     parsed: std::slice::Iter<'a, Option<Value>>,
 }
 
+impl super::ResourceMeta<'_> {
+    fn name_path(&self, path: &str) -> String {
+        if self.has_override {
+            pointer(path, "name")
+        } else {
+            path.to_owned()
+        }
+    }
+}
+
 impl Validator<'_> {
     fn error(&mut self, path: &str, kind: SpecErrorKind, message: impl Into<String>) {
         self.errors.push(SpecError::new(path, kind, message));
-    }
-
-    fn name(
-        &mut self,
-        logical: &str,
-        physical: Option<&str>,
-        path: &str,
-        valid: impl FnOnce(&str) -> bool,
-    ) {
-        // A logical name is used only as the local address. A physical override
-        // must obey the kind-specific name rules independently.
-        // Permit the union of public resource name characters in logical
-        // addresses, including IAM names and 255-byte table names. The
-        // effective physical name is checked against its specific kind.
-        if validate_logical_name(logical).is_err() {
-            self.error(path, SpecErrorKind::InvalidName, "invalid logical name");
-        }
-        if !valid(physical.unwrap_or(logical)) {
-            let name_path = if physical.is_some() {
-                pointer(path, "name")
-            } else {
-                path.to_owned()
-            };
-            self.error(
-                &name_path,
-                SpecErrorKind::InvalidName,
-                "invalid physical name for resource kind",
-            );
-        }
     }
 
     fn resource(&mut self, parent: &str, logical: &str) -> String {
@@ -159,22 +140,20 @@ impl Validator<'_> {
         path
     }
 
-    fn named_resource(
-        &mut self,
-        kind: K,
-        logical: &str,
-        physical: Option<&str>,
-        fifo: bool,
-    ) -> String {
+    fn named_resource(&mut self, spec: &StackSpec, kind: K, logical: &str) -> String {
         let path = self.resource(kind.collection_path().unwrap_or_default(), logical);
-        self.name(logical, physical, &path, |v| {
-            valid_physical_name(kind, v, fifo)
-        });
+        let meta = spec.resource_meta(kind, logical);
+        if validate_logical_name(logical).is_err() {
+            self.error(&path, SpecErrorKind::InvalidName, "invalid logical name");
+        }
+        if !valid_physical_name(kind, meta.physical, meta.fifo) {
+            self.error(
+                &meta.name_path(&path),
+                SpecErrorKind::InvalidName,
+                "invalid physical name for resource kind",
+            );
+        }
         path
-    }
-
-    fn reference(&mut self, owner: Option<&str>, kind: &str, logical: &str, path: &str) {
-        self.graph.reference(owner, kind, logical, path);
     }
 
     fn reference_kind(&mut self, owner: Option<&str>, kind: K, logical: &str, path: &str) {
@@ -297,12 +276,12 @@ impl Validator<'_> {
             );
             return;
         };
-        self.reference(Some(owner), collection, logical, path);
+        self.graph.reference(Some(owner), collection, logical, path);
     }
 
     fn data_resources(&mut self, spec: &StackSpec) {
         for (name, bucket) in &spec.buckets {
-            let path = self.named_resource(K::Bucket, name, bucket.name.as_deref(), false);
+            let path = self.named_resource(spec, K::Bucket, name);
             if let Some(policy) = &bucket.policy {
                 // The policy is applied to an existing bucket, not a prerequisite
                 // for creating that bucket. A self-referencing policy is valid.
@@ -326,7 +305,7 @@ impl Validator<'_> {
             }
         }
         for (name, table) in &spec.tables {
-            let path = self.named_resource(K::Table, name, table.name.as_deref(), false);
+            let path = self.named_resource(spec, K::Table, name);
             if table.ownership != TableOwnership::User {
                 self.error(
                     &pointer(&path, "ownership"),
@@ -341,7 +320,7 @@ impl Validator<'_> {
             }
         }
         for (name, database) in &spec.rdb {
-            let path = self.named_resource(K::RdbDatabase, name, database.name.as_deref(), false);
+            let path = self.named_resource(spec, K::RdbDatabase, name);
             self.secret(&database.admin_secret, &pointer(&path, "adminSecret"));
             let roles_path = pointer(&path, "roles");
             for (role_name, role) in &database.roles {
@@ -359,21 +338,22 @@ impl Validator<'_> {
                 }
                 for (index, parent) in role.member_of.iter().enumerate() {
                     let member_path = pointer(&pointer(&role_path, "memberOf"), &index.to_string());
-                    self.reference(Some(&role_path), &roles_path, parent, &member_path);
+                    self.graph
+                        .reference(Some(&role_path), &roles_path, parent, &member_path);
                 }
             }
         }
-        for (name, cluster) in &spec.kv {
-            self.named_resource(K::KvCluster, name, cluster.name.as_deref(), false);
+        for name in spec.kv.keys() {
+            self.named_resource(spec, K::KvCluster, name);
         }
-        for (name, queue) in &spec.queues {
-            self.named_resource(K::Queue, name, queue.name.as_deref(), queue.fifo);
+        for name in spec.queues.keys() {
+            self.named_resource(spec, K::Queue, name);
         }
     }
 
     fn execution_resources(&mut self, spec: &StackSpec) {
         for (name, function) in &spec.functions {
-            let path = self.named_resource(K::Function, name, function.name.as_deref(), false);
+            let path = self.named_resource(spec, K::Function, name);
             if let Some(role) = &function.role {
                 let field = pointer(&path, "role");
                 if role.starts_with("arn:") {
@@ -395,7 +375,7 @@ impl Validator<'_> {
         }
         let mut seen = BTreeSet::new();
         for (name, trigger) in &spec.triggers {
-            let path = self.named_resource(K::Trigger, name, trigger.name.as_deref(), false);
+            let path = self.named_resource(spec, K::Trigger, name);
             self.reference_kind(
                 Some(&path),
                 K::Function,
@@ -459,11 +439,11 @@ impl Validator<'_> {
 
     fn identity_resources(&mut self, spec: &StackSpec) {
         for (name, policy) in &spec.iam.policies {
-            let path = self.named_resource(K::IamPolicy, name, None, false);
+            let path = self.named_resource(spec, K::IamPolicy, name);
             self.policy(policy, &path, &path);
         }
         for (name, role) in &spec.iam.roles {
-            let path = self.named_resource(K::IamRole, name, role.name.as_deref(), false);
+            let path = self.named_resource(spec, K::IamRole, name);
             if let Trust::KubernetesServiceAccount { namespace, name } = &role.trust
                 && (!dns_label(namespace) || !is_k8s_subdomain(name))
             {
@@ -625,52 +605,11 @@ pub fn validate(spec: &StackSpec) -> Result<ValidatedStack, Vec<SpecError>> {
     validator.data_resources(spec);
     validator.execution_resources(spec);
     validator.identity_resources(spec);
-    let dependencies = validator.graph.check(&mut validator.errors);
-    let mut output_keys = std::collections::BTreeSet::new();
-    let mut by_path = BTreeMap::new();
-    for path in dependencies.keys() {
-        if let Some(addr) = ResourceAddr::from_spec_path(path) {
-            for key in crate::outputs::reserved_keys(&addr) {
-                if !output_keys.insert(key.clone()) {
-                    validator.errors.push(SpecError::new(
-                        path,
-                        SpecErrorKind::InvalidName,
-                        format!("duplicate output key {key}"),
-                    ));
-                    break;
-                }
-            }
-            by_path.insert(path.as_str(), addr);
-        }
-    }
-    if validator.errors.is_empty() {
-        let addr_of = |p: &str| {
-            by_path.get(p).cloned().ok_or_else(|| {
-                SpecError::new(p, SpecErrorKind::InvalidName, "invalid resource address")
-            })
-        };
-        let resources = dependencies
-            .iter()
-            .map(|(path, edges)| {
-                Ok(ValidatedResource {
-                    path: path.clone(),
-                    addr: addr_of(path)?,
-                    deps: edges
-                        .iter()
-                        .map(|dep| addr_of(dep))
-                        .collect::<Result<_, _>>()?,
-                })
-            })
-            .collect::<Result<Vec<_>, SpecError>>()
-            .map_err(|err| vec![err])?;
-        let mut validated = spec.clone();
-        let mut parsed = parsed.into_iter();
-        super::codec::canonicalize_policies(&mut validated, |_| parsed.next().flatten());
-        Ok(ValidatedStack(validated, resources))
-    } else {
-        validator.errors.sort_by(|a, b| a.path.cmp(&b.path));
-        Err(validator.errors)
-    }
+    let resources = validator.graph.check(validator.errors)?;
+    let mut validated = spec.clone();
+    let mut parsed = parsed.into_iter();
+    super::codec::canonicalize_policies(&mut validated, |_| parsed.next().flatten());
+    Ok(ValidatedStack(validated, resources))
 }
 
 /// Validates branch-target name length limits and physical name collisions locally,
@@ -715,13 +654,8 @@ pub fn validate_for_branch(
         }
         let suffixed = branch_physical_name(addr.kind, meta.physical, branch, meta.fifo);
         if !valid_physical_name(addr.kind, &suffixed, meta.fifo) {
-            let err_path = if meta.has_override {
-                pointer(path, "name")
-            } else {
-                path.to_owned()
-            };
             errors.push(SpecError::new(
-                &err_path,
+                &meta.name_path(path),
                 SpecErrorKind::InvalidName,
                 format!(
                     "branch physical name `{suffixed}` exceeds or violates {} name rules",

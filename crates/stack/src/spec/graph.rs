@@ -2,19 +2,17 @@
 //! keeps the originating field's pointer so errors never depend on traversal
 //! order or on ambiguous logical names that occur in multiple resource kinds.
 
-use super::{SpecError, SpecErrorKind, validate::pointer};
-use std::collections::BTreeMap;
+use super::{
+    SpecError, SpecErrorKind,
+    validate::{ValidatedResource, pointer},
+};
+use crate::engine::ResourceAddr;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Graph {
     nodes: BTreeMap<String, Vec<Edge>>,
-    references: Vec<Reference>,
-}
-
-struct Reference {
-    owner: Option<String>,
-    target: String,
-    path: String,
+    outputs: Vec<Edge>,
 }
 
 struct Edge {
@@ -28,40 +26,78 @@ impl Graph {
     }
 
     pub fn reference(&mut self, owner: Option<&str>, kind: &str, logical: &str, path: &str) {
-        self.references.push(Reference {
-            owner: owner.map(str::to_owned),
+        let edges = owner
+            .and_then(|path| self.nodes.get_mut(path))
+            .unwrap_or(&mut self.outputs);
+        edges.push(Edge {
             target: pointer(kind, logical),
             path: path.to_owned(),
         });
     }
 
-    pub fn check(mut self, errors: &mut Vec<SpecError>) -> BTreeMap<String, Vec<String>> {
-        for reference in self.references {
-            if !self.nodes.contains_key(&reference.target) {
-                errors.push(SpecError::new(
-                    &reference.path,
-                    SpecErrorKind::UnresolvedReference,
-                    format!("no resource at {}", reference.target),
-                ));
-            } else if let Some(owner) = reference.owner
-                && let Some(edges) = self.nodes.get_mut(&owner)
+    pub fn check(
+        mut self,
+        mut errors: Vec<SpecError>,
+    ) -> Result<Vec<ValidatedResource>, Vec<SpecError>> {
+        let addresses: BTreeMap<_, _> = self
+            .nodes
+            .keys()
+            .map(|path| (path.clone(), ResourceAddr::from_spec_path(path)))
+            .collect();
+        for edges in self.nodes.values_mut().chain([&mut self.outputs]) {
+            edges.retain(|edge| {
+                let found = addresses.contains_key(&edge.target);
+                if !found {
+                    errors.push(SpecError::new(
+                        &edge.path,
+                        SpecErrorKind::UnresolvedReference,
+                        format!("no resource at {}", edge.target),
+                    ));
+                }
+                found
+            });
+            edges.sort_by(|a, b| (&a.target, &a.path).cmp(&(&b.target, &b.path)));
+        }
+        check_cycles(&self.nodes, &mut errors);
+        let mut output_keys = BTreeSet::new();
+        for (path, addr) in &addresses {
+            if let Some(addr) = addr
+                && let Some(key) = crate::outputs::reserved_keys(addr)
+                    .into_iter()
+                    .find(|key| !output_keys.insert(key.clone()))
             {
-                edges.push(Edge {
-                    target: reference.target,
-                    path: reference.path,
-                });
+                errors.push(SpecError::new(
+                    path,
+                    SpecErrorKind::InvalidName,
+                    format!("duplicate output key {key}"),
+                ));
             }
         }
-        self.nodes.values_mut().for_each(|edges| {
-            edges.sort_by(|a, b| (&a.target, &a.path).cmp(&(&b.target, &b.path)));
-        });
-        check_cycles(&self.nodes, errors);
+        if !errors.is_empty() {
+            errors.sort_by(|a, b| a.path.cmp(&b.path));
+            return Err(errors);
+        }
+        let addr_of = |path: &str| {
+            addresses[path].clone().ok_or_else(|| {
+                vec![SpecError::new(
+                    path,
+                    SpecErrorKind::InvalidName,
+                    "invalid resource address",
+                )]
+            })
+        };
         self.nodes
             .into_iter()
-            .map(|(path, edges)| {
-                let mut targets = edges.into_iter().map(|e| e.target).collect::<Vec<_>>();
-                targets.dedup();
-                (path, targets)
+            .map(|(path, mut edges)| {
+                edges.dedup_by(|a, b| a.target == b.target);
+                Ok(ValidatedResource {
+                    addr: addr_of(&path)?,
+                    path,
+                    deps: edges
+                        .iter()
+                        .map(|edge| addr_of(&edge.target))
+                        .collect::<Result<_, _>>()?,
+                })
             })
             .collect()
     }
