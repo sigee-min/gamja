@@ -236,12 +236,15 @@ fn resolve_cleanup_scope(
 struct MissingEntry {
     first_seen_ms: u64,
     seen_epoch: u64,
-    candidate: OrphanCandidate,
+    candidate: Option<OrphanCandidate>,
 }
 
 impl MissingEntry {
-    fn eligible(&self, epoch: u64, now_ms: u64, grace_ms: u64) -> bool {
-        self.seen_epoch == epoch && now_ms.saturating_sub(self.first_seen_ms) >= grace_ms
+    fn eligible(&self, epoch: u64, now_ms: u64, grace_ms: u64) -> Option<&OrphanCandidate> {
+        if self.seen_epoch != epoch || now_ms.saturating_sub(self.first_seen_ms) < grace_ms {
+            return None;
+        }
+        self.candidate.as_ref()
     }
 }
 
@@ -255,11 +258,7 @@ struct CleanupTask {
 
 enum NextCleanup {
     Task(Box<CleanupTask>),
-    Rejected {
-        target: StackTarget,
-        manager: String,
-        reason: &'static str,
-    },
+    Rejected(&'static str),
 }
 
 enum SweepPhase {
@@ -362,10 +361,8 @@ impl SweepState {
             .first_missing
             .get(&task.target.account)
             .and_then(|m| m.get(&task.target))
-            .is_some_and(|e| {
-                e.eligible(task.acct_epoch, now_ms, grace_ms)
-                    && e.candidate.manager == task.candidate.manager
-            });
+            .and_then(|e| e.eligible(task.acct_epoch, now_ms, grace_ms))
+            .is_some_and(|cand| cand.manager == task.candidate.manager);
         missing_ok
             && resolve_cleanup_scope(
                 &self.known_scopes,
@@ -492,10 +489,9 @@ impl SweepState {
             };
             acct.cleanup_cursor = targets.next().map(|_| Bound::Excluded(target.clone()));
             *remaining_visits -= 1;
-            if !entry.eligible(acct.epoch, now_ms, grace_ms) {
+            let Some(cand) = entry.eligible(acct.epoch, now_ms, grace_ms) else {
                 continue;
-            }
-            let cand = &entry.candidate;
+            };
             return Some(
                 match resolve_cleanup_scope(&self.known_scopes, target, cand, &acct.scopes) {
                     Ok(selected) => NextCleanup::Task(Box::new(CleanupTask {
@@ -505,11 +501,7 @@ impl SweepState {
                         candidate: cand.clone(),
                         selected,
                     })),
-                    Err(reason) => NextCleanup::Rejected {
-                        target: target.clone(),
-                        manager: cand.manager.clone(),
-                        reason,
-                    },
+                    Err(reason) => NextCleanup::Rejected(reason),
                 },
             );
         }
@@ -557,6 +549,17 @@ fn pick_round_robin<'a, T>(
         .take(accounts.len())
         .find_map(|(key, acct)| f(acct).map(|value| (key, value)))?;
     Some((last.insert(key.clone()), value))
+}
+
+fn report_failure(phase: &'static str, next_scope: bool) {
+    model::log::warn(
+        "gamja-operator",
+        "orphan preview sweep failed",
+        &[
+            model::log::Field::str("phase", phase),
+            model::log::Field::str("action", if next_scope { "next_scope" } else { "deferred" }),
+        ],
+    );
 }
 
 fn record_cursor(seen: &mut BTreeSet<[u8; 32]>, cursor: &str) -> bool {
@@ -639,6 +642,8 @@ impl PreviewController {
                 let mut state = self.sweep.lock();
                 if state.epoch == epoch {
                     state.abort_discovery();
+                    drop(state);
+                    report_failure("discovery", false);
                 }
                 return false;
             };
@@ -771,6 +776,7 @@ impl PreviewController {
                     .and_then(|m| m.get_mut(&target))
                 {
                     entry.seen_epoch = acct_epoch;
+                    entry.candidate = None;
                 }
             }
             Ok(None) => {
@@ -782,14 +788,18 @@ impl PreviewController {
                     .or_insert(MissingEntry {
                         first_seen_ms: now_ms,
                         seen_epoch: acct_epoch,
-                        candidate: cand.clone(),
+                        candidate: None,
                     });
                 entry.seen_epoch = acct_epoch;
-                entry.candidate = cand;
+                entry.candidate = Some(cand);
             }
         }
         if complete {
             state.finish_account_listing(account);
+        }
+        drop(state);
+        if lookup.is_err() {
+            report_failure("candidate_lookup", false);
         }
     }
 
@@ -831,22 +841,28 @@ impl PreviewController {
                 .list(account, String::new(), cursor.clone())
                 .await
                 .map(|res| (client, res))
-                .ok(),
-            Err(_) => None,
+                .map_err(|_| "registry_list"),
+            Err(_) => Err("registry_client"),
         };
 
         let mut state = self.sweep.lock();
         let Some(acct) = state.account_mut_if_current(epoch, account, acct_epoch) else {
             return;
         };
-        let Some((client, (items, next))) = page_result else {
-            if cursor.is_none() && has_next_scope {
-                acct.scope_idx += 1;
-                acct.client = None;
-            } else {
-                state.fail_account(account);
+        let (client, (items, next)) = match page_result {
+            Ok(page) => page,
+            Err(phase) => {
+                let next_scope = cursor.is_none() && has_next_scope;
+                if next_scope {
+                    acct.scope_idx += 1;
+                    acct.client = None;
+                } else {
+                    state.fail_account(account);
+                }
+                drop(state);
+                report_failure(phase, next_scope);
+                return;
             }
-            return;
         };
         let next = next.filter(|s| !s.is_empty());
         if next
@@ -894,19 +910,11 @@ impl PreviewController {
             };
             let task = match next {
                 NextCleanup::Task(task) => *task,
-                NextCleanup::Rejected {
-                    target,
-                    manager,
-                    reason,
-                } => {
+                NextCleanup::Rejected(reason) => {
                     model::log::warn(
                         "gamja-operator",
                         "orphan preview cleanup skipped",
-                        &[
-                            model::log::Field::display("target", &target),
-                            model::log::Field::str("manager", &manager),
-                            model::log::Field::str("reason", reason),
-                        ],
+                        &[model::log::Field::str("reason", reason)],
                     );
                     continue;
                 }
@@ -931,6 +939,17 @@ impl PreviewController {
         grace_ms: u64,
         budget: &mut SweepLimits,
     ) -> bool {
+        let is_current = || {
+            self.sweep
+                .lock()
+                .is_cleanup_current(&task, now_ms, grace_ms)
+        };
+        let deferred = |phase| {
+            if is_current() {
+                report_failure(phase, false);
+            }
+            false
+        };
         // Revalidate live CR absence immediately before destroy.
         let api = Api::<DynamicObject>::namespaced_with(
             ctx.client.clone(),
@@ -943,7 +962,7 @@ impl PreviewController {
                 self.sweep.lock().clear_missing(task.epoch, &task.target);
                 return false;
             }
-            Err(_) => return false,
+            Err(_) => return deferred("final_lookup"),
         }
 
         let destroy_client = match build_public_client(
@@ -954,34 +973,17 @@ impl PreviewController {
         .await
         {
             Ok(client) => client,
-            Err(err) => {
-                model::log::warn(
-                    "gamja-operator",
-                    "orphan preview cleanup skipped: scope client failed",
-                    &[
-                        model::log::Field::display("target", &task.target),
-                        model::log::Field::str("manager", &task.candidate.manager),
-                        model::log::Field::str("namespace", &task.selected.scope.namespace),
-                        model::log::Field::str("role_arn", &task.selected.scope.role_arn),
-                        model::log::Field::str("error", err),
-                    ],
-                );
-                return false;
-            }
+            Err(_) => return deferred("cleanup_client"),
         };
 
-        if !self
-            .sweep
-            .lock()
-            .is_cleanup_current(&task, now_ms, grace_ms)
-        {
+        if !is_current() {
             return false;
         }
 
         // Revalidate authoritative registry ownership and target immediately before destroy.
         let registry = StackRegistryClient::public(destroy_client.clone(), vec![]);
         let Ok((summary, _, _)) = registry.get(&task.target).await else {
-            return false;
+            return deferred("registry_get");
         };
         let key = format!("{}/{}", task.target.stack, task.target.target);
         if !orphan_candidate(&self.cluster_uid, &key, summary.manager.as_deref())
@@ -992,11 +994,7 @@ impl PreviewController {
         }
 
         // Re-check leadership, account epoch, complete status, grace, and current scope right before destroy.
-        if !self
-            .sweep
-            .lock()
-            .is_cleanup_current(&task, now_ms, grace_ms)
-        {
+        if !is_current() {
             return false;
         }
 
@@ -1038,20 +1036,13 @@ impl PreviewController {
                 );
                 true
             }
-            Err(err) => {
+            Err(_) => {
                 ctx.metrics.record_reconcile(
                     "GamjaPreviewOrphanSweep",
                     "Failed",
                     started.elapsed(),
                 );
-                model::log::warn(
-                    "gamja-operator",
-                    "orphan preview sweep failed",
-                    &[
-                        model::log::Field::display("target", &task.target),
-                        model::log::Field::display("error", &err),
-                    ],
-                );
+                report_failure("destroy", false);
                 false
             }
         }

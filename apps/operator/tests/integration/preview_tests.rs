@@ -237,7 +237,10 @@ impl MockCluster {
             };
             let key = (ns.to_owned(), name.to_owned());
             if method == Method::GET && is_preview && name == "pr-orphan" {
-                if self.k8s_fault == "500" {
+                if self.k8s_fault == "final" {
+                    self.k8s_fault = "500";
+                } else if self.k8s_fault == "500" {
+                    self.k8s_fault = "";
                     return k8s_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "boom");
                 }
                 if let Some((skip, cb)) = self.on_get.take() {
@@ -1738,6 +1741,19 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
             ..Default::default()
         });
 
+    let capture = || model::log::LogCapture::new(model::log::LogLevel::Warn);
+    let failure = "orphan preview sweep failed";
+    for fault in ["410", ""] {
+        h.cluster.lock().k8s_fault = fault;
+        let logs = capture();
+        assert_eq!(controller.sweep_once(&h.ctx).await, 0);
+        let log = logs.snapshot();
+        assert_eq!(log.contains(failure), !fault.is_empty());
+        if !fault.is_empty() {
+            assert!(log.contains("discovery") && log.contains("deferred"));
+        }
+    }
+
     let peer_spec =
         json!({"stack": base_stack_spec_json(false), "appServiceAccount": "preview-app"});
     let mut spec = peer_spec.clone();
@@ -1813,6 +1829,7 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
         ("410", "", false, false, 2 * 60, 0),
         ("dup", "", false, false, 0, 0),
         ("500", "", false, false, 0, 0),
+        ("final", "", false, false, 0, 0),
         ("", "err", false, true, 0, 0),
         ("", "dup", false, true, 0, 0),
         ("", "", true, false, 0, 0),
@@ -1834,6 +1851,7 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
         if rst {
             controller.reset_sweep_state();
         }
+        let logs = capture();
         for _ in 0..usize::from(!lf.is_empty()) + 1 {
             h.list_fault.lock().1 = 0;
             let got = controller.sweep_once(&h.ctx).await;
@@ -1844,6 +1862,20 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
                 (_, "err" | "dup") => c <= 2 && pk <= 32,
                 _ => true,
             });
+        }
+        let phase = match (kf, lf) {
+            ("500", _) => "candidate_lookup",
+            ("final", _) => "final_lookup",
+            (_, "err") => "registry_list",
+            _ => "",
+        };
+        if !phase.is_empty() {
+            let log = logs.snapshot();
+            assert!(
+                log.lines()
+                    .any(|l| l.contains(failure) && l.contains(phase) && l.contains("deferred")),
+                "{log}"
+            );
         }
         let seen = h.list_fault.lock().2;
         assert!(lf.is_empty() || seen);
@@ -1902,7 +1934,14 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
         h.agent.clock.clone(),
     ));
     h.cluster.lock().k8s_fault = "tok";
+    let logs = capture();
     assert_eq!(cw.sweep_once(&ctx_f).await, 1);
+    assert!(
+        logs.snapshot()
+            .lines()
+            .any(|l| l.contains("registry_client") && l.contains("next_scope"))
+    );
+    drop(logs);
     assert!(h.queue_exists("work--pr-orphan").await? && !h.queue_exists("work--pr-peer").await?);
     h.cluster.lock().k8s_fault = "";
     let (cb, mr) = (cw.clone(), format!("operator:{CLUSTER_UID}/{po}/pr-orphan"));
