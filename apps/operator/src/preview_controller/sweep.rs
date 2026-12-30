@@ -255,7 +255,8 @@ fn resolve_cleanup_scope(
 struct MissingEntry {
     first_seen_ms: u64,
     seen_epoch: u64,
-    candidate: Option<OrphanCandidate>,
+    candidate: OrphanCandidate,
+    confirmed_missing: bool,
 }
 
 impl MissingEntry {
@@ -263,7 +264,7 @@ impl MissingEntry {
         if self.seen_epoch != epoch || now_ms.saturating_sub(self.first_seen_ms) < grace_ms {
             return None;
         }
-        self.candidate.as_ref()
+        self.confirmed_missing.then_some(&self.candidate)
     }
 }
 
@@ -764,22 +765,24 @@ impl PreviewController {
                     .and_then(|m| m.get_mut(&target))
                 {
                     entry.seen_epoch = epoch.account;
-                    entry.candidate = None;
+                    entry.confirmed_missing = false;
                 }
             }
             Ok(false) => {
-                let entry = state
-                    .first_missing
-                    .entry(account.to_owned())
-                    .or_default()
-                    .entry(target)
-                    .or_insert(MissingEntry {
-                        first_seen_ms: now_ms,
+                let entries = state.first_missing.entry(account.to_owned()).or_default();
+                let first_seen_ms = entries
+                    .get(&target)
+                    .filter(|entry| entry.candidate.manager == cand.manager)
+                    .map_or(now_ms, |entry| entry.first_seen_ms);
+                entries.insert(
+                    target,
+                    MissingEntry {
+                        first_seen_ms,
                         seen_epoch: epoch.account,
-                        candidate: None,
-                    });
-                entry.seen_epoch = epoch.account;
-                entry.candidate = Some(cand);
+                        candidate: cand,
+                        confirmed_missing: true,
+                    },
+                );
             }
         }
         state.finish_listing_if_ready(account);
