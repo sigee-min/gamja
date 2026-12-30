@@ -5,60 +5,58 @@ use crate::engine::error::{EngineError, PlanError};
 use crate::engine::graph::ResourceGraph;
 use crate::engine::state::{DeploymentRecord, InventoryItem};
 use crate::engine::types::{
-    Change, ChangeAction, ChangeReason, DeletionPolicy, FieldDiff, Live, ResourceAddr,
+    Change, ChangeAction, ChangeReason, DeletionPolicy, FieldDiff, Live, PhysicalIdentity,
+    ResourceAddr,
 };
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) type Changes<'a> = BTreeMap<&'a ResourceAddr, Change>;
 
 /// Ensures no two distinct logical addresses claim the same `(kind, physical_id)` or
-/// `(kind, physical_name)` across inventory, observed live items, retiring items, and desired nodes.
+/// scoped physical name across inventory, observed live items, retiring items, and desired nodes.
 pub(super) fn validate_unique_ownership(
     graph: &ResourceGraph,
     record: &DeploymentRecord,
     existing: &BTreeMap<ResourceAddr, InventoryItem>,
     errors: &mut Vec<PlanError>,
 ) {
-    fn claim<'a, K: std::hash::Hash + Eq>(
-        claims: &mut HashMap<K, &'a ResourceAddr>,
-        key: K,
-        addr: &'a ResourceAddr,
-        errors: &mut Vec<PlanError>,
-    ) {
-        match claims.entry(key) {
-            Entry::Occupied(entry) => {
-                let other = *entry.get();
-                if other != addr {
-                    errors.push(PlanError::PhysicalConflict {
-                        addr: addr.clone(),
-                        other: other.clone(),
-                    });
-                }
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(addr);
-            }
+    fn check(addr: &ResourceAddr, other: &ResourceAddr, errors: &mut Vec<PlanError>) {
+        if other != addr {
+            errors.push(PlanError::PhysicalConflict {
+                addr: addr.clone(),
+                other: other.clone(),
+            });
         }
     }
     let mut ids = HashMap::with_capacity(record.inventory().len());
-    let mut names = HashMap::with_capacity(record.inventory().len().max(graph.nodes().len()));
-    for (addr, item) in record
+    let mut names: BTreeMap<_, &ResourceAddr> = BTreeMap::new();
+    let stored = record
         .inventory()
         .iter()
         .chain(existing)
         .chain(record.retiring().values().map(|r| (&r.addr, &r.old)))
-    {
-        claim(&mut ids, (addr.kind, &item.id), addr, errors);
-        claim(&mut names, (addr.kind, &item.physical), addr, errors);
-    }
-    for node in graph.nodes().values() {
-        claim(
-            &mut names,
-            (node.addr.kind, &node.physical),
+        .map(|(addr, item)| {
+            (
+                addr,
+                PhysicalIdentity::stored(addr.kind, item),
+                Some(&item.id),
+            )
+        });
+    let desired = graph.nodes().values().map(|node| {
+        (
             &node.addr,
-            errors,
-        );
+            PhysicalIdentity::desired(node.addr.kind, node.physical.as_str(), &node.desired),
+            None,
+        )
+    });
+    for (addr, key, id) in stored.chain(desired) {
+        if let Some(id) = id {
+            check(addr, ids.entry((addr.kind, id)).or_insert(addr), errors);
+        }
+        if let Some(&other) = key.lookup(&names) {
+            check(addr, other, errors);
+        }
+        names.entry(key).or_insert(addr);
     }
 }
 

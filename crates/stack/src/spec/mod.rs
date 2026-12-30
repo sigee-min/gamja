@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResourceMeta<'a> {
     pub(crate) physical: &'a str,
+    pub(crate) cluster: Option<&'a str>,
     pub(crate) has_override: bool,
     pub(crate) fifo: bool,
     pub(crate) on_branch: OnBranch,
@@ -137,11 +138,13 @@ impl StackSpec {
         if kind == K::RdbRole {
             let (db, role) =
                 crate::engine::ResourceAddr::split_rdb_role(logical).unwrap_or(("", logical));
+            let parent = self.rdb.get(db);
             return ResourceMeta {
+                cluster: parent.and_then(|d| d.cluster.as_deref()),
                 physical: role,
                 has_override: false,
                 fifo: false,
-                on_branch: self.rdb.get(db).map_or(OnBranch::Deploy, |d| d.on_branch),
+                on_branch: parent.map_or(OnBranch::Deploy, |d| d.on_branch),
                 deletion_policy: default_del,
             };
         }
@@ -151,6 +154,7 @@ impl StackSpec {
                     .map(|r| (r.name.as_deref(), false, r.on_branch, r.deletion_policy))
             };
         }
+        let mut cluster = None;
         let found = match kind {
             K::Bucket | K::BucketPolicy | K::AutoIndex => self.buckets.get(logical).map(|b| {
                 let del = if kind == K::Bucket {
@@ -161,7 +165,10 @@ impl StackSpec {
                 (b.name.as_deref(), false, b.on_branch, del)
             }),
             K::Table => meta!(self.tables),
-            K::RdbDatabase => meta!(self.rdb),
+            K::RdbDatabase => self.rdb.get(logical).map(|db| {
+                cluster = db.cluster.as_deref();
+                (db.name.as_deref(), false, db.on_branch, db.deletion_policy)
+            }),
             K::KvCluster => meta!(self.kv),
             K::Queue => self
                 .queues
@@ -176,6 +183,7 @@ impl StackSpec {
             found.unwrap_or((None, false, OnBranch::Deploy, default_del));
         ResourceMeta {
             physical: name.unwrap_or(logical),
+            cluster,
             has_override: name.is_some(),
             fifo,
             on_branch,
