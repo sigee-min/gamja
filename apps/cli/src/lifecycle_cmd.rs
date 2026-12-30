@@ -1,6 +1,6 @@
 //! Lifecycle & governance CLI commands: `backup`, `quota`, `ilm`, `storage-profile`, and `upgrade`.
 
-use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
+use crate::{ArgCursor, invalid, output::OutputFormat, remote::ConnectionFlags, text};
 use contracts::{
     ops::{
         BucketProfileBinding, COLD_RF1_RISK_STATEMENT, ColdRf1RiskAcknowledgement, IlmAction,
@@ -16,6 +16,7 @@ use pool::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fmt::Write as _,
     fs::{self, File},
@@ -26,7 +27,6 @@ use std::{
 use transport::ControllerClient;
 
 const MAX_BACKUP_OBJECT_BYTES: usize = 64 * 1024 * 1024;
-const MAX_OPTS: usize = 8;
 const UPGRADE_USAGE: &str = "Usage:
   gamja upgrade plan --target-version <ver>
   gamja upgrade verify --target-version <ver>";
@@ -39,8 +39,19 @@ enum Kind {
     Rule,
     Check(fn(&str) -> Result<()>),
 }
-/// `(flag, usage_arg, kind, mode, hint)` — `mode`: 0=opt, 1=req, 2=alt1, 3=alt2, 4=alt_opt.
-type Opt = (&'static str, &'static str, Kind, u8, &'static str);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Optional,
+    Required,
+    /// A single flag or the following group of alternatives.
+    Left,
+    Right,
+    /// Optional flags on the right that must appear together.
+    Pair,
+}
+use Mode::{Left, Optional, Pair, Required, Right};
+
+type Opt = (&'static str, &'static str, Kind, Mode, &'static str);
 struct Verb {
     path: &'static [&'static str],
     pos: Option<(&'static str, bool)>,
@@ -62,7 +73,7 @@ struct Parsed<'a> {
     format: OutputFormat,
     conn: &'a ConnectionFlags,
     pos: Option<&'a str>,
-    vals: [Option<&'a OsString>; MAX_OPTS],
+    vals: BTreeMap<&'static str, &'a OsString>,
     rules: Vec<IlmRule>,
 }
 
@@ -76,7 +87,7 @@ impl<'a> Parsed<'a> {
         }
     }
     fn err(&self, item: &str) -> Error {
-        Error::InvalidArgument(format!("{} requires {item}", self.scope()).into())
+        invalid(format!("{} requires {item}", self.scope()))
     }
     fn ctrl(&self) -> Result<ControllerClient> {
         self.conn.connect_controller()
@@ -88,8 +99,7 @@ impl<'a> Parsed<'a> {
         self.pos.ok_or_else(|| self.err("<arg>"))
     }
     fn val(&self, f: &str) -> Result<&'a OsString> {
-        let i = self.verb.opts.iter().position(|o| o.0 == f);
-        i.and_then(|i| self.vals[i]).ok_or_else(|| self.err(f))
+        self.vals.get(f).copied().ok_or_else(|| self.err(f))
     }
     fn str(&self, f: &str) -> Result<&'a str> {
         text(self.val(f)?)
@@ -103,6 +113,45 @@ impl<'a> Parsed<'a> {
     {
         crate::number(self.val(f)?)
     }
+
+    fn validate(&self) -> Result<()> {
+        let opts = self.verb.opts;
+        let flags = |mode| opts.iter().filter(move |o| o.3 == mode).map(|o| o.0);
+        let present = |flag: &&str| self.vals.contains_key(*flag);
+        if let Some(flag) = flags(Required).find(|f| !present(f)) {
+            return Err(self.err(flag));
+        }
+        if let Some((label, true)) = self.verb.pos
+            && self.pos.is_none()
+        {
+            return Err(self.err(label));
+        }
+        let Some(left) = flags(Left).next() else {
+            return Ok(());
+        };
+        let right = flags(Right).chain(flags(Pair)).find(present);
+        let scope = self.scope();
+        match (self.vals.contains_key(left), right) {
+            (true, Some(flag)) => {
+                return Err(invalid(format!(
+                    "{scope} cannot combine {left} with {flag}"
+                )));
+            }
+            (false, None) => {
+                let names = flags(Right).collect::<Vec<_>>().join(" ");
+                return Err(invalid(format!(
+                    "{scope} requires one of ({left}) or ({names})"
+                )));
+            }
+            _ => {}
+        }
+        if let Some(flag) = flags(Pair).find(present)
+            && let Some(missing) = flags(Pair).find(|f| !present(f))
+        {
+            return Err(invalid(format!("{scope}: {flag} requires {missing}")));
+        }
+        Ok(())
+    }
 }
 
 fn parse_num<T: FromStr>(s: &str, label: &'static str) -> Result<T>
@@ -110,55 +159,6 @@ where
     T::Err: std::fmt::Display,
 {
     s.parse().map_err(|e| Error::invalid_input(label, e))
-}
-
-impl Verb {
-    fn validate_alts(&self, p: &Parsed<'_>) -> Result<()> {
-        if !self.opts.iter().any(|o| o.3 >= 2) {
-            return Ok(());
-        }
-        let first = |mask: fn(u8) -> bool| {
-            self.opts
-                .iter()
-                .enumerate()
-                .find(|(i, o)| mask(o.3) && p.vals[*i].is_some())
-                .map(|(_, o)| o.0)
-        };
-        let scope = p.scope();
-        match (first(|m| m == 2), first(|m| m >= 3)) {
-            (Some(a), Some(b)) => {
-                return Err(Error::InvalidArgument(
-                    format!("{scope} cannot combine {a} with {b}").into(),
-                ));
-            }
-            (None, None) => {
-                let names = |g: u8| {
-                    self.opts
-                        .iter()
-                        .filter(|o| o.3 == g)
-                        .map(|o| o.0)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                };
-                return Err(Error::InvalidArgument(
-                    format!("{scope} requires one of ({}) or ({})", names(2), names(3)).into(),
-                ));
-            }
-            _ => {}
-        }
-        if let Some(present) = first(|m| m == 4)
-            && let Some((_, miss)) = self
-                .opts
-                .iter()
-                .enumerate()
-                .find(|(i, o)| o.3 == 4 && p.vals[*i].is_none())
-        {
-            return Err(Error::InvalidArgument(
-                format!("{scope}: {present} requires {}", miss.0).into(),
-            ));
-        }
-        Ok(())
-    }
 }
 
 impl LifecycleFamily {
@@ -169,36 +169,31 @@ impl LifecycleFamily {
             if let Some((l, false)) = v.pos {
                 let _ = write!(out, " {l}");
             }
-            let grp = |out: &mut String, g: u8, sep: &str| {
-                let mut first = true;
-                for &(f, a, _, _, _) in v.opts.iter().filter(|x| x.3 == g) {
-                    let sp = if a.is_empty() { "" } else { " " };
-                    let _ = write!(out, "{}{f}{sp}{a}", if first { sep } else { " " });
-                    first = false;
-                }
-                !first
-            };
-            let mut alt = false;
-            for &(f, a, _, m, _) in v.opts {
-                if m <= 1 {
-                    let (l, r) = if m == 1 { (" ", "") } else { (" [", "]") };
-                    let sp = if a.is_empty() { "" } else { " " };
-                    let _ = write!(out, "{l}{f}{sp}{a}{r}");
-                } else if !alt {
-                    alt = true;
-                    grp(&mut out, 2, " (");
-                    grp(&mut out, 3, " | ");
-                    if grp(&mut out, 4, " [") {
-                        out.push(']');
+            let paired = v.opts.iter().any(|o| o.3 == Pair);
+            for group in v.opts.chunk_by(|a, b| a.3 == b.3 && a.3 != Optional) {
+                let (mut sep, close) = match group[0].3 {
+                    Optional => (" [", "]"),
+                    Required => (" ", ""),
+                    Left => (" (", ""),
+                    Right => (" | ", if paired { "" } else { ")" }),
+                    Pair => (" [", "])"),
+                };
+                for &(flag, arg, _, _, _) in group {
+                    out.push_str(sep);
+                    sep = " ";
+                    out.push_str(flag);
+                    if !arg.is_empty() {
+                        out.push(' ');
+                        out.push_str(arg);
                     }
-                    out.push(')');
                 }
+                out.push_str(close);
             }
             if let Some((l, true)) = v.pos {
                 let _ = write!(out, " {l}");
             }
         }
-        Error::InvalidArgument(out.into())
+        invalid(out)
     }
 
     pub(crate) fn run(
@@ -215,58 +210,45 @@ impl LifecycleFamily {
             return Err(self.usage_err());
         };
         let rest = &args[verb.path.len()..];
-        let (mut pos, flag_args) = match (verb.pos, rest) {
+        let (pos, flag_args) = match (verb.pos, rest) {
             (Some((_, false)), [h, t @ ..]) => (Some(text(h)?), t),
             (Some((_, false)), []) => return Err(self.usage_err()),
             _ => (None, rest),
         };
-        let (mut vals, mut rules, mut cur) =
-            ([None; MAX_OPTS], Vec::new(), ArgCursor::new(flag_args));
-        while let Some(flag) = cur.next_flag()? {
-            if let Some((i, o)) = verb.opts.iter().enumerate().find(|(_, o)| o.0 == flag) {
-                vals[i] = Some(if matches!(o.2, Kind::Bool) {
-                    &args[0]
-                } else {
-                    let raw = cur.next_os("").map_err(|_| {
-                        Error::InvalidArgument(format!("{} requires {}", o.0, o.4).into())
-                    })?;
-                    match o.2 {
-                        Kind::Str => _ = text(raw)?,
-                        Kind::Rule => rules.push(parse_ilm_rule_spec(text(raw)?)?),
-                        Kind::Check(f) => f(text(raw)?)?,
-                        Kind::Bool | Kind::Path => {}
-                    }
-                    raw
-                });
-            } else if verb.pos.is_some_and(|(_, any)| any) && pos.is_none() {
-                pos = Some(flag);
-            } else {
-                return Err(self.usage_err());
-            }
-        }
-        let p = Parsed {
+        let mut p = Parsed {
             family: self.name,
             verb,
             format,
             conn,
             pos,
-            vals,
-            rules,
+            vals: BTreeMap::new(),
+            rules: Vec::new(),
         };
-        let miss = verb
-            .opts
-            .iter()
-            .enumerate()
-            .find(|(i, o)| o.3 == 1 && p.vals[*i].is_none())
-            .map(|(_, o)| o.0)
-            .or_else(|| match verb.pos {
-                Some((l, true)) if p.pos.is_none() => Some(l),
-                _ => None,
-            });
-        if let Some(item) = miss {
-            return Err(p.err(item));
+        let mut cur = ArgCursor::new(flag_args);
+        while let Some(flag) = cur.next_flag()? {
+            if let Some(o) = verb.opts.iter().find(|o| o.0 == flag) {
+                let value = if matches!(o.2, Kind::Bool) {
+                    &args[0]
+                } else {
+                    let raw = cur
+                        .next_os("")
+                        .map_err(|_| invalid(format!("{} requires {}", o.0, o.4)))?;
+                    match o.2 {
+                        Kind::Str => _ = text(raw)?,
+                        Kind::Rule => p.rules.push(parse_ilm_rule_spec(text(raw)?)?),
+                        Kind::Check(f) => f(text(raw)?)?,
+                        Kind::Bool | Kind::Path => {}
+                    }
+                    raw
+                };
+                p.vals.insert(o.0, value);
+            } else if verb.pos.is_some_and(|(_, any)| any) && p.pos.is_none() {
+                p.pos = Some(flag);
+            } else {
+                return Err(self.usage_err());
+            }
         }
-        verb.validate_alts(&p)?;
+        p.validate()?;
         (verb.run)(&p)
     }
 }
@@ -288,51 +270,51 @@ macro_rules! fam {
 
 fam!(BACKUP = "backup", "Run, verify, restore, or schedule backups", subs: &["run", "verify", "restore", "schedule"], [
     &["run"], None, &[
-        ("--backup-dir", "<dir>", Kind::Path, 1, "a path"),
-        ("--snapshot-id", "<id>", Kind::Str, 1, "an id"),
-        ("--input", "<dir>", Kind::Path, 1, "a directory"),
-        ("--base", "<base-id>", Kind::Str, 0, "a snapshot id"),
-        ("--dataset-id", "<n>", C_U64, 0, "a u64"),
-        ("--block-size", "<bytes>", C_USZ, 0, "bytes"),
+        ("--backup-dir", "<dir>", Kind::Path, Required, "a path"),
+        ("--snapshot-id", "<id>", Kind::Str, Required, "an id"),
+        ("--input", "<dir>", Kind::Path, Required, "a directory"),
+        ("--base", "<base-id>", Kind::Str, Optional, "a snapshot id"),
+        ("--dataset-id", "<n>", C_U64, Optional, "a u64"),
+        ("--block-size", "<bytes>", C_USZ, Optional, "bytes"),
     ] => cmd_backup_run,
-    &["verify"], Some(("<snapshot-id>", true)), &[("--backup-dir", "<dir>", Kind::Path, 1, "a path")] => |p| {
+    &["verify"], Some(("<snapshot-id>", true)), &[("--backup-dir", "<dir>", Kind::Path, Required, "a path")] => |p| {
         let r = IncrementalBackupEngine::open(p.path("--backup-dir")?, DEFAULT_BACKUP_BLOCK_SIZE)?.verify_backup(p.pos()?)?;
         p.out(&json!({ "snapshot_id": r.snapshot_id, "valid": true, "verified_snapshots": r.verified_snapshots, "verified_chunks": r.verified_chunks, "verified_bytes": r.verified_bytes }))
     },
     &["restore"], None, &[
-        ("--backup-dir", "<dir>", Kind::Path, 1, "a path"),
-        ("--snapshot-id", "<id>", Kind::Str, 2, "an id"),
-        ("--timestamp-ms", "<ms>", C_U64, 3, "epoch ms"),
-        ("--out", "<target-dir>", Kind::Path, 1, "a directory"),
+        ("--backup-dir", "<dir>", Kind::Path, Required, "a path"),
+        ("--snapshot-id", "<id>", Kind::Str, Left, "an id"),
+        ("--timestamp-ms", "<ms>", C_U64, Right, "epoch ms"),
+        ("--out", "<target-dir>", Kind::Path, Required, "a directory"),
     ] => cmd_backup_restore,
     &["schedule", "list"], None, &[] => |p| p.out(&p.ctrl()?.list_snapshot_schedules()?),
     &["schedule", "set"], None, &[
-        ("--id", "<id>", Kind::Str, 1, "schedule_id"),
-        ("--dataset", "<ds>", Kind::Str, 1, "name"),
-        ("--interval-secs", "<n>", C_U64, 0, "seconds"),
-        ("--keep-last", "<n>", C_USZ, 0, "count"),
-        ("--max-age-secs", "<n>", C_U64, 0, "seconds"),
-        ("--disabled", "", Kind::Bool, 0, ""),
+        ("--id", "<id>", Kind::Str, Required, "schedule_id"),
+        ("--dataset", "<ds>", Kind::Str, Required, "name"),
+        ("--interval-secs", "<n>", C_U64, Optional, "seconds"),
+        ("--keep-last", "<n>", C_USZ, Optional, "count"),
+        ("--max-age-secs", "<n>", C_U64, Optional, "seconds"),
+        ("--disabled", "", Kind::Bool, Optional, ""),
     ] => cmd_backup_schedule_set,
 ]);
 
 fam!(QUOTA = "quota", "List or set tenant capacity and rate quotas", subs: &["list", "set"], [
     &["list"], None, &[] => |p| p.out(&p.ctrl()?.list_tenant_quotas()?),
     &["set"], Some(("<tenant-id>", false)), &[
-        ("--soft-bytes", "<n>", C_U64, 0, "bytes"),
-        ("--hard-bytes", "<n>", C_U64, 1, "bytes"),
-        ("--max-iops", "<n>", C_U64, 0, "rate"),
-        ("--max-bandwidth-bps", "<n>", C_U64, 0, "bytes/sec"),
-        ("--warn-at-pct", "<pct>", C_U8, 0, "0..=100"),
+        ("--soft-bytes", "<n>", C_U64, Optional, "bytes"),
+        ("--hard-bytes", "<n>", C_U64, Required, "bytes"),
+        ("--max-iops", "<n>", C_U64, Optional, "rate"),
+        ("--max-bandwidth-bps", "<n>", C_U64, Optional, "bytes/sec"),
+        ("--warn-at-pct", "<pct>", C_U8, Optional, "0..=100"),
     ] => cmd_quota_set,
 ]);
 
 fam!(ILM = "ilm", "List or set information lifecycle policies", subs: &["list", "set"], [
     &["list"], None, &[] => |p| p.out(&p.ctrl()?.list_ilm_policies()?),
     &["set"], Some(("<policy-id>", false)), &[
-        ("--dataset", "<ds>", Kind::Str, 0, "name"),
-        ("--rule", "<id>:<prefix>:cold=<days>[@<profile-id>[@<rev>]]|expire=<days> ...", Kind::Rule, 2, "spec"),
-        ("--file", "<policy.json>", Kind::Path, 3, "JSON path"),
+        ("--dataset", "<ds>", Kind::Str, Optional, "name"),
+        ("--rule", "<id>:<prefix>:cold=<days>[@<profile-id>[@<rev>]]|expire=<days> ...", Kind::Rule, Left, "spec"),
+        ("--file", "<policy.json>", Kind::Path, Right, "JSON path"),
     ] => cmd_ilm_set,
 ]);
 
@@ -340,28 +322,28 @@ fam!(STORAGE_PROFILE = "storage-profile", "Manage revisioned disk-class storage 
     &["list"], None, &[] => |p| p.out(&p.ctrl()?.list_storage_profiles()?.iter().map(profile_view).collect::<Vec<_>>()),
     &["get"], Some(("<profile-id>", false)), &[] => |p| p.out(&profile_view(&p.ctrl()?.get_storage_profile(&StorageProfileGetRequest { profile_id: p.pos()?.to_owned() })?)),
     &["set"], Some(("<profile-id>", false)), &[
-        ("--file", "<profile.json>", Kind::Path, 2, "JSON path"),
-        ("--class", "<disk-class>", Kind::Str, 3, "a disk class"),
-        ("--tier", "<hot|hybrid|cold>", C_TIER, 3, "hot|hybrid|cold"),
-        ("--protection", "<adaptive|rf3|rs2+1|rf1>", C_PROT, 3, "scheme"),
-        ("--ack-rf1-risk", "", Kind::Bool, 4, ""),
-        ("--accepted-by", "<who>", Kind::Str, 4, "principal"),
-        ("--expected-revision", "<n>", C_U64, 0, "a u64"),
+        ("--file", "<profile.json>", Kind::Path, Left, "JSON path"),
+        ("--class", "<disk-class>", Kind::Str, Right, "a disk class"),
+        ("--tier", "<hot|hybrid|cold>", C_TIER, Right, "hot|hybrid|cold"),
+        ("--protection", "<adaptive|rf3|rs2+1|rf1>", C_PROT, Right, "scheme"),
+        ("--ack-rf1-risk", "", Kind::Bool, Pair, ""),
+        ("--accepted-by", "<who>", Kind::Str, Pair, "principal"),
+        ("--expected-revision", "<n>", C_U64, Optional, "a u64"),
     ] => cmd_profile_set,
-    &["delete"], Some(("<profile-id>", false)), &[("--expected-revision", "<n>", C_U64, 1, "a u64")] => |p| {
+    &["delete"], Some(("<profile-id>", false)), &[("--expected-revision", "<n>", C_U64, Required, "a u64")] => |p| {
         let req = StorageProfileDeleteRequest { profile_id: p.pos()?.to_owned(), expected_revision: p.num("--expected-revision")? };
         req.validate()?;
         p.ctrl()?.delete_storage_profile(&req)?;
         p.out(&json!({ "deleted": true, "profile_id": req.profile_id }))
     },
     &["bind"], None, &[
-        ("--bucket", "<name>", Kind::Str, 1, "name"),
-        ("--incarnation", "<dataset:rev>", Kind::Str, 1, "dataset:rev"),
-        ("--dataset-id", "<n>", C_U64, 1, "a u64"),
-        ("--profile", "<id>", Kind::Str, 1, "profile id"),
-        ("--profile-revision", "<n>", C_U64, 1, "a u64"),
-        ("--owner-generation", "<n>", C_U64, 0, "a u64"),
-        ("--expected-binding-revision", "<n>", C_U64, 0, "a u64"),
+        ("--bucket", "<name>", Kind::Str, Required, "name"),
+        ("--incarnation", "<dataset:rev>", Kind::Str, Required, "dataset:rev"),
+        ("--dataset-id", "<n>", C_U64, Required, "a u64"),
+        ("--profile", "<id>", Kind::Str, Required, "profile id"),
+        ("--profile-revision", "<n>", C_U64, Required, "a u64"),
+        ("--owner-generation", "<n>", C_U64, Optional, "a u64"),
+        ("--expected-binding-revision", "<n>", C_U64, Optional, "a u64"),
     ] => cmd_profile_bind,
     &["bindings"], None, &[] => |p| p.out(&p.ctrl()?.list_bucket_profile_bindings()?),
 ]);
