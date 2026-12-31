@@ -14,10 +14,12 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 use vector::{
-    AlignedBlock32, DistanceMetric, DistanceMetricExt, Error, FastScanBlock32, Int8ScalarQuantizer,
-    PreparedQuery, Quantizer, QuantizerKind, QueryLut4,
+    AlignedBlock32, Bm25Params, DistanceMetric, DistanceMetricExt, Error, FastScanBlock32,
+    Int8ScalarQuantizer, MultiVectorCompression, MultiVectorIndex, MultiVectorSearchScratch,
+    PreparedQuery, Quantizer, QuantizerKind, QueryLut4, WandSearchScratch,
     fastscan::{fastscan32_lut_blocks, fastscan32_lut_blocks_batch, fastscan64_lut_blocks},
     make_quantizer,
+    sparse::{PostingList, SparseScoreMode, wand_search_lists_with_df_and_scratch},
 };
 
 struct CountingAlloc;
@@ -484,4 +486,99 @@ fn float_formats_keep_bits_refusals_and_warm_buffers() {
         let short = AssertUnwindSafe(|| score(&code[..size / dim * (dim - 1)]));
         assert!(catch_unwind(short).is_err(), "scored a short code");
     }
+}
+
+/// Compares both ranked searches with a full sort of every allowed score.
+fn check_ranked_searches<K: Ord + std::fmt::Debug>(key: impl Fn(u64) -> K) {
+    // Few distinct scores, best ones early: ties cross every cutoff and WAND can prune.
+    let score = |id: u64| (if id < 40 { 6 + id % 2 } else { 1 + id % 7 }) as f32;
+    let mut lists = [PostingList::default(), PostingList::default()];
+    let mut index = MultiVectorIndex::new(1, MultiVectorCompression::ExactF32).unwrap();
+    for id in 0..600 {
+        let (split, params) = ((id % 3) as f32 / 4.0, Bm25Params::default());
+        for (list, weight) in lists.iter_mut().zip([score(id) - split, split]) {
+            if weight > 0.0 {
+                list.upsert(id, weight, 1, 1.0, params, |_| Ok(1)).unwrap();
+            }
+        }
+        index.upsert_doc(id, &[&[score(id) - 4.0]]).unwrap();
+    }
+    let lists = lists.each_ref().map(|list| (1.0, list.doc_freq, list));
+    let (mut wand, mut multi) = (WandSearchScratch::new(), MultiVectorSearchScratch::new());
+    let (mut reserved, key_allocs) = (0, count_thread_allocations(|| key(0)).1);
+    type Filter = fn(u64) -> bool;
+    let rows: [(usize, Filter, usize); 9] = [
+        (700, |_| true, 999), // above cardinality, warms both scratches
+        (10, |_| true, 999),
+        (10, |_| true, 7), // the eighth key fails, before ten are kept
+        (0, |_| true, 999),
+        (10, |_| true, 25), // a key fails after ten are kept
+        (1, |_| true, 999),
+        (90, |id| id % 2 == 0, 999),
+        (90, |id| id == 599, 999),
+        (90, |_| false, 999),
+    ];
+    for (row, (top_k, allow, fail)) in rows.into_iter().enumerate() {
+        let allowed = Vec::from_iter((0..600).filter(|&id| allow(id)));
+        // A key is needed unless `top_k` earlier documents have a better score.
+        let better = |id| {
+            allowed
+                .iter()
+                .filter(move |&&i| i < id && score(i) > score(id))
+        };
+        let needed = allowed.iter().filter(|&&id| better(id).count() < top_k);
+        let needed = Vec::from_iter(needed.copied().take(fail + 1));
+        let mut want = allowed.clone();
+        want.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then(key(a).cmp(&key(b))));
+        want.truncate(top_k);
+        for (path, shift) in [("wand", 0.0), ("multivec", 4.0)] {
+            let mut seen = Vec::with_capacity(600);
+            let rank_key = |id| {
+                seen.push(id);
+                if seen.len() > fail {
+                    Err(Error::NotFound)
+                } else {
+                    Ok(key(id))
+                }
+            };
+            let (got, allocs) = count_thread_allocations(|| {
+                if path == "wand" {
+                    let mode = SparseScoreMode::Dot;
+                    wand_search_lists_with_df_and_scratch(
+                        &lists, mode, top_k, allow, rank_key, &mut wand,
+                    )
+                } else {
+                    let ids = Some(0..600);
+                    index.search_ranked_with_scratch(
+                        &[&[1.0]],
+                        top_k,
+                        ids,
+                        allow,
+                        rank_key,
+                        &mut multi,
+                    )
+                }
+            });
+            assert_eq!(seen, needed, "{path} row {row}: key lookups");
+            let Ok(got) = got else {
+                assert!(needed.len() > fail, "{path} row {row}: {got:?}");
+                continue;
+            };
+            let hits = want.iter().map(|&id| (key(id), score(id) - shift));
+            assert_eq!(got, Vec::from_iter(hits), "{path} row {row}");
+            let result = needed.len() * key_allocs + usize::from(!got.is_empty());
+            assert!(row == 0 || allocs == result, "{path} row {row}: {allocs}");
+        }
+        assert!(row == 0 || multi.reserved_bytes() == reserved, "row {row}");
+        reserved = multi.reserved_bytes();
+        assert!(reserved >= 2 * 600 * size_of::<(K, f32)>());
+    }
+}
+
+#[test]
+fn ranked_searches_match_a_full_sort_and_reuse_their_scratch() {
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Owned(Vec<u8>); // neither Clone nor Copy
+    check_ranked_searches(|id| 1000 - id); // later documents win ties
+    check_ranked_searches(|id| Owned((id * 389 % 601).to_be_bytes().to_vec()));
 }

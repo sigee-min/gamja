@@ -5,10 +5,7 @@
 
 pub mod maxsim;
 
-use std::{
-    cmp::{Ordering, Reverse},
-    collections::{BinaryHeap, HashSet},
-};
+use std::collections::HashSet;
 
 use model::IntHashMap;
 
@@ -16,51 +13,22 @@ pub use maxsim::{MultiVectorCompression, MultiVectorDoc, max_sim_exact, max_sim_
 
 use crate::{
     DistanceMetric, Error, PreparedQuery, Quantizer, RaBitQ4Quantizer, Result, fwht::FwhtRotator,
+    topk::TopK,
 };
-
-#[derive(Debug, Clone, Copy)]
-struct RankedDoc<K> {
-    score: f32,
-    key: K,
-}
-
-impl<K: Ord> PartialEq for RankedDoc<K> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl<K: Ord> Eq for RankedDoc<K> {}
-
-impl<K: Ord> Ord for RankedDoc<K> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.score
-            .total_cmp(&other.score)
-            .then_with(|| other.key.cmp(&self.key))
-    }
-}
-
-impl<K: Ord> PartialOrd for RankedDoc<K> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
 
 /// Reusable per-worker buffers for [`MultiVectorIndex`] queries avoiding per-token `PreparedQuery`
 /// and Top-K heap allocations across searches.
 #[derive(Debug)]
 pub struct MultiVectorSearchScratch<K: Ord = u64> {
     prepared: Vec<PreparedQuery>,
-    heap: BinaryHeap<Reverse<RankedDoc<K>>>,
-    ranked_buf: Vec<RankedDoc<K>>,
+    top: TopK<K>,
 }
 
 impl<K: Ord> Default for MultiVectorSearchScratch<K> {
     fn default() -> Self {
         Self {
             prepared: Vec::new(),
-            heap: BinaryHeap::new(),
-            ranked_buf: Vec::new(),
+            top: TopK::default(),
         }
     }
 }
@@ -78,8 +46,7 @@ impl<K: Ord> MultiVectorSearchScratch<K> {
             .map(PreparedQuery::capacity_bytes)
             .sum::<usize>()
             + self.prepared.capacity() * std::mem::size_of::<PreparedQuery>()
-            + self.heap.capacity() * std::mem::size_of::<Reverse<RankedDoc<K>>>()
-            + self.ranked_buf.capacity() * std::mem::size_of::<RankedDoc<K>>()
+            + self.top.reserved_bytes()
     }
 }
 
@@ -259,32 +226,13 @@ impl MultiVectorIndex {
         if top_k == 0 || query_tokens.is_empty() || self.docs.is_empty() {
             return Ok(Vec::new());
         }
-        scratch.heap.clear();
-        scratch.heap.reserve(top_k);
+        scratch.top.begin(top_k);
         let mut score_candidate = |doc_id, doc: &MultiVectorDoc| -> Result<()> {
             if !allow_doc(doc_id) {
                 return Ok(());
             }
             let score = self.score_doc(doc, query_tokens, &scratch.prepared, prepared_len)?;
-            if scratch.heap.len() < top_k
-                || scratch
-                    .heap
-                    .peek()
-                    .is_some_and(|worst| !score.total_cmp(&worst.0.score).is_lt())
-            {
-                let cand = RankedDoc {
-                    score,
-                    key: rank_key(doc_id)?,
-                };
-                if scratch.heap.len() < top_k {
-                    scratch.heap.push(Reverse(cand));
-                } else if let Some(mut worst) = scratch.heap.peek_mut()
-                    && cand > worst.0
-                {
-                    *worst = Reverse(cand);
-                }
-            }
-            Ok(())
+            scratch.top.offer(score, || rank_key(doc_id))
         };
         if let Some(ids) = exact_ids {
             for doc_id in ids {
@@ -297,14 +245,7 @@ impl MultiVectorIndex {
                 score_candidate(doc_id, doc)?;
             }
         }
-        scratch.ranked_buf.clear();
-        scratch.ranked_buf.extend(scratch.heap.drain().map(|r| r.0));
-        scratch.ranked_buf.sort_by(|a, b| b.cmp(a));
-        Ok(scratch
-            .ranked_buf
-            .drain(..)
-            .map(|r| (r.key, r.score))
-            .collect())
+        Ok(scratch.top.drain_ranked())
     }
 
     fn validate_and_prepare_query<K: Ord>(
