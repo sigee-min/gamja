@@ -95,14 +95,8 @@ fn independent_client_opens_confirms_writes_renames_reads_and_closes() {
         list.status == 0
             && matches!(&list.results[1].data, ResOpData::Readdir { entries, eof: true, .. } if entries.len() == 1 && entries[0].name == "renamed")
     );
-    let (b0, b1, mut raw_w0) = (vec![b'a'; 4096], vec![b'b'; 4096], Vec::new());
-    CompoundArgs {
-        tag: "w0".into(),
-        minorversion: 0,
-        ops: vec![ArgOp::Putfh(file.clone()), op_write(sid, 0, 0, &b0)],
-    }
-    .pack(&mut raw_w0)
-    .unwrap();
+    let (b0, b1) = (vec![b'a'; 4096], vec![b'b'; 4096]);
+    let raw_w0 = packed(vec![ArgOp::Putfh(file.clone()), op_write(sid, 0, 0, &b0)]);
     let r0 = c.raw(&raw_w0, Some(901));
     for r in [
         CompoundRes::unpack(&mut &r0[24..]).unwrap().0,
@@ -281,19 +275,12 @@ fn directory_symlink_hardlink_setattr_unlink_while_open_and_share_replay() {
     assert_eq!(fs.read_bytes(inode), b"abcdefghij");
 
     // Duplicate REMOVE RPC replays exact cached response.
-    let mut rm_body = Vec::new();
-    CompoundArgs {
-        tag: String::new(),
-        minorversion: 0,
-        ops: vec![
-            ArgOp::Putfh(root.clone()),
-            ArgOp::Remove {
-                target: "remove-me".into(),
-            },
-        ],
-    }
-    .pack(&mut rm_body)
-    .unwrap();
+    let rm_body = packed(vec![
+        ArgOp::Putfh(root.clone()),
+        ArgOp::Remove {
+            target: "remove-me".into(),
+        },
+    ]);
     let first = c.raw(&rm_body, Some(700));
     assert_eq!(c.raw(&rm_body, Some(700)), first);
     assert_eq!(CompoundRes::unpack(&mut &first[24..]).unwrap().0.status, 0);
@@ -396,7 +383,7 @@ fn auth_export_readonly_minor_version_huge_fragment_and_limits_enforced() {
     let srv = start_srv(fs.clone(), cfg);
     let mut c = Client::connect(srv.local_addr());
 
-    // Minor version mismatch + huge fragment rejection.
+    // Minor version mismatch, sent as two RPC fragments whose markers and bodies arrive in pieces.
     let mut mv = Vec::new();
     CompoundArgs {
         tag: String::new(),
@@ -405,7 +392,17 @@ fn auth_export_readonly_minor_version_huge_fragment_and_limits_enforced() {
     }
     .pack(&mut mv)
     .unwrap();
-    let rep = c.raw(&mv, None);
+    let message = c.message(&mv, None);
+    let (head, tail) = message.split_at(message.len() / 2);
+    let (first, last) = (head.len() as u32, tail.len() as u32 | 0x8000_0000);
+    let wire = [&first.to_be_bytes()[..], head, &last.to_be_bytes(), tail].concat();
+    c.socket.set_nodelay(true).unwrap();
+    for cut in [0, 2, 20, head.len() + 6, wire.len()].windows(2) {
+        c.socket.write_all(&wire[cut[0]..cut[1]]).unwrap();
+        // Lets the server read this piece alone; a late server only joins two pieces.
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let rep = c.reply();
     assert_eq!(
         CompoundRes::unpack(&mut &rep[24..]).unwrap().0.status,
         wire::MINOR_VERS_MISMATCH

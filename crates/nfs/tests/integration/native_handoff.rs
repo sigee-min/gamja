@@ -1,8 +1,7 @@
 use crate::support::*;
 use contracts::files::FileKind;
 use nfs::{Config, HandoffToken, Server, filesystem::FileSystem, wire};
-use nfs_v4::{ArgOp, CompoundArgs, CreateType4, Fattr4, LockType4, ResOpData};
-use onc_xdr::Pack;
+use nfs_v4::{ArgOp, CreateType4, Fattr4, LockType4, ResOpData};
 use std::{sync::Arc, time::Duration};
 
 fn fs_with_file() -> Arc<RealNfsFs> {
@@ -43,19 +42,12 @@ fn native_planned_handoff_preserves_identity_locks_verifier_and_exactly_once_rep
     };
     let bid = a.identity(b"persistent-b");
 
-    let mut rm = Vec::new();
-    CompoundArgs {
-        tag: "replay-after-handoff".into(),
-        minorversion: 0,
-        ops: vec![
-            ArgOp::Putfh(rh.clone()),
-            ArgOp::Remove {
-                target: "victim".into(),
-            },
-        ],
-    }
-    .pack(&mut rm)
-    .unwrap();
+    let rm = packed(vec![
+        ArgOp::Putfh(rh.clone()),
+        ArgOp::Remove {
+            target: "victim".into(),
+        },
+    ]);
     let removed = a.raw(&rm, Some(700));
     let tok = old.freeze(Duration::from_secs(2)).unwrap();
     assert!(old.is_paused() && old.freeze(Duration::from_secs(2)).unwrap() == tok);
