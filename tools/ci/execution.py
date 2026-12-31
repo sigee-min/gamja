@@ -97,7 +97,7 @@ def archive_reuse_args(workspace: pathlib.Path) -> list[str]:
 def listed_test_ids(list_json_path: pathlib.Path) -> set[str]:
     """Test IDs (`<binary-id> <test name>`) that match the filters in a `nextest list` JSON."""
     data = json.loads(list_json_path.read_text(encoding="utf-8"))
-    return {key for key, case in tiers.cases(data) if case["filter-match"]["status"] == "matches"}
+    return {key for key, case in tiers.cases(data) if tiers.matches(case)}
 
 
 def partition_errors(full: set[str], shards: list[set[str]]) -> list[str]:

@@ -1304,6 +1304,31 @@ class TierTests(unittest.TestCase):
                     nightly.run(dict(plan, e2e_scripts=[]))
                 nightly.run(plan)
                 self.assertEqual(e2e_marker.read_text().strip(), "ok")
+                execute = subprocess.run
+                reports = {path: path.read_bytes() for path in root.glob("target/nextest/*/junit.xml")}
+                for profile, case, status, error in (
+                        ("heavy", "stress::soak", "mismatch", "uncovered or extra.*stress::soak"),
+                        ("heavy", "foreign", "matches", "uncovered or extra.*foreign"),
+                        ("heavy", "archive_data", "matches", "uncovered or extra.*archive_data"),
+                        ("durability", "recovery::restart", "mismatch", "empty scheduled profile durability"),
+                        ("durability", "foreign", "matches", "durability discovery and execution differ.*foreign"),
+                        ("durability", "archive_data", "matches", "durability discovery and execution differ.*archive_data")):
+                    def replay(command, **options):
+                        name = command[command.index("--profile") + 1]
+                        if command[2] == "run":
+                            path = root / "target/nextest" / name / "junit.xml"
+                            return path.write_bytes(reports[path])
+                        result = execute(command, **options)
+                        if name == profile:
+                            data = json.loads(result.stdout)
+                            cases = data["rust-suites"]["orchard::harvest"]["testcases"]
+                            cases.setdefault(case, {"ignored": False})["filter-match"] = {"status": status}
+                            result.stdout = json.dumps(data)
+                        return result
+
+                    with self.subTest(profile=profile, case=case), mock.patch.object(
+                            subprocess, "run", replay), self.assertRaisesRegex(ValueError, error):
+                        nightly.run(plan)
                 self.exercise_archive_workspace(root)
 
     def exercise_archive_workspace(self, root):

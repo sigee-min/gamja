@@ -43,6 +43,10 @@ def cases(data):
             yield f"{binary} {name}", case
 
 
+def matches(case):
+    return case["filter-match"]["status"] == "matches"
+
+
 def validate_inventory(discovered, selected, *, scheduled=False):
     """Derive eligibility from unfiltered discovery before comparing selected sets."""
     expected = set()
@@ -68,7 +72,7 @@ def validate_inventory(discovered, selected, *, scheduled=False):
                 raise ValueError(f"unclassified or overlapping ignored test {key}")
             if scheduled and owners[0] is heavy:
                 expected.add(key)
-        elif not scheduled and case["filter-match"]["status"] == "matches":
+        elif not scheduled and matches(case):
             expected.add(key)
     seen = set()
     for group in selected:
