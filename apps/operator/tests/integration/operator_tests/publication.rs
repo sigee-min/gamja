@@ -4,7 +4,7 @@ use super::{
     NamespaceCredentials, Response, Result, StatusCode, json, now_secs, serve_api_http, watch,
 };
 use crate::support::{
-    TestAgent, execute_sqs_gateway_op, open_readonly_gateway, static_credentials_provider,
+    TestAgent, execute_sqs_gateway_op, open_sqs_gateway, static_credentials_provider,
 };
 use auth::sigv4::{SigV4Request, SigV4Signer};
 use contracts::{
@@ -70,15 +70,9 @@ async fn queue(
     gateway: &gateway_kit::sigv4::GatewaySigV4Authorizer,
     req: SigV4Request<'_>,
 ) -> Result<Vec<u8>> {
-    execute_sqs_gateway_op(
-        gateway,
-        "acme",
-        REGION,
-        now_secs(),
-        req,
-        |name| assert!(matches!(name, "local" | "operator" | "work" | "keep")),
-        true,
-    )
+    execute_sqs_gateway_op(gateway, "acme", REGION, now_secs(), req, |name| {
+        assert!(matches!(name, "local" | "operator" | "work" | "keep"))
+    })
     .await
 }
 
@@ -96,11 +90,10 @@ pub(super) async fn exercise(
     // Publication still crosses the GatewaySqs mTLS boundary on every attempt.
     let verifier = super::ManualClock::arc(agent.inner.clock.now_ms());
     let new_gateway = async |agent: &Agent| {
-        open_readonly_gateway(
+        open_sqs_gateway(
             &agent.inner.node,
             "http://127.0.0.1:8084",
             REGION,
-            &["sqs"],
             agent.queues.clone(),
             verifier.clone(),
         )

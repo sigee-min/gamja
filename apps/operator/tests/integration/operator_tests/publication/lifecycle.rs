@@ -1,9 +1,6 @@
-use super::super::{
-    Client, ControllerContext, KubeBody, Mutex, OperatorConfig, OperatorMetrics, Request,
-    json_response, k8s_status, mock,
-};
+use super::super::{ControllerContext, KubeBody, Mutex, json_response, k8s_status, mock_kube};
 use super::*;
-use crate::support::ObjectCtl;
+use crate::support::{ObjectCtl, controller_context};
 use gamja_operator::stack_controller::StackController;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -79,28 +76,11 @@ pub(super) async fn exercise(
         events: vec![],
         secret: "sentinel-first",
     }));
-    let (service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
     let shared = cluster.clone();
-    let task = tokio::spawn(async move {
-        while let Some((req, send)) = handle.next_request().await {
-            let (parts, body) = req.into_parts();
-            let bytes = body.collect().await.expect("body").to_bytes();
-            let body = if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes).expect("json")
-            };
-            send.send_response(shared.lock().respond(&parts.method, parts.uri.path(), body));
-        }
+    let (client_k8s, task) = mock_kube("tenant-a", move |method, path, body| {
+        shared.lock().respond(method, path, body)
     });
-    let ctx = ControllerContext {
-        client: Client::new(service, "tenant-a"),
-        config: Arc::new(OperatorConfig::from_toml_str(&format!(
-            "gamja_endpoint = {endpoint:?}"
-        ))?),
-        credentials: creds.clone(),
-        metrics: Arc::new(OperatorMetrics::new()),
-    };
+    let ctx = controller_context(client_k8s, endpoint, creds.clone())?;
     let controller = StackController {
         cluster_uid: "cluster-a".into(),
     };

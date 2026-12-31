@@ -4,7 +4,7 @@ use auth::{
     Authority, Config as AuthConfig,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
     sigv4::SigV4Request,
-    test_support::OidcSigningKey,
+    test_support::{MockOidcIdp, OidcSigningKey},
 };
 use contracts::{
     authz::Arn,
@@ -19,14 +19,19 @@ use contracts::{
     },
 };
 use gamja_agent::{AgentConfig, AgentNode};
+use gamja_operator::{ControllerContext, NamespaceCredentials, OperatorConfig, OperatorMetrics};
 use gateway_kit::{
     http::test_support::ClusterTestPki,
     sigv4::{GatewaySigV4Authorizer, QuarantineMode, SigV4AuthzInput},
 };
-use http::{Method, Response, StatusCode, header};
-use id_vault::IdVaultService;
+use http::{Method, Request, Response, StatusCode, header};
+use http_body_util::BodyExt;
+use id_vault::{
+    IdVaultConfig, IdVaultService, crypto::StaticAutoUnseal, idp::InMemoryMailSender,
+    tables::VaultStore,
+};
 use k8s_openapi::api::authentication::v1::{TokenRequest, TokenRequestStatus};
-use kube::client::Body as KubeBody;
+use kube::{Client, client::Body as KubeBody};
 use model::{
     Result,
     time::{Clock, ManualClock},
@@ -34,6 +39,8 @@ use model::{
 use pki::PeerRole;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
+use tokio::task::JoinHandle;
+use tower_test::mock;
 use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig,
     bootstrap::write_pki_files_atomic,
@@ -234,6 +241,85 @@ impl TestAgent {
     }
 }
 
+pub(crate) async fn start_cluster_oidc(seed: [u8; 32]) -> MockOidcIdp {
+    MockOidcIdp::builder()
+        .ed25519(seed, "k8s-key-1")
+        .audience("gamja-sts")
+        .jwks_path("/openid/v1/jwks")
+        .start()
+        .await
+}
+
+/// Serve every Kubernetes request of the returned client from one JSON handler.
+pub(crate) fn mock_kube(
+    namespace: &str,
+    mut respond: impl FnMut(&Method, &str, Value) -> Response<KubeBody> + Send + 'static,
+) -> (Client, JoinHandle<()>) {
+    let (service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
+    let task = tokio::spawn(async move {
+        while let Some((req, send)) = handle.next_request().await {
+            let (parts, body) = req.into_parts();
+            let bytes = body.collect().await.expect("k8s body").to_bytes();
+            let body = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).expect("k8s json")
+            };
+            send.send_response(respond(&parts.method, parts.uri.path(), body));
+        }
+    });
+    (Client::new(service, namespace), task)
+}
+
+pub(crate) fn controller_context(
+    client: Client,
+    endpoint: &str,
+    credentials: Arc<NamespaceCredentials>,
+) -> Result<ControllerContext> {
+    Ok(ControllerContext {
+        client,
+        config: Arc::new(OperatorConfig::from_toml_str(&format!(
+            "gamja_endpoint = {endpoint:?}"
+        ))?),
+        credentials,
+        metrics: Arc::new(OperatorMetrics::new()),
+    })
+}
+
+pub(crate) fn loopback_auth_config(endpoint: &str) -> Result<AuthConfig> {
+    let mut cfg = AuthConfig::new(endpoint)?;
+    cfg.network.allow_insecure_loopback = true;
+    cfg.authz.security_max_staleness_secs = 3600;
+    Ok(cfg)
+}
+
+/// An unsealed in-process id-vault over `store`, publishing stacks through `stack_pool`.
+pub(crate) fn unsealed_vault(
+    store: VaultStore,
+    authority: Arc<Authority>,
+    stack_pool: Option<AgentPool>,
+) -> Result<Arc<IdVaultService>> {
+    let svc = IdVaultService::new(
+        store,
+        authority,
+        Arc::new(StaticAutoUnseal::from_bytes([0x33u8; 32])),
+        IdVaultConfig {
+            issuer: "https://id.gamja.test".to_owned(),
+            region: "us-east-1".to_owned(),
+            admin_token: Some("adm-tok".to_owned().into()),
+            allow_loopback_webhooks: true,
+            ..IdVaultConfig::default()
+        },
+        Some(Arc::new(InMemoryMailSender::default())),
+    );
+    let svc = match stack_pool {
+        Some(pool) => svc.with_stack_pool(pool),
+        None => svc,
+    };
+    svc.bootstrap_auto_unseal()?;
+    Ok(svc)
+}
+
 pub(crate) async fn ensure_auth_platform_tables(tables: PlatformTableClient) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         tables.ensure_tables(&[auth_resource_policies_spec(), shield_quarantine_spec()])?;
@@ -351,9 +437,7 @@ pub(crate) async fn open_readonly_authority(
     clock: Arc<dyn Clock>,
 ) -> Result<Arc<Authority>> {
     let tables = PlatformTableClient::from_unified(node.table_router().expect("table router"));
-    let mut cfg = AuthConfig::new(endpoint)?;
-    cfg.network.allow_insecure_loopback = true;
-    cfg.authz.security_max_staleness_secs = 3600;
+    let cfg = loopback_auth_config(endpoint)?;
     let auth::ReadonlyAuthorityOpen::Ready(auth) =
         Authority::open_readonly_classified(tables, Box::new(cfg), clock).await?
     else {
@@ -363,16 +447,15 @@ pub(crate) async fn open_readonly_authority(
     Ok(auth)
 }
 
-pub(crate) async fn open_readonly_gateway(
+pub(crate) async fn open_sqs_gateway(
     node: &AgentNode,
     endpoint: &str,
     region: &str,
-    services: &'static [&'static str],
     stack_pool: AgentPool,
     clock: Arc<dyn Clock>,
 ) -> Result<GatewaySigV4Authorizer> {
     let auth = open_readonly_authority(node, endpoint, clock).await?;
-    let mut gw = GatewaySigV4Authorizer::new(region, services, 300, Some(auth));
+    let mut gw = GatewaySigV4Authorizer::new(region, &["sqs"], 300, Some(auth));
     gw.stack_pool = Some(stack_pool);
     Ok(gw)
 }
@@ -416,7 +499,6 @@ pub(crate) async fn execute_sqs_gateway_op(
     now_secs: u64,
     req: SigV4Request<'_>,
     check_name: impl FnOnce(&str),
-    before_mutation: bool,
 ) -> Result<Vec<u8>> {
     let body: Value = serde_json::from_slice(req.body).expect("sqs json");
     let url = body["QueueUrl"].as_str().unwrap_or_default();
@@ -458,12 +540,6 @@ pub(crate) async fn execute_sqs_gateway_op(
         _ => return Err(model::Error::Unauthorized),
     };
     if let Some(effect) = effect {
-        if before_mutation {
-            let remaining = 1000 - model::time::now_ms() % 1000;
-            if remaining < 350 {
-                tokio::time::sleep(std::time::Duration::from_millis(remaining)).await;
-            }
-        }
         return gateway
             .publish_stack(req, auth::authz::AuthzRequest::new(action, &arn), effect)
             .await;
