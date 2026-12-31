@@ -12,13 +12,14 @@
 #![allow(clippy::expect_used)]
 
 use crate::support::{
-    ObjectCtl, TestAgent, ensure_auth_platform_tables, execute_sqs_gateway_op, foreign_obj,
-    json_response, k8s_status, mint_token_response, open_readonly_authority, open_readonly_gateway,
-    replace_cluster_oidc_issuer, sign_sa_jwt, static_credentials_provider,
-    upsert_namespace_and_policy, upsert_web_identity_role,
+    ObjectCtl, TestAgent, controller_context, ensure_auth_platform_tables, execute_sqs_gateway_op,
+    foreign_obj, json_response, k8s_status, loopback_auth_config, mint_token_response, mock_kube,
+    open_readonly_authority, open_sqs_gateway, replace_cluster_oidc_issuer, sign_sa_jwt,
+    start_cluster_oidc, static_credentials_provider, unsealed_vault, upsert_namespace_and_policy,
+    upsert_web_identity_role,
 };
 use auth::{
-    Authority, Config as AuthConfig,
+    Authority,
     sigv4::{SigV4Request, SigV4Signer},
     test_support::{MockOidcIdp, OidcSigningKey},
 };
@@ -40,8 +41,7 @@ use contracts::{
     },
 };
 use gamja_operator::{
-    ControllerContext, NamespaceCredentials, OPERATOR_SERVICE_ACCOUNT, OperatorConfig,
-    OperatorMetrics,
+    ControllerContext, NamespaceCredentials, OPERATOR_SERVICE_ACCOUNT,
     preview_controller::{PreviewController, SweepLimits, SweepScope},
     stack_controller::StackController,
 };
@@ -52,13 +52,11 @@ use gateway_kit::{
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use id_vault::{
-    IdVaultConfig, IdVaultService,
-    crypto::StaticAutoUnseal,
-    idp::InMemoryMailSender,
+    IdVaultService,
     tables::{VaultStore, ensure_vault_tables},
 };
 use k8s_openapi::api::authentication::v1::TokenRequest;
-use kube::{Client, client::Body as KubeBody};
+use kube::client::Body as KubeBody;
 use model::{
     Result,
     time::{Clock, ManualClock, now_secs},
@@ -77,7 +75,6 @@ use stack::{
 use stack_client::{StackDeployClient, StackRegistryClient};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::watch;
-use tower_test::mock;
 use transport::{
     AgentPool,
     http_client::{HttpClient, HttpClientConfig, HttpRequest},
@@ -339,12 +336,7 @@ impl PreviewHarness {
         let table_pool = agent.peer(PeerRole::GatewayTable)?;
         let branch_pool = agent.peer(PeerRole::Console)?;
 
-        let idp = MockOidcIdp::builder()
-            .ed25519([0x47u8; 32], "k8s-preview-key")
-            .audience("gamja-sts")
-            .jwks_path("/openid/v1/jwks")
-            .start()
-            .await;
+        let idp = start_cluster_oidc([0x47u8; 32]).await;
         let issuer = idp.issuer.clone();
         let signing_key = idp.signing_key();
 
@@ -360,9 +352,7 @@ impl PreviewHarness {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
 
-        let mut auth_cfg = AuthConfig::new(&endpoint)?;
-        auth_cfg.network.allow_insecure_loopback = true;
-        auth_cfg.authz.security_max_staleness_secs = 3600;
+        let auth_cfg = loopback_auth_config(&endpoint)?;
         let authority = Authority::new_with_clock(platform_tables, auth_cfg, clock.clone()).await?;
         let bindings: Vec<OperatorBinding> = namespaces
             .iter()
@@ -382,22 +372,8 @@ impl PreviewHarness {
             .collect();
         replace_cluster_oidc_issuer(&authority, issuer.clone(), bindings).await?;
 
-        let unseal = Arc::new(StaticAutoUnseal::from_bytes([0x33u8; 32]));
-        let svc = IdVaultService::new(
-            VaultStore::new(table_port, ids),
-            authority,
-            unseal,
-            IdVaultConfig {
-                issuer: "https://id.gamja.test".to_owned(),
-                region: REGION.to_owned(),
-                admin_token: Some("adm-tok".to_owned().into()),
-                allow_loopback_webhooks: true,
-                ..IdVaultConfig::default()
-            },
-            Some(Arc::new(InMemoryMailSender::default())),
-        )
-        .with_stack_pool(vault_pool);
-        svc.bootstrap_auto_unseal()?;
+        let store = VaultStore::new(table_port, ids);
+        let svc = unsealed_vault(store, authority, Some(vault_pool))?;
 
         upsert_namespace_and_policy(&svc, ACCOUNT, "deploy-all", &["*"])?;
         let trust_subs: Vec<String> = namespaces
@@ -411,21 +387,11 @@ impl PreviewHarness {
         }
         svc.authority.sync_authz_epoch()?;
 
-        let sqs_gw = open_readonly_gateway(
+        let sqs_gw = open_sqs_gateway(
             &agent.node,
             &endpoint,
             REGION,
-            &["sqs"],
             sqs_pool.clone(),
-            clock.clone(),
-        )
-        .await?;
-        let ddb_gw = open_readonly_gateway(
-            &agent.node,
-            &endpoint,
-            REGION,
-            &["dynamodb"],
-            table_pool.clone(),
             clock.clone(),
         )
         .await?;
@@ -435,9 +401,6 @@ impl PreviewHarness {
         let sqs_fault = Arc::new(Mutex::new(SqsFault::default()));
         let list_fault = Arc::new(Mutex::new(("", 0, false)));
         let edge_svc = svc.clone();
-        let edge_sqs_gw = sqs_gw.clone();
-        let edge_ddb_gw = ddb_gw.clone();
-        let edge_iam_auth = iam_auth.clone();
         let edge_branch_pool = branch_pool.clone();
         let edge_table_pool = table_pool.clone();
         let edge_iam_pool = agent.peer(PeerRole::Console)?;
@@ -451,9 +414,8 @@ impl PreviewHarness {
             stop_edge_rx,
             move |req, peer| {
                 let svc = edge_svc.clone();
-                let sqs_gw = edge_sqs_gw.clone();
-                let ddb_gw = edge_ddb_gw.clone();
-                let iam_auth = edge_iam_auth.clone();
+                let sqs_gw = sqs_gw.clone();
+                let iam_auth = iam_auth.clone();
                 let branch_pool = edge_branch_pool.clone();
                 let table_pool = edge_table_pool.clone();
                 let iam_pool = edge_iam_pool.clone();
@@ -502,7 +464,7 @@ impl PreviewHarness {
                         return if op.starts_with("AmazonSQS.") {
                             handle_sqs_http(&sqs_gw, clock.as_ref(), sigv4, &sqs_fault, op).await
                         } else {
-                            handle_ddb_http(&ddb_gw, &table_pool, clock.as_ref(), sigv4).await
+                            handle_ddb_http(&table_pool, clock.as_ref(), sigv4).await
                         };
                     }
                     if contracts::public_api::is_stack_path(&path) {
@@ -525,25 +487,10 @@ impl PreviewHarness {
             signing_key,
             clock.clone(),
         )));
-        let (service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
         let shared_cluster = cluster.clone();
-        let k8s_task = tokio::spawn(async move {
-            while let Some((req, send)) = handle.next_request().await {
-                let (parts, body) = req.into_parts();
-                let bytes = body.collect().await.expect("k8s body").to_bytes();
-                let parsed = if bytes.is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::from_slice(&bytes).expect("k8s json")
-                };
-                send.send_response(shared_cluster.lock().respond(
-                    &parts.method,
-                    parts.uri.path(),
-                    parsed,
-                ));
-            }
+        let (kube_client, k8s_task) = mock_kube("shop", move |method, path, body| {
+            shared_cluster.lock().respond(method, path, body)
         });
-        let kube_client = Client::new(service, "shop");
         let creds = Arc::new(NamespaceCredentials::with_clock(
             kube_client.clone(),
             HttpClient::new(HttpClientConfig::default())?,
@@ -551,14 +498,7 @@ impl PreviewHarness {
             "gamja-sts",
             clock.clone(),
         ));
-        let ctx = ControllerContext {
-            client: kube_client,
-            config: Arc::new(OperatorConfig::from_toml_str(&format!(
-                "gamja_endpoint = {endpoint:?}"
-            ))?),
-            credentials: creds.clone(),
-            metrics: Arc::new(OperatorMetrics::new()),
-        };
+        let ctx = controller_context(kube_client, &endpoint, creds.clone())?;
 
         let cli_provider =
             static_credentials_provider(&svc, "cli-admin", ACCOUNT, DEPLOY_ROLE).await?;
@@ -616,6 +556,11 @@ impl PreviewHarness {
             .expect("ts")
             .to_string();
         Ok((h, ManualClock::arc(t0_ms), created_ts))
+    }
+
+    /// One reconcile that must succeed.
+    async fn settle(&self, controller: &PreviewController, ns: &str, name: &str, why: &str) {
+        controller.reconcile(&self.ctx, ns, name).await.expect(why);
     }
 
     fn set_deletion(&self, ns: &str, name: &str, ts: &str) {
@@ -925,11 +870,19 @@ async fn handle_iam_stack_http(
         .await
 }
 
+fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(body.into()))
+        .expect("reply")
+}
+
 fn handle_branch_http(branch_pool: &AgentPool, body: &[u8]) -> Response<Full<Bytes>> {
     let req: BranchRequest = serde_json::from_slice(body).expect("BranchRequest");
     let client = branch_pool.branch_client().expect("branch client");
     let ctx = stack_auth_ctx();
-    let reply = match req {
+    let result = match req {
         BranchRequest::CreateBranch(create) => client
             .create(&ctx, create)
             .map(|r| serde_json::to_vec(&r).expect("json")),
@@ -941,31 +894,18 @@ fn handle_branch_http(branch_pool: &AgentPool, body: &[u8]) -> Response<Full<Byt
             .map(|()| serde_json::to_vec(&()).expect("json")),
         other => panic!("unexpected branch request in preview test: {other:?}"),
     };
-    match reply {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(bytes)))
-            .expect("ok"),
-        Err(StackBranchError::StackNotFound(name)) => Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(
-                serde_json::to_vec(&StackBranchError::StackNotFound(name)).expect("json"),
-            )))
-            .expect("404"),
-        Err(err @ StackBranchError::StackExists(_))
-        | Err(err @ StackBranchError::StackIdMismatch { .. }) => Response::builder()
-            .status(StatusCode::CONFLICT)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(
-                serde_json::to_vec(&err).expect("json"),
-            )))
-            .expect("409"),
-        Err(err) => Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Full::new(Bytes::from(err.to_string())))
-            .expect("500"),
+    match result {
+        Ok(bytes) => reply(StatusCode::OK, bytes),
+        Err(err) => {
+            let status = match err {
+                StackBranchError::StackNotFound(_) => StatusCode::NOT_FOUND,
+                StackBranchError::StackExists(_) | StackBranchError::StackIdMismatch { .. } => {
+                    StatusCode::CONFLICT
+                }
+                _ => return reply(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+            };
+            reply(status, serde_json::to_vec(&err).expect("json"))
+        }
     }
 }
 
@@ -1000,39 +940,20 @@ async fn handle_sqs_http(
         } else {
             b""
         };
-        return Response::builder()
-            .status(s)
-            .body(Full::new(Bytes::from_static(b)))
-            .expect("err");
+        return reply(StatusCode::from_u16(s).expect("status"), b);
     }
-    match execute_sqs_gateway_op(
-        gateway,
-        ACCOUNT,
-        REGION,
-        clock.now_secs(),
-        req,
-        |_| {},
-        false,
-    )
-    .await
-    {
-        Ok(bytes) => Response::new(Full::new(Bytes::from(bytes))),
-        Err(model::Error::NotFound) => Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .body(Full::new(Bytes::from_static(
-                br#"{"__type":"QueueDoesNotExist"}"#,
-            )))
-            .expect("400"),
-        Err(model::Error::Unauthorized) => Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(Full::new(Bytes::new()))
-            .expect("403"),
+    match execute_sqs_gateway_op(gateway, ACCOUNT, REGION, clock.now_secs(), req, |_| {}).await {
+        Ok(bytes) => reply(StatusCode::OK, bytes),
+        Err(model::Error::NotFound) => reply(
+            StatusCode::BAD_REQUEST,
+            &br#"{"__type":"QueueDoesNotExist"}"#[..],
+        ),
+        Err(model::Error::Unauthorized) => reply(StatusCode::FORBIDDEN, Bytes::new()),
         Err(e) => panic!("sqs gateway error: {e}"),
     }
 }
 
 async fn handle_ddb_http(
-    gateway: &GatewaySigV4Authorizer,
     table_pool: &AgentPool,
     clock: &dyn Clock,
     req: SigV4Request<'_>,
@@ -1040,7 +961,6 @@ async fn handle_ddb_http(
     let body: Value = serde_json::from_slice(req.body).expect("ddb json");
     let name = body["TableName"].as_str().expect("TableName");
     let op = req.headers[headers::amz::TARGET].to_str().expect("target");
-    let arn = Arn::table(REGION, ACCOUNT, name).to_gamja_arn();
 
     if req.headers.contains_key(headers::STACK_MUTATION) {
         let tc = table_pool.table_client().expect("table client");
@@ -1111,7 +1031,6 @@ async fn handle_ddb_http(
             }
             other => panic!("unexpected ddb stack op {other}"),
         };
-        let _ = (gateway, arn);
         let bytes = contracts::stack_rpc::encode(&reply).expect("encode reply");
         return Response::new(Full::new(Bytes::from(bytes)));
     }
@@ -1128,23 +1047,20 @@ async fn handle_ddb_http(
                 });
                 Response::new(Full::new(Bytes::from(val.to_string())))
             }
-            Err(_) => Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from_static(
-                    br#"{"__type":"ResourceNotFoundException"}"#,
-                )))
-                .expect("400"),
+            Err(_) => reply(
+                StatusCode::BAD_REQUEST,
+                &br#"{"__type":"ResourceNotFoundException"}"#[..],
+            ),
         };
     }
 
-    Response::builder()
-        .status(StatusCode::BAD_REQUEST)
-        .body(Full::new(Bytes::new()))
-        .expect("400")
+    reply(StatusCode::BAD_REQUEST, Bytes::new())
 }
 
-fn base_stack_spec_json(export_secret: bool) -> Value {
-    let mut outputs = json!({"appRole": "app"});
+/// One table and one queue: enough for every test that does not look at IAM.
+/// Each signed mutation is a durable two-phase commit, so unused resources cost real time.
+fn data_stack_spec_json(export_secret: bool) -> Value {
+    let mut outputs = json!({});
     if export_secret {
         outputs["exportSecrets"] = json!({
             "API_TOKEN": {"secretKeyRef": {"name": "source", "key": "token"}}
@@ -1155,48 +1071,46 @@ fn base_stack_spec_json(export_secret: bool) -> Value {
         "name": "shop",
         "account": ACCOUNT,
         "roleArn": DEPLOY_ROLE,
-        "tables": {
-            "orders": {
-                "partitionKey": {"name": "pk", "type": "S"}
-            }
-        },
-        "queues": {
-            "work": {"attributes": {"DelaySeconds": "1"}}
-        },
-        "iam": {
-            "policies": {
-                "app-read": {
-                    "Version": "2012-10-17",
-                    "Statement": [{
-                        "Effect": "Allow",
-                        "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
-                        "Resource": "ref:table.orders"
-                    }]
-                }
-            },
-            "roles": {
-                "app": {
-                    "trust": {
-                        "kubernetesServiceAccount": {
-                            "namespace": "prod",
-                            "name": "prod-app"
-                        }
-                    },
-                    "policies": ["app-read"]
-                },
-                "worker": {
-                    "trust": {
-                        "kubernetesServiceAccount": {
-                            "namespace": "prod",
-                            "name": "worker-sa"
-                        }
-                    },
-                    "policies": ["app-read"]
-                }
-            }
-        },
+        "tables": {"orders": {"partitionKey": {"name": "pk", "type": "S"}}},
+        "queues": {"work": {"attributes": {"DelaySeconds": "1"}}},
         "outputs": outputs
     })
+}
+
+/// The data stack plus the application role, its policy and one unrelated role.
+fn base_stack_spec_json(export_secret: bool) -> Value {
+    let role = |name: &str| {
+        json!({
+            "trust": {"kubernetesServiceAccount": {"namespace": "prod", "name": name}},
+            "policies": ["app-read"]
+        })
+    };
+    let mut spec = data_stack_spec_json(export_secret);
+    spec["outputs"]["appRole"] = json!("app");
+    spec["iam"] = json!({
+        "policies": {
+            "app-read": {
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
+                    "Resource": "ref:table.orders"
+                }]
+            }
+        },
+        "roles": {"app": role("prod-app"), "worker": role("worker-sa")}
+    });
+    spec
+}
+
+fn stack_controller() -> StackController {
+    StackController {
+        cluster_uid: CLUSTER_UID.into(),
+    }
+}
+
+fn preview_spec(stack: Value, ttl: Option<&str>) -> Value {
+    json!({"stack": stack, "appServiceAccount": "preview-app", "ttl": ttl})
 }
 
 fn table_key_s(pk: &str) -> TableKey {
@@ -1222,9 +1136,7 @@ async fn deploy_main_stack(h: &PreviewHarness) -> Result<()> {
             "spec": base_stack_spec_json(false)
         }),
     );
-    let ctrl = StackController {
-        cluster_uid: CLUSTER_UID.into(),
-    };
+    let ctrl = stack_controller();
     ctrl.reconcile(&h.ctx, "shop", "shop")
         .await
         .expect("deploy main GamjaStack");
@@ -1290,18 +1202,12 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
         "preview-42",
         "pr-42",
         "preview-42-uid",
-        json!({
-            "stack": base_stack_spec_json(false),
-            "appServiceAccount": "preview-app",
-            "ttl": "24h"
-        }),
+        preview_spec(base_stack_spec_json(false), Some("24h")),
         Some(&created_ts),
     );
 
-    controller
-        .reconcile(&h.ctx, "preview-42", "pr-42")
-        .await
-        .expect("reconcile preview");
+    h.settle(&controller, "preview-42", "pr-42", "reconcile preview")
+        .await;
 
     // 1. Status reaches Ready=True with branch, expiresAt, and ConfigMap-only outputs.
     let (cm_data, status) = {
@@ -1396,45 +1302,38 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
             c.sign_sa_jwt("other-ns", "preview-app", "gamja-sts"),
         )
     };
-    let (ok_status, ok_xml) = h
-        .assume_role_with_web_identity(branch_app_role_arn, &allowed_jwt)
-        .await?;
-    assert_eq!(
-        ok_status,
-        StatusCode::OK,
-        "allowed SA must assume branch appRole: {ok_xml}"
-    );
-    assert!(ok_xml.contains("<AccessKeyId>ASIA"));
-
-    // Another ServiceAccount in the same namespace -> DENIED!
-    let (deny1_status, _) = h
-        .assume_role_with_web_identity(branch_app_role_arn, &same_ns_other_sa_jwt)
-        .await?;
-    assert_eq!(
-        deny1_status,
-        StatusCode::FORBIDDEN,
-        "another SA in same namespace must be denied"
-    );
-
-    // Same ServiceAccount name in another namespace -> DENIED!
-    let (deny2_status, _) = h
-        .assume_role_with_web_identity(branch_app_role_arn, &other_ns_same_sa_jwt)
-        .await?;
-    assert_eq!(
-        deny2_status,
-        StatusCode::FORBIDDEN,
-        "same SA name in another namespace must be denied"
-    );
-
-    // Preview SA CANNOT assume main's app role, and non-app branch role `worker--pr-42` keeps spec trust!
-    let (deny_main_status, _) = h
-        .assume_role_with_web_identity("arn:gamja:iam::acme:role/app", &allowed_jwt)
-        .await?;
-    assert_eq!(
-        deny_main_status,
-        StatusCode::FORBIDDEN,
-        "preview SA must never assume main's appRole"
-    );
+    let main_app_role_arn = "arn:gamja:iam::acme:role/app";
+    for (role_arn, jwt, want, why) in [
+        (
+            branch_app_role_arn.as_str(),
+            &allowed_jwt,
+            StatusCode::OK,
+            "allowed SA must assume branch appRole",
+        ),
+        (
+            branch_app_role_arn,
+            &same_ns_other_sa_jwt,
+            StatusCode::FORBIDDEN,
+            "another SA in same namespace must be denied",
+        ),
+        (
+            branch_app_role_arn,
+            &other_ns_same_sa_jwt,
+            StatusCode::FORBIDDEN,
+            "same SA name in another namespace must be denied",
+        ),
+        (
+            main_app_role_arn,
+            &allowed_jwt,
+            StatusCode::FORBIDDEN,
+            "preview SA must never assume main's appRole",
+        ),
+    ] {
+        let (status, xml) = h.assume_role_with_web_identity(role_arn, jwt).await?;
+        assert_eq!(status, want, "{why}: {xml}");
+        assert_eq!(xml.contains("<AccessKeyId>ASIA"), want == StatusCode::OK);
+    }
+    // The non-app branch role `worker--pr-42` keeps spec trust.
     let worker_branch_role = h
         .svc
         .authority
@@ -1483,10 +1382,13 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
         cr["metadata"]["generation"] = json!(2);
         cr["spec"]["stack"] = base_stack_spec_json(true);
     }
-    controller
-        .reconcile(&h.ctx, "preview-42", "pr-42")
-        .await
-        .expect("reconcile with exportSecrets");
+    h.settle(
+        &controller,
+        "preview-42",
+        "pr-42",
+        "reconcile with exportSecrets",
+    )
+    .await;
     {
         let c = h.cluster.lock();
         let cr = &c.previews[&("preview-42".into(), "pr-42".into())];
@@ -1512,10 +1414,8 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
     // 6. Delete preview -> removes branch resources, stack branch, deployment record, ConfigMap & Secret!
     h.set_deletion("preview-42", "pr-42", "2026-12-17T06:00:00Z");
     for _ in 0..2 {
-        controller
-            .reconcile(&h.ctx, "preview-42", "pr-42")
-            .await
-            .expect("delete preview");
+        h.settle(&controller, "preview-42", "pr-42", "delete preview")
+            .await;
     }
     h.assert_cleaned_preview("preview-42", "pr-42")?;
     assert!(!h.queue_exists("work--pr-42").await?);
@@ -1558,10 +1458,7 @@ async fn preview_branch_policy_refusal_fails_degraded_with_zero_partial_deploy()
         "preview-bad",
         "pr-bad",
         "preview-bad-uid",
-        json!({
-            "stack": bad_spec,
-            "appServiceAccount": "preview-app"
-        }),
+        preview_spec(bad_spec, None),
         None,
     );
 
@@ -1597,11 +1494,7 @@ async fn preview_branch_policy_refusal_fails_degraded_with_zero_partial_deploy()
     h.cluster.lock().stacks.get_mut(&main).expect("main")["spec"]["tables"]["orders"]["partitionKey"]
         ["name"] = json!("id");
     assert_eq!(
-        StackController {
-            cluster_uid: CLUSTER_UID.into(),
-        }
-        .reconcile(&h.ctx, "shop", "shop")
-        .await,
+        stack_controller().reconcile(&h.ctx, "shop", "shop").await,
         Err("ImmutableChange")
     );
     {
@@ -1639,18 +1532,17 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
         "preview-ttl",
         "pr-ttl",
         "preview-ttl-uid",
-        json!({
-            "stack": base_stack_spec_json(false),
-            "appServiceAccount": "preview-app",
-            "ttl": "1h"
-        }),
+        preview_spec(data_stack_spec_json(false), Some("1h")),
         Some(&created_ts),
     );
 
-    controller
-        .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
-        .await
-        .expect("initial preview deploy");
+    h.settle(
+        &controller,
+        "preview-ttl",
+        "pr-ttl",
+        "initial preview deploy",
+    )
+    .await;
     assert!(h.queue_exists("work--pr-ttl").await?);
 
     // Advance past 1h TTL: delayed delete blocks Expired without duplicate DELETE; post-expiry resync retires reappearing output.
@@ -1684,15 +1576,16 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
     );
     assert_eq!(h.cluster.lock().cm_ctl.deletes, before + 1);
     h.cluster.lock().configmaps.remove(&cm_key);
-    controller
-        .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
-        .await
-        .expect("expire preview");
+    h.settle(&controller, "preview-ttl", "pr-ttl", "expire preview")
+        .await;
     h.cluster.lock().configmaps.insert(cm_key.clone(), saved_cm);
-    controller
-        .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
-        .await
-        .expect("idempotent expired reconcile");
+    h.settle(
+        &controller,
+        "preview-ttl",
+        "pr-ttl",
+        "idempotent expired reconcile",
+    )
+    .await;
     assert!(!h.cluster.lock().configmaps.contains_key(&cm_key));
 
     h.assert_preview_expired("preview-ttl", "pr-ttl").await?;
@@ -1709,10 +1602,13 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
         cr["metadata"]["generation"] = json!(2);
         cr["spec"]["ttl"] = json!("24h");
     }
-    controller
-        .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
-        .await
-        .expect("redeploy after raising ttl");
+    h.settle(
+        &controller,
+        "preview-ttl",
+        "pr-ttl",
+        "redeploy after raising ttl",
+    )
+    .await;
 
     {
         let c = h.cluster.lock();
@@ -1760,9 +1656,9 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
         }
     }
 
-    let peer_spec =
-        json!({"stack": base_stack_spec_json(false), "appServiceAccount": "preview-app"});
+    let peer_spec = preview_spec(data_stack_spec_json(false), None);
     let mut spec = peer_spec.clone();
+    spec["stack"] = base_stack_spec_json(false);
     spec["stack"]["roleArn"] = json!(ORPHAN_ROLE);
     h.insert_preview(
         "preview-orphan",
@@ -1771,13 +1667,16 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
         spec.clone(),
         None,
     );
-    controller
-        .reconcile(&h.ctx, "preview-orphan", "pr-orphan")
-        .await
-        .expect("deploy pr-orphan");
+    h.settle(
+        &controller,
+        "preview-orphan",
+        "pr-orphan",
+        "deploy pr-orphan",
+    )
+    .await;
 
     let validated_stack = spec::validate(
-        &serde_json::from_value::<spec::StackSpec>(base_stack_spec_json(false)).expect("spec"),
+        &serde_json::from_value::<spec::StackSpec>(data_stack_spec_json(false)).expect("spec"),
     )
     .expect("valid");
     let deploy_client_a =
@@ -1929,6 +1828,9 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
             .with_sweep_config(g(600), g(s))
             .with_sweep_limits(lim)
     };
+    // The first pr-orphan went through the sweep with its IAM resources; the redeploys only count.
+    let mut spec = peer_spec.clone();
+    spec["stack"]["roleArn"] = json!(ORPHAN_ROLE);
     let cw = sc(0);
     rd(&cw, po, "pr-orphan", &spec).await;
     rd(&cw, "preview-peer", "pr-peer", &peer_spec).await;
@@ -2035,11 +1937,7 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
             ns,
             name,
             uid,
-            json!({
-                "stack": base_stack_spec_json(false),
-                "appServiceAccount": "preview-app",
-                "ttl": ttl
-            }),
+            preview_spec(data_stack_spec_json(false), Some(ttl)),
             Some(&created_ts),
         );
     };
@@ -2047,10 +1945,13 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
     // 1. Keep a long-lived branched user table (`orders` on `pr-peer`) active on the single shard
     //    for the entire lifecycle of both subsequent previews.
     insert_preview("preview-peer", "pr-peer", "preview-peer-uid", "24h");
-    controller
-        .reconcile(&h.ctx, "preview-peer", "pr-peer")
-        .await
-        .expect("deploy peer preview");
+    h.settle(
+        &controller,
+        "preview-peer",
+        "pr-peer",
+        "deploy peer preview",
+    )
+    .await;
     let peer_branch_id = h.cluster.lock().configmaps
         [&("preview-peer".into(), "pr-peer-gamja".into())]["data"]["GAMJA_TABLE_ORDERS_BRANCH_ID"]
         .as_str()
@@ -2073,10 +1974,13 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
 
     // 2. Preview deploy + finalizer cleanup while `pr-peer`'s branched user table shares shard 0.
     insert_preview("preview-fin", "pr-fin", "preview-fin-uid", "24h");
-    controller
-        .reconcile(&h.ctx, "preview-fin", "pr-fin")
-        .await
-        .expect("deploy pr-fin on shared shard");
+    h.settle(
+        &controller,
+        "preview-fin",
+        "pr-fin",
+        "deploy pr-fin on shared shard",
+    )
+    .await;
     h.assert_condition("preview-fin", "pr-fin", 0, "Ready", "True");
     assert!(
         h.cluster
@@ -2086,30 +1990,42 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
     );
     h.set_deletion("preview-fin", "pr-fin", "2026-12-17T06:00:00Z");
     for _ in 0..2 {
-        controller
-            .reconcile(&h.ctx, "preview-fin", "pr-fin")
-            .await
-            .expect("finalizer cleanup on shared shard");
+        h.settle(
+            &controller,
+            "preview-fin",
+            "pr-fin",
+            "finalizer cleanup on shared shard",
+        )
+        .await;
     }
     h.assert_cleaned_preview("preview-fin", "pr-fin")?;
     assert!(!h.queue_exists("work--pr-fin").await?);
 
     // 3. Preview deploy + TTL expiry cleanup while `pr-peer`'s branched user table still shares shard 0.
     insert_preview("preview-ttl", "pr-ttl", "preview-ttl-shared-uid", "1h");
-    controller
-        .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
-        .await
-        .expect("deploy pr-ttl on shared shard");
+    h.settle(
+        &controller,
+        "preview-ttl",
+        "pr-ttl",
+        "deploy pr-ttl on shared shard",
+    )
+    .await;
     assert!(h.queue_exists("work--pr-ttl").await?);
     clock.advance_secs(3660);
-    controller
-        .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
-        .await
-        .expect("TTL expiry cleanup on shared shard");
-    controller
-        .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
-        .await
-        .expect("idempotent TTL expiry cleanup on shared shard");
+    h.settle(
+        &controller,
+        "preview-ttl",
+        "pr-ttl",
+        "TTL expiry cleanup on shared shard",
+    )
+    .await;
+    h.settle(
+        &controller,
+        "preview-ttl",
+        "pr-ttl",
+        "idempotent TTL expiry cleanup on shared shard",
+    )
+    .await;
     h.assert_preview_expired("preview-ttl", "pr-ttl").await?;
 
     // 4. Both the independent branched user table (`pr-peer`) and `main` remain intact.
@@ -2127,10 +2043,13 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
 
     // 5. Clean up `pr-peer` cleanly as well.
     h.set_deletion("preview-peer", "pr-peer", "2026-12-17T08:00:00Z");
-    controller
-        .reconcile(&h.ctx, "preview-peer", "pr-peer")
-        .await
-        .expect("cleanup peer preview");
+    h.settle(
+        &controller,
+        "preview-peer",
+        "pr-peer",
+        "cleanup peer preview",
+    )
+    .await;
 
     h.shutdown().await
 }
@@ -2138,13 +2057,13 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
 #[tokio::test]
 async fn controllers_verify_live_convergence_before_publishing_readiness() -> Result<()> {
     let h = PreviewHarness::start(&["shop", "preview-conv"]).await?;
-    let spec = base_stack_spec_json(false);
+    let spec = data_stack_spec_json(false);
     h.cluster.lock().stacks.insert(("shop".into(), "shop".into()), json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":"GamjaStack","spec":spec,"metadata":{"uid":"s-uid","resourceVersion":"1","name":"shop","namespace":"shop","generation":1}}));
     h.insert_preview(
         "preview-conv",
         "pr-conv",
         "p-uid",
-        json!({"stack":spec,"appServiceAccount":"preview-app","ttl":"24h"}),
+        preview_spec(spec, Some("24h")),
         None,
     );
     let rows = [
@@ -2221,11 +2140,7 @@ async fn controllers_verify_live_convergence_before_publishing_readiness() -> Re
                     .map(|_| ())
                     .map_err(|e| e.reason)
             } else {
-                StackController {
-                    cluster_uid: CLUSTER_UID.into(),
-                }
-                .reconcile(&h.ctx, ns, name)
-                .await
+                stack_controller().reconcile(&h.ctx, ns, name).await
             };
             let (mut c, f) = (h.cluster.lock(), h.sqs_fault.lock());
             let (has_cm, st) = (
@@ -2258,14 +2173,12 @@ async fn controllers_verify_live_convergence_before_publishing_readiness() -> Re
 async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() -> Result<()> {
     let (h, clock, ts) = PreviewHarness::start_with_main(&["shop", "pv-o"]).await?;
     let pv = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
-    let st = StackController {
-        cluster_uid: CLUSTER_UID.into(),
-    };
+    let st = stack_controller();
     h.insert_preview(
         "pv-o",
         "pr-o",
         "p1",
-        json!({"stack":base_stack_spec_json(true),"appServiceAccount":"preview-app","ttl":"1h"}),
+        preview_spec(data_stack_spec_json(true), Some("1h")),
         Some(&ts),
     );
     let (sk, so) = (
@@ -2309,7 +2222,7 @@ async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() 
             if p {
                 g += 1;
                 x["metadata"]["generation"] = json!(g);
-                x["spec"]["stack"] = base_stack_spec_json(on);
+                x["spec"]["stack"] = data_stack_spec_json(on);
                 if on {
                     c.secrets.remove(o);
                 }
@@ -2451,7 +2364,7 @@ async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() 
             x["metadata"]["uid"] = json!("u2");
             if p {
                 x["spec"]["ttl"] = json!("24h");
-                x["spec"]["stack"] = base_stack_spec_json(false);
+                x["spec"]["stack"] = data_stack_spec_json(false);
                 x["status"] = json!({});
                 x["metadata"]
                     .as_object_mut()

@@ -14,10 +14,11 @@
 #![allow(clippy::expect_used)]
 
 use crate::support::{
-    ensure_auth_platform_tables, json_response, k8s_status, mint_token_response,
-    replace_cluster_oidc_issuer, upsert_namespace_and_policy, upsert_web_identity_role,
+    ensure_auth_platform_tables, json_response, k8s_status, loopback_auth_config,
+    mint_token_response, mock_kube, replace_cluster_oidc_issuer, start_cluster_oidc,
+    unsealed_vault, upsert_namespace_and_policy, upsert_web_identity_role,
 };
-use auth::{Authority, Config as AuthConfig, test_support::MockOidcIdp};
+use auth::Authority;
 use base64::Engine as _;
 use bytes::Bytes;
 use contracts::table::{PlatformTableClient, TablePort};
@@ -31,9 +32,7 @@ use gateway_kit::http::{HttpServerConfig, serve_api_http};
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use id_vault::{
-    IdVaultConfig, IdVaultService,
-    crypto::StaticAutoUnseal,
-    idp::InMemoryMailSender,
+    IdVaultService,
     tables::{VaultStore, ensure_vault_tables},
 };
 use k8s_openapi::api::{
@@ -819,12 +818,7 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
     let allowed = matches!(case, Enrollment::Allowed | Enrollment::Publication);
     use contracts::ops::auth::OperatorBinding;
     // 1. Start a local Ed25519 OIDC discovery + JWKS endpoint representing Kubernetes' OIDC issuer.
-    let idp = MockOidcIdp::builder()
-        .ed25519([0x37u8; 32], "k8s-key-1")
-        .audience("gamja-sts")
-        .jwks_path("/openid/v1/jwks")
-        .start()
-        .await;
+    let idp = start_cluster_oidc([0x37u8; 32]).await;
     let issuer = idp.issuer.clone();
     let signing_key = idp.signing_key();
 
@@ -847,9 +841,7 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
             PlatformTableClient::from_unified(mem),
         )
     };
-    let mut auth_cfg = AuthConfig::new("http://127.0.0.1:8084")?;
-    auth_cfg.network.allow_insecure_loopback = true;
-    auth_cfg.authz.security_max_staleness_secs = 3600;
+    let mut auth_cfg = loopback_auth_config("http://127.0.0.1:8084")?;
     if case == Enrollment::Primary {
         auth_cfg.providers.oidc = Some(idp.oidc_config());
     }
@@ -885,25 +877,8 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
         };
         replace_cluster_oidc_issuer(&authority, issuer.clone(), bindings).await?;
     }
-    let unseal = Arc::new(StaticAutoUnseal::from_bytes([0x22u8; 32]));
-    let svc = IdVaultService::new(
-        VaultStore::new(table_port, ids),
-        authority,
-        unseal,
-        IdVaultConfig {
-            issuer: "https://id.gamja.test".to_owned(),
-            region: "us-east-1".to_owned(),
-            admin_token: Some("adm-tok".to_owned().into()),
-            allow_loopback_webhooks: true,
-            ..IdVaultConfig::default()
-        },
-        Some(Arc::new(InMemoryMailSender::default())),
-    );
-    let svc = match &agent {
-        Some(agent) => svc.with_stack_pool(agent.vault.clone()),
-        None => svc,
-    };
-    svc.bootstrap_auto_unseal()?;
+    let stack_pool = agent.as_ref().map(|agent| agent.vault.clone());
+    let svc = unsealed_vault(VaultStore::new(table_port, ids), authority, stack_pool)?;
 
     let mut actions = vec!["s3:*"];
     if agent.is_some() {
@@ -949,28 +924,20 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
     ));
 
     // 4. Mock Kubernetes API server that mints a real EdDSA JWT for the requested namespace's SA.
-    let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
-    let kube_client = Client::new(mock_service, "gamja-system");
-    let issuer_for_k8s = issuer.clone();
-    let k8s_task = tokio::spawn(async move {
-        while let Some((req, send)) = handle.next_request().await {
-            let path = req.uri().path().to_owned();
-            let ns = path
-                .strip_prefix("/api/v1/namespaces/")
-                .and_then(|rest| rest.split('/').next())
-                .expect("namespace segment");
-            let body_bytes = req.into_body().collect().await.expect("body").to_bytes();
-            let token_req: TokenRequest =
-                serde_json::from_slice(&body_bytes).expect("TokenRequest");
-            send.send_response(mint_token_response(
-                &issuer_for_k8s,
-                &signing_key,
-                now_secs(),
-                ns,
-                OPERATOR_SERVICE_ACCOUNT,
-                token_req,
-            ));
-        }
+    let (kube_client, k8s_task) = mock_kube("gamja-system", move |_, path, body| {
+        let ns = path
+            .strip_prefix("/api/v1/namespaces/")
+            .and_then(|rest| rest.split('/').next())
+            .expect("namespace segment");
+        let token_req = serde_json::from_value(body).expect("TokenRequest");
+        mint_token_response(
+            &issuer,
+            &signing_key,
+            now_secs(),
+            ns,
+            OPERATOR_SERVICE_ACCOUNT,
+            token_req,
+        )
     });
 
     // 5. Allowed namespace receives valid ASIA... session credentials; mismatched namespace is denied.
@@ -2006,9 +1973,11 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         )
     };
 
-    for (is_preview, plural, kind) in [
-        (false, "gamjastacks", "GamjaStack"),
-        (true, "gamjapreviews", "GamjaPreview"),
+    // Both kinds run every step through one generic pipeline. The 10,000-object scale runs once;
+    // 1,000 objects still exceed each of its limits (8 initial pairs, 64 units per turn).
+    for (is_preview, plural, kind, large) in [
+        (false, "gamjastacks", "GamjaStack", 10_000usize),
+        (true, "gamjapreviews", "GamjaPreview", 1000),
     ] {
         let make_cr = |ns: &str, name: &str, uid: &str, sec: &str| {
             let outputs = if sec.is_empty() {
@@ -2176,7 +2145,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                         let _ = etx.send("sec-list");
                         let b = sl.lock().clone();
                         if b["metadata"]["resourceVersion"] == "2"
-                            && b["items"].as_array().is_some_and(|a| a.len() >= 9_999)
+                            && b["items"].as_array().is_some_and(|a| a.len() >= large - 1)
                         {
                             let _ = cm_sib.send(watch_line(json!({"type":"ADDED","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"sib-live","namespace":"tenant-a","resourceVersion":"9","ownerReferences":[{"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"name":"sib-cm","uid":"sc","controller":true}]}}})));
                         }
@@ -2634,7 +2603,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 tokio::task::yield_now().await;
             }
         };
-        for n in [64usize, 65, 1000, 10_000] {
+        for n in [64, 65, 1000, 10_000].into_iter().filter(|n| *n <= large) {
             lmt[1].store(0, Ordering::SeqCst);
             let (before, t0) = (lmt[3].load(Ordering::SeqCst), std::time::Instant::now());
             let (ns0, ns1) = (format!("s{n}-00000"), format!("s{n}-00001"));
@@ -2710,7 +2679,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             }
         };
         let ck = cm.to_owned();
-        for n in [1usize, 100, 10_000] {
+        for n in [1, 100, large] {
             let (mut ab, mut db, mut want) = (String::new(), String::new(), BTreeSet::new());
             *sec_list.lock() = rel_list("Secret", n, "1", false);
             gap_secs
@@ -2740,14 +2709,12 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             gap_secs
                 .lock()
                 .insert(ck.clone(), rel_list("ConfigMap", 1, "2", true));
-            let (l1, do_cm) = (lmt[3].load(Ordering::SeqCst), !is_preview || n < 10_000);
+            let l1 = lmt[3].load(Ordering::SeqCst);
             sec_tx.send(expired()).expect("sec relist");
             wait_l(l1 + 1).await;
-            if do_cm {
-                cm_tx.send(expired()).expect("cm relist");
-            }
+            cm_tx.send(expired()).expect("cm relist");
             let (mut got, sib, mut sib_pos) = (BTreeSet::new(), format!("{cr_prefix}sib-cm"), None);
-            want.extend((n == 10_000).then(|| sib.clone()));
+            want.extend((n == large).then(|| sib.clone()));
             while got.len() < want.len() {
                 let p = next(&mut rec_rx, 10_000, "relist drain").await;
                 if p == sib {
@@ -2756,7 +2723,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 got.insert(p);
             }
             assert_eq!(got, want, "{kind} n={n} relist coverage");
-            if n == 10_000 {
+            if n == large {
                 assert!(sib_pos.is_some_and(|p| p < n / 2), "{kind} sib={sib_pos:?}");
                 *sec_list.lock() = rel_list("Secret", n, "3", true);
                 let l3 = lmt[3].load(Ordering::SeqCst);
@@ -2818,7 +2785,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             *once_list.lock() = Some(list_json(&r.to_string(), it));
             once_list.lock().as_mut().unwrap()["metadata"]["continue"] = json!("p2");
         };
-        for (rv, n) in [(20u32, 1usize), (30, 100), (40, 10_000)] {
+        for (rv, n) in [(20u32, 1), (30, 100), (40, large)] {
             let mut base = p_of("pm", 0, n, "hot");
             base.push(make_cr("tenant-a", "shop-keep", "k1", "ks1"));
             base.push(make_cr("tenant-a", "shop-rep", "r1", "hot"));
@@ -2844,7 +2811,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             ov.push(make_cr("tenant-a", "shop-keep", "k1", "ks2"));
             ov.push(make_cr("tenant-a", "shop-rep", "r2", "hot"));
             let g2 = prim_state_tx.borrow().0;
-            if n == 10_000 {
+            if n == large {
                 hold_next.store(1, Ordering::SeqCst);
                 pg(rv + 2, p_of("pm", 0, 1, "hot"));
                 rel(rv + 2, ov);
