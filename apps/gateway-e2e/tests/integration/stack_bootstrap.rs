@@ -24,6 +24,8 @@ use contracts::{
         },
     },
 };
+use gamja_gateway::nfs::{NfsGatewayConfig, NfsGatewayNode};
+use gateway_kit::GatewayConfigSpec;
 use model::{Error, Result};
 use serde_json::Value;
 use stack::engine::StackStatePort;
@@ -47,8 +49,17 @@ const ROOT_ALL_POLICY: &str =
     r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn empty_store_stack_bootstrap_enables_first_bound_observe_and_apply() -> Result<()> {
-    let cluster = ConsoleCluster::start("stack-bootstrap-empty", 71)?;
+async fn empty_store_bootstrap_enables_bound_iam_and_a_missing_guard_table_denies() -> Result<()> {
+    let compose = |key: &str| {
+        include_str!("../../../../tools/deploy/docker/.env.example")
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(name, _)| name.starts_with("GAMJA_NFS_") && *name == key)
+            .map(|(_, value)| value.to_owned())
+    };
+    let cluster = ConsoleCluster::start_with_agent_config("stack-bootstrap-empty", 71, |cfg| {
+        cfg.apply_env_with(compose).unwrap();
+    })?;
     // 0. Before Console boots, all five platform tables are absent on the empty store.
     for spec in [
         auth_sessions_spec(),
@@ -79,6 +90,20 @@ async fn empty_store_stack_bootstrap_enables_first_bound_observe_and_apply() -> 
         &shield_quarantine_spec().name
     )?);
     assert!(!table_present(&cluster.agent, &stack_registry_spec().name)?);
+
+    // The NFS root named by the Compose defaults opens now that the console has started.
+    let mut nfs = NfsGatewayConfig::default();
+    nfs.apply_env_with(compose)?;
+    assert!(nfs.root_dataset.is_some());
+    nfs.base.bind.set_port(0);
+    nfs.base.metrics_bind = None;
+    nfs.base.bootstrap = Some(transport::BootstrapSettings {
+        controller_seeds: vec![cluster.ctrl_seed.clone()],
+        pki_dir: Some(cluster.issue_pki_dir(PeerRole::GatewayNfs, "gw-nfs")?),
+        node_id: Some("gw-nfs".into()),
+        ..Default::default()
+    });
+    tokio::task::block_in_place(|| NfsGatewayNode::start(nfs, None)?.shutdown())?;
 
     // Creating a root static key does not create shield_quarantine.
     let creds = mint_akia_creds_root(&authority, "stack-bootstrap-key", ROOT_ALL_POLICY).await;
@@ -172,13 +197,13 @@ async fn empty_store_stack_bootstrap_enables_first_bound_observe_and_apply() -> 
 
     // 4. First bound SigV4 apply (Create IamPolicy) must succeed through the
     //    production bootstrap path.
-    let apply_resp = send_create_app_read_policy(
+    let apply_resp = send_create_policy(
         &cluster,
         admin.http_addr(),
         &origin,
         &target,
         &public_lease,
-        "11".repeat(32),
+        ("app-read", "11".repeat(32)),
         &creds,
     )
     .await?;
@@ -204,53 +229,9 @@ async fn empty_store_stack_bootstrap_enables_first_bound_observe_and_apply() -> 
         serde_json::from_slice(&obs2_resp.body).expect("parse post-apply observation");
     assert!(observed2.is_some(), "expected created policy observation");
 
+    // 5. Drop shield_quarantine on the established store to simulate an unavailable
+    //    authorization guard table. The console restarts, so it has never resolved the table.
     admin.shutdown().await?;
-    cluster.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn established_store_missing_guard_table_denies_without_recreating() -> Result<()> {
-    let cluster = ConsoleCluster::start("stack-bootstrap-recovery", 72)?;
-    let (admin, origin) = cluster
-        .start_admin(
-            "console-admin-recovery",
-            "Recovery-Admin-Pass-1234!",
-            None,
-            |_| {},
-        )
-        .await?;
-    let authority = admin.authority().expect("admin authority").clone();
-    let creds = mint_akia_creds_root(&authority, "stack-recovery-key", ROOT_ALL_POLICY).await;
-
-    let (cli_cert, cli_key) = sign_leaf_bytes(
-        &cluster.ca,
-        cluster.next_serial(),
-        PeerRole::CliAdmin,
-        "cli-admin-recovery",
-    )?;
-    let pool = direct_agent_pool(
-        cluster.agent.rpc_addr(),
-        cluster.ca.cert_pem().as_bytes(),
-        &cli_cert,
-        &cli_key,
-    )?;
-    let registry = StackRegistryClient::new(pool, vec![]);
-    let target = StackTarget::new("root", "app", "main");
-    let lease = registry
-        .acquire_lease(
-            &target,
-            "recovery-holder",
-            LeaseIntent::Apply,
-            Duration::from_secs(60),
-        )
-        .await
-        .map_err(|e| Error::backend_message(format!("acquire_lease failed: {e:?}")))?;
-
-    let public_lease = bind_public_lease(&authority, &creds, TEST_REGION, &target, &lease).await?;
-
-    // Drop shield_quarantine on the established store to simulate an unavailable
-    // authorization guard table during recovery.
     let router = cluster
         .agent
         .table_router()
@@ -265,6 +246,16 @@ async fn established_store_missing_guard_table_denies_without_recreating() -> Re
         &cluster.agent,
         &shield_quarantine_spec().name
     )?);
+
+    let (admin, origin) = cluster
+        .start_admin(
+            "console-admin-recovery",
+            "Bootstrap-Admin-Pass-1234!",
+            None,
+            |_| {},
+        )
+        .await?;
+    let authority = admin.authority().expect("admin authority").clone();
 
     // Bound SigV4 observation and apply must deny before effects and must NOT recreate
     // the missing guard table.
@@ -283,13 +274,13 @@ async fn established_store_missing_guard_table_denies_without_recreating() -> Re
         &shield_quarantine_spec().name
     )?);
 
-    let apply_resp = send_create_app_read_policy(
+    let apply_resp = send_create_policy(
         &cluster,
         admin.http_addr(),
         &origin,
         &target,
         &public_lease,
-        "22".repeat(32),
+        ("app-denied", "22".repeat(32)),
         &creds,
     )
     .await?;
@@ -303,14 +294,12 @@ async fn established_store_missing_guard_table_denies_without_recreating() -> Re
     assert!(
         authority
             .authz_store()
-            .get_policy("root", "app-read")?
+            .get_policy("root", "app-denied")?
             .is_none(),
         "denied apply must produce no side effects"
     );
 
-    admin.shutdown().await?;
-    cluster.shutdown().await;
-    Ok(())
+    cluster.shutdown(vec![Box::pin(admin.shutdown())]).await
 }
 
 async fn send_observe_policy(
@@ -340,24 +329,24 @@ async fn send_observe_policy(
     cluster.edge_client.send(req).await.map_err(Error::backend)
 }
 
-async fn send_create_app_read_policy(
+async fn send_create_policy(
     cluster: &ConsoleCluster,
     admin_addr: std::net::SocketAddr,
     origin: &str,
     target: &StackTarget,
     lease: &contracts::stack_rpc::Lease,
-    operation_id: String,
+    (name, operation_id): (&str, String),
     creds: &Credentials,
 ) -> model::Result<transport::http_client::HttpResponse> {
-    let body = bytes::Bytes::from_static(
-        br#"{"name":"app-read","namespace":"root","policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}}"#,
-    );
+    let body = bytes::Bytes::from(format!(
+        r#"{{"name":"{name}","namespace":"root","policy_json":{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}}]}}}}"#,
+    ));
     let mutation = MutationContext {
         target: target.clone(),
         lease: lease.clone(),
         kind: Kind::IamPolicy,
-        logical: "app-read".into(),
-        name: "app-read".into(),
+        logical: name.into(),
+        name: name.into(),
         action: Action::Create,
         expected_revision: None,
         operation_id,

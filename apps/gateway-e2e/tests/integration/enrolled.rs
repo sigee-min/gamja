@@ -52,7 +52,12 @@ pub fn enrolled_pair(
         let meta = AgentEnrollMeta::from_cfg(&cfg);
         Ok((AgentNode::start_with_listener(cfg, listener)?, meta))
     };
-    let [(n0, m0), (n1, m1)] = [start(0, primary)?, start(1, follower)?];
+    // Side by side: the first campaign of the primary waits for the other voter.
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| start(0, primary));
+        (start(1, follower), first.join().expect("primary start"))
+    });
+    let ((n1, m1), (n0, m0)) = (first?, second?);
     let nodes = [n0, n1];
     // Placement verifies the committed peer set and reachable quorum. Compact
     // heartbeats alone do not carry the peer statuses from the replication lanes.
@@ -60,6 +65,14 @@ pub fn enrolled_pair(
     for (node, meta) in nodes.iter().zip([m0, m1]) {
         assert_eq!(node.microstore_router().shards().len(), 4);
         enroll_agent(controller, node, meta)?;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !(nodes.iter()).all(|node| node.replication_cluster().unwrap().ready()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the group has no leader"
+        );
+        std::thread::park_timeout(std::time::Duration::from_millis(5));
     }
     Ok(nodes)
 }

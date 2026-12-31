@@ -1,9 +1,12 @@
 //! Real-service Console E2E suites executing against live `gamja-controller`,
 //! `gamja-agent`, `gamja-console-admin`, and `gamja-console-user`.
 
-use crate::cluster::{
-    AgentEnrollMeta, enroll_agent, fence_agent_shards, k4_cluster_agent_cfg, prepare,
-    sign_and_write_leaf, sign_leaf_bytes,
+use crate::{
+    cluster::{
+        AgentEnrollMeta, enroll_agent, fence_agent_shards, k4_cluster_agent_cfg, prepare,
+        sign_and_write_leaf, sign_leaf_bytes,
+    },
+    stack_support::{Stop, blocking_stop, stop_all},
 };
 use auth::{
     authz::{ActorAuthority, UpsertRoleInput},
@@ -534,20 +537,22 @@ impl ConsoleCluster {
         Ok((srv, seed))
     }
 
-    pub async fn shutdown(self) {
+    /// Stops the nodes side by side, then the agent they write to beside the controller.
+    pub async fn shutdown(self, nodes: Vec<Stop>) -> Result<()> {
         let Self {
-            dir,
+            dir: _dir,
             controller,
             agent,
             ..
         } = self;
-        tokio::task::spawn_blocking(move || {
-            let _ = agent.shutdown();
-            drop(controller);
-            drop(dir);
-        })
+        stop_all(vec![
+            nodes,
+            vec![
+                blocking_stop(|| agent.shutdown()),
+                blocking_stop(|| controller.shutdown()),
+            ],
+        ])
         .await
-        .expect("cluster teardown");
     }
 }
 
@@ -1153,41 +1158,6 @@ POST /console/api/admin/ops | 401 | {{"op":{gc},"confirmation_token":"v1.9999999
     })
     .await
     .expect("direct agent teardown");
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compose_nfs_root_opens_after_console_bootstrap() -> Result<()> {
-    use gamja_gateway::nfs::{NfsGatewayConfig, NfsGatewayNode};
-    use gateway_kit::GatewayConfigSpec;
-
-    let env = |key: &str| {
-        include_str!("../../../../tools/deploy/docker/.env.example")
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .find(|(name, _)| name.starts_with("GAMJA_NFS_") && *name == key)
-            .map(|(_, value)| value.to_owned())
-    };
-    let cluster = ConsoleCluster::start_with_agent_config("compose-nfs", 42, |cfg| {
-        cfg.apply_env_with(env).unwrap();
-    })?;
-    let (admin, _) = cluster
-        .start_admin("console-admin", "console-pw-w25-123", None, |_| {})
-        .await?;
-    let mut cfg = NfsGatewayConfig::default();
-    cfg.apply_env_with(env)?;
-    assert!(cfg.root_dataset.is_some());
-    cfg.base.bind.set_port(0);
-    cfg.base.metrics_bind = None;
-    cfg.base.bootstrap = Some(BootstrapSettings {
-        controller_seeds: vec![cluster.ctrl_seed.clone()],
-        pki_dir: Some(cluster.issue_pki_dir(PeerRole::GatewayNfs, "gw-nfs")?),
-        node_id: Some("gw-nfs".into()),
-        ..Default::default()
-    });
-    tokio::task::block_in_place(|| NfsGatewayNode::start(cfg, None)?.shutdown())?;
-    admin.shutdown().await?;
-    cluster.shutdown().await;
     Ok(())
 }
 
@@ -2245,8 +2215,7 @@ POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
     idp.shutdown().await;
     let _ = (&user_auth, &plat, owners_tid);
 
-    let _ = user.shutdown().await;
-    let _ = admin.shutdown().await;
-    cluster.shutdown().await;
-    Ok(())
+    cluster
+        .shutdown(vec![Box::pin(user.shutdown()), Box::pin(admin.shutdown())])
+        .await
 }

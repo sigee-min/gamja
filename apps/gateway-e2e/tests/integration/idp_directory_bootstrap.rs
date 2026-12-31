@@ -400,150 +400,130 @@ async fn fresh_boot_initializes_empty_idp_directory_for_bound_workload_policy_re
         bad_evidence_resp.text()
     );
 
-    id_node.shutdown().await?;
-    admin.shutdown().await?;
-    tokio::task::spawn_blocking(move || drop(cluster))
+    cluster
+        .shutdown(vec![
+            Box::pin(id_node.shutdown()),
+            Box::pin(admin.shutdown()),
+        ])
         .await
-        .expect("teardown");
-    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_partial_and_nonempty_unindexed_directory_blocks_readiness_untouched()
 -> Result<()> {
-    #[derive(Clone, Copy)]
-    enum BadState {
-        MalformedMarker,
-        PartialReadyOnly,
-        PartialRevisionOnly,
-        NonemptyUnindexed,
-    }
-
-    for case in [
-        BadState::MalformedMarker,
-        BadState::PartialReadyOnly,
-        BadState::PartialRevisionOnly,
-        BadState::NonemptyUnindexed,
-    ] {
-        let mem = Arc::new(MemTable::default());
-        let dir_tid =
-            id_vault::tables::ensure_vault_tables(mem.as_ref(), mem.as_ref())?.idp_directory;
-
-        let mut seeded: Vec<Item> = Vec::new();
-        match case {
-            BadState::MalformedMarker => {
-                seeded.push(BTreeMap::from([
-                    ("pk".into(), AttributeValue::S(DIRECTORY_CONTROL.into())),
-                    ("sk".into(), AttributeValue::S(DIRECTORY_READY.into())),
-                    ("v".into(), AttributeValue::S("corrupt".into())),
-                ]));
-                seeded.push(BTreeMap::from([
-                    ("pk".into(), AttributeValue::S(DIRECTORY_CONTROL.into())),
-                    ("sk".into(), AttributeValue::S(DIRECTORY_REVISION.into())),
-                    ("payload".into(), AttributeValue::S("rev-before".into())),
-                ]));
-            }
-            BadState::PartialReadyOnly => {
-                seeded.push(BTreeMap::from([
-                    ("pk".into(), AttributeValue::S(DIRECTORY_CONTROL.into())),
-                    ("sk".into(), AttributeValue::S(DIRECTORY_READY.into())),
-                    ("v".into(), AttributeValue::S("1".into())),
-                ]));
-            }
-            BadState::PartialRevisionOnly => {
-                seeded.push(BTreeMap::from([
-                    ("pk".into(), AttributeValue::S(DIRECTORY_CONTROL.into())),
-                    ("sk".into(), AttributeValue::S(DIRECTORY_REVISION.into())),
-                    ("payload".into(), AttributeValue::S("rev-only".into())),
-                ]));
-            }
-            BadState::NonemptyUnindexed => {
-                seeded.push(BTreeMap::from([
-                    ("pk".into(), AttributeValue::S("TENANT#legacy".into())),
-                    ("sk".into(), AttributeValue::S("META".into())),
-                    (
-                        "payload".into(),
-                        AttributeValue::S(r#"{"tenant":"legacy"}"#.into()),
-                    ),
-                ]));
-            }
-        }
-        for item in &seeded {
-            put_raw_item(mem.as_ref(), dir_tid, item.clone())?;
-        }
-
-        let svcs = MultiplexServices::new().with_table(
-            TableServices::new(mem.clone())
-                .with_directory(mem.clone())
-                .with_platform_ensure(mem.clone()),
-        );
-        let pki = ClusterTestPki::new();
-        let dir = tempfile::tempdir().map_err(Error::backend)?;
-        let (srv_cert, srv_key) = pki.leaf_bytes(PeerRole::Agent, "agent-1");
-        let id_tls = dir.path().join("id-tls");
-        write_cluster_leaf(&pki, &id_tls, PeerRole::IdVault, "id-vault-1")?;
-
-        let agent = start_multiplex_tls(
-            ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-            svcs,
-            &srv_cert,
-            &srv_key,
-            pki.ca_pem().as_bytes(),
-        )?;
-        let node = IdVaultNode::start(id_vault_direct_cfg(
-            agent.address(),
-            &id_tls,
-            TEST_REGION,
-            TEST_ISSUER,
-            Some("22".repeat(32)),
-        ))
-        .await?;
-
-        // Give the converge loop multiple retry cycles (initial backoff is 50ms -> 100ms -> 200ms).
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(
-            node.phase(),
-            NodePhase::Bootstrapping,
-            "invalid directory state must block readiness"
-        );
-        assert!(
-            probe_loopback(&format!(
-                "http://{}/readyz",
-                node.metrics_addr().expect("metrics")
-            ))
-            .is_err(),
-            "/readyz must stay unhealthy when directory state is invalid"
-        );
-
-        // Verify the table contents are completely untouched (no repair, no new control rows).
-        let after = mem
-            .scan(&ScanReq {
-                table_id: dir_tid,
-                index_name: None,
-                consistent_read: true,
-                limit: 100,
-                exclusive_start_key: None,
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                segment: 0,
-                total_segments: 1,
-            })?
-            .items;
-        assert_eq!(
-            after.len(),
-            seeded.len(),
-            "invalid directory state must not be mutated or repaired"
-        );
-        for item in &seeded {
-            assert!(
-                after.contains(item),
-                "seeded item must remain untouched: {item:?}"
-            );
-        }
-
-        node.shutdown().await?;
-        agent.shutdown()?;
-    }
+    let row = |pk: &str, sk: &str, name: &str, value: &str| -> Item {
+        BTreeMap::from([
+            ("pk".into(), AttributeValue::S(pk.into())),
+            ("sk".into(), AttributeValue::S(sk.into())),
+            (name.into(), AttributeValue::S(value.into())),
+        ])
+    };
+    // Each state has its own table, agent and vault; they share only the wait.
+    tokio::try_join!(
+        blocks_readiness(vec![
+            row(DIRECTORY_CONTROL, DIRECTORY_READY, "v", "corrupt"),
+            row(
+                DIRECTORY_CONTROL,
+                DIRECTORY_REVISION,
+                "payload",
+                "rev-before"
+            ),
+        ]),
+        blocks_readiness(vec![row(DIRECTORY_CONTROL, DIRECTORY_READY, "v", "1")]),
+        blocks_readiness(vec![row(
+            DIRECTORY_CONTROL,
+            DIRECTORY_REVISION,
+            "payload",
+            "rev-only"
+        )]),
+        blocks_readiness(vec![row(
+            "TENANT#legacy",
+            "META",
+            "payload",
+            r#"{"tenant":"legacy"}"#
+        )]),
+    )?;
     Ok(())
+}
+
+async fn blocks_readiness(seeded: Vec<Item>) -> Result<()> {
+    let mem = Arc::new(MemTable::default());
+    let dir_tid = id_vault::tables::ensure_vault_tables(mem.as_ref(), mem.as_ref())?.idp_directory;
+
+    for item in &seeded {
+        put_raw_item(mem.as_ref(), dir_tid, item.clone())?;
+    }
+
+    let svcs = MultiplexServices::new().with_table(
+        TableServices::new(mem.clone())
+            .with_directory(mem.clone())
+            .with_platform_ensure(mem.clone()),
+    );
+    let pki = ClusterTestPki::new();
+    let dir = tempfile::tempdir().map_err(Error::backend)?;
+    let (srv_cert, srv_key) = pki.leaf_bytes(PeerRole::Agent, "agent-1");
+    let id_tls = dir.path().join("id-tls");
+    write_cluster_leaf(&pki, &id_tls, PeerRole::IdVault, "id-vault-1")?;
+
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &srv_cert,
+        &srv_key,
+        pki.ca_pem().as_bytes(),
+    )?;
+    let node = IdVaultNode::start(id_vault_direct_cfg(
+        agent.address(),
+        &id_tls,
+        TEST_REGION,
+        TEST_ISSUER,
+        Some("22".repeat(32)),
+    ))
+    .await?;
+
+    // Give the converge loop multiple retry cycles (initial backoff is 50ms -> 100ms -> 200ms).
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        node.phase(),
+        NodePhase::Bootstrapping,
+        "invalid directory state must block readiness"
+    );
+    assert!(
+        probe_loopback(&format!(
+            "http://{}/readyz",
+            node.metrics_addr().expect("metrics")
+        ))
+        .is_err(),
+        "/readyz must stay unhealthy when directory state is invalid"
+    );
+
+    // Verify the table contents are completely untouched (no repair, no new control rows).
+    let after = mem
+        .scan(&ScanReq {
+            table_id: dir_tid,
+            index_name: None,
+            consistent_read: true,
+            limit: 100,
+            exclusive_start_key: None,
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            segment: 0,
+            total_segments: 1,
+        })?
+        .items;
+    assert_eq!(
+        after.len(),
+        seeded.len(),
+        "invalid directory state must not be mutated or repaired"
+    );
+    for item in &seeded {
+        assert!(
+            after.contains(item),
+            "seeded item must remain untouched: {item:?}"
+        );
+    }
+
+    node.shutdown().await?;
+    agent.shutdown()
 }
