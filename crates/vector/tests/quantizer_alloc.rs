@@ -14,9 +14,10 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 use vector::{
-    AlignedBlock32, DistanceMetric, Error, FastScanBlock32, Int8ScalarQuantizer, PreparedQuery,
-    Quantizer, QueryLut4,
+    AlignedBlock32, DistanceMetric, DistanceMetricExt, Error, FastScanBlock32, Int8ScalarQuantizer,
+    PreparedQuery, Quantizer, QuantizerKind, QueryLut4,
     fastscan::{fastscan32_lut_blocks, fastscan32_lut_blocks_batch, fastscan64_lut_blocks},
+    make_quantizer,
 };
 
 struct CountingAlloc;
@@ -399,5 +400,88 @@ fn fastscan_single_pair_and_batch_match_reference_and_check_shapes_before_writin
         let run = || packed[0].accumulate_batch(&queries, &mut out[..count]);
         assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
         assert_eq!(out, [[7; 32]; 33], "batch wrote before its shape check");
+    }
+}
+
+#[test]
+fn float_formats_keep_bits_refusals_and_warm_buffers() {
+    // f32 bits, Float16 code, f32 bits after the Float16 round trip.
+    let rows: [(u32, u16, u32); 8] = [
+        (0x8000_0000, 0x8000, 0x8000_0000), // negative zero
+        (0x3F80_1000, 0x3C00, 0x3F80_0000), // tie to the even code below
+        (0x3F80_3000, 0x3C02, 0x3F80_4000), // tie to the even code above
+        (0x477F_EFFF, 0x7BFF, 0x477F_E000), // largest finite code
+        (0xC77F_F000, 0xFC00, 0xFF80_0000), // overflow
+        (0x3300_0000, 0x0000, 0x0000_0000), // half of the smallest subnormal
+        (0x3300_0001, 0x0001, 0x3380_0000), // smallest subnormal
+        (0x7FA1_2345, 0x7F09, 0x7FE1_2000), // NaN payload
+    ];
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let text = |refused| match refused {
+        Err(Error::InvalidArgument(text)) => text.to_string(),
+        other => panic!("not refused: {other:?}"),
+    };
+    let (mut prepared, mut scratch) = (PreparedQuery::default(), Vec::new());
+    for (warm, (kind, dim)) in [
+        (QuantizerKind::Float32, 8usize),
+        (QuantizerKind::Float16, 3),
+        (QuantizerKind::Float32, 7),
+        (QuantizerKind::Float16, 8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let q = make_quantizer(kind, dim);
+        let input: Vec<_> = rows[..dim].iter().map(|r| f32::from_bits(r.0)).collect();
+        let (want_code, want): (Vec<_>, Vec<_>) = rows[..dim]
+            .iter()
+            .map(|r| match kind {
+                QuantizerKind::Float16 => (r.1.to_le_bytes().to_vec(), r.2),
+                _ => (r.0.to_le_bytes().to_vec(), r.0),
+            })
+            .unzip();
+        let want_code = want_code.concat();
+        let (mut code, mut out) = (vec![0xA5; want_code.len()], vec![9.0; dim]);
+        q.encode(&input, &mut code, &mut []).unwrap();
+        q.decode(&code, &[], &mut out).unwrap();
+        assert_eq!((q.kind(), q.dim(), q.meta_bytes()), (kind, dim, 0));
+        assert_eq!((&code, bits(&out)), (&want_code, want));
+
+        let size = code.len();
+        for (d, c, m) in [(dim - 1, size, 0), (dim, size - 1, 0), (dim, size, 1)] {
+            let (mut code, mut meta, mut out) = (vec![0xA5; c], vec![0x5A; m], vec![9.0; d]);
+            let refused = [
+                q.encode(&input[..d], &mut code, &mut meta),
+                q.decode(&code, &meta, &mut out),
+            ];
+            let want = ["encode", "decode"]
+                .map(|call| format!("quantizer {call} buffer dimension mismatch"));
+            assert_eq!(refused.map(text), want);
+            assert_eq!(
+                (code, meta, out),
+                (vec![0xA5; c], vec![0x5A; m], vec![9.0; d])
+            );
+        }
+
+        let (query, vector) = (deterministic_vec(dim, 1), deterministic_vec(dim, 2));
+        q.encode(&vector, &mut code, &mut []).unwrap();
+        q.decode(&code, &[], &mut out).unwrap();
+        let metrics = [
+            DistanceMetric::L2,
+            DistanceMetric::Cosine,
+            DistanceMetric::Dot,
+        ];
+        let (scores, allocs) = count_thread_allocations(|| {
+            q.prepare_query_into(&query, &mut prepared).unwrap();
+            metrics.map(|m| q.score_prepared(&prepared, m, &code, &[], &mut scratch))
+        });
+        assert_eq!(scores, metrics.map(|m| m.distance(&query, &out)));
+        assert!(warm == 0 || allocs == 0, "{kind:?} dim={dim}: {allocs}");
+        let refused = q.prepare_query_into(&query[1..], &mut prepared);
+        assert_eq!(text(refused), "query dimension mismatch");
+        let mut score = |code| q.score_prepared(&prepared, metrics[0], code, &[], &mut scratch);
+        assert_eq!(score(&code), scores[0], "prepared query changed");
+        let short = AssertUnwindSafe(|| score(&code[..size / dim * (dim - 1)]));
+        assert!(catch_unwind(short).is_err(), "scored a short code");
     }
 }
