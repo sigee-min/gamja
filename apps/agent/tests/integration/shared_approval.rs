@@ -272,9 +272,20 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     expected[at..].fill(255);
     blk.write(acc, at as u64, &expected[at..]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut beat = Instant::now();
     for rt in [&c.rt_p, &c.rt_f1, &c.rt_f2] {
-        while rt.projected_order() < c.rt_p.last_order() {
+        loop {
+            let caught_up = rt.projected_order() >= c.rt_p.last_order();
+            // Checked after every call below too, so one that returns late cannot pass.
             assert!(Instant::now() < deadline, "a follower fell behind");
+            if caught_up {
+                break;
+            }
+            // A leader's heartbeat, not its read fence, resends an append that timed out.
+            if beat.elapsed() >= Duration::from_millis(500) {
+                c.coord.heartbeat(Duration::from_secs(4)).unwrap();
+                beat = Instant::now();
+            }
             c.rt_p.read_fence().unwrap();
         }
         while !matches!(rt.checkpoint(rt.checkpoint_batch_limit()), Ok(0)) {}
