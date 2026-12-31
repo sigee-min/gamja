@@ -1,15 +1,14 @@
 import * as React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { UserApp } from '@/apps/UserApp';
 import { buildHeatmapSlots } from '@/components/admin/telemetry/MicroStoreHeatmap';
 import { niceMaxBytes } from '@/components/admin/telemetry/svgScale';
-import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
-import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
 import { ADMIN_PAGES, USER_PAGES } from '@/components/layout/consoleNav';
 import { lazyView, ViewErrorBoundary } from '@/components/layout/ViewBoundary';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
-import { DiagnosticsModals } from '@/components/modals/DiagnosticsModals';
+import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
 import { DetailSheet, type DetailTarget } from '@/components/shared/DetailSheet';
 import { DetailActionsSection } from '@/components/shared/detail-sheet/DetailActionsSection';
 import { buildPilotContext } from '@/components/shared/detail-sheet/detailTypes';
@@ -26,7 +25,10 @@ import {
   FULL_CLUSTER_SNAPSHOT,
   FULL_TELEMETRY,
   SAMPLE_AGENT,
-  SAMPLE_TABLE, LIVE_SYNC } from './fixtures';
+  SAMPLE_TABLE,
+  USER_SESSION,
+  LIVE_SYNC,
+} from './fixtures';
 
 vi.mock('@/components/admin/adminApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/admin/adminApi')>();
@@ -39,6 +41,10 @@ vi.mock('@/components/admin/adminApi', async (importOriginal) => {
 describe('ConsoleShell & QuickOpenDialog', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+  afterEach(() => {
+    setLocale('en');
+    vi.unstubAllGlobals();
   });
 
   it('renders the page title with only the menu, Quick Open and diagnostics buttons', () => {
@@ -145,105 +151,134 @@ describe('ConsoleShell & QuickOpenDialog', () => {
     });
   });
 
-  it('opens AdminQuickOpenDialog on Cmd/Ctrl+K with only admin commands and filters nodes', async () => {
-    const user = userEvent.setup();
-    const onSelectNav = vi.fn();
-    function Harness() {
-      const [open, setOpen] = React.useState(false);
-      React.useEffect(() => {
-        const handler = (e: KeyboardEvent) => {
-          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-            e.preventDefault();
-            setOpen((v) => !v);
-          }
-        };
-        window.addEventListener('keydown', handler);
-        return () => window.removeEventListener('keydown', handler);
-      }, []);
-      return (
-        <AdminQuickOpenDialog
-          open={open}
-          onOpenChange={setOpen}
-          nodes={[SAMPLE_AGENT]}
-          tables={[SAMPLE_TABLE]}
-          onSelectNav={onSelectNav}
-          onSelectNode={vi.fn()}
-          onSelectTable={vi.fn()}
-          onOpenDoctor={vi.fn()}
-          onRefresh={vi.fn()}
-        />
-      );
-    }
+  type ModalsProps = React.ComponentProps<typeof DiagnosticsModals>;
+  const adminModals = (props: Pick<ModalsProps, 'overlays'> & Partial<ModalsProps>) => (
+    <DiagnosticsModals
+      session={ADMIN_SESSION}
+      clusterSnapshot={{ ...FULL_CLUSTER_SNAPSHOT, agents: [SAMPLE_AGENT], tables: [SAMPLE_TABLE] }}
+      autopilotStatus={null}
+      onNavigate={vi.fn()}
+      onRefreshAdminState={vi.fn()}
+      {...props}
+    />
+  );
 
-    render(<Harness />);
+  it('opens the admin Quick Open on Cmd/Ctrl+K with only admin commands, in order', async () => {
+    const { signal } = new AbortController();
+    const Admin = () =>
+      adminModals({ overlays: useAdminOverlays({ session: ADMIN_SESSION, signal }) });
+    render(<Admin />, { wrapper: NotificationProvider });
     expect(screen.queryByRole('dialog')).toBeNull();
 
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('Status')).toBeInTheDocument();
-    expect(within(dialog).getByText('Nodes')).toBeInTheDocument();
-    // Admin Quick Open must NOT expose User Space commands.
-    expect(within(dialog).queryByText('Buckets')).toBeNull();
-    expect(within(dialog).queryByText('Credentials')).toBeNull();
-
-    const input = within(dialog).getByPlaceholderText('Go to a page or name');
-    await user.type(input, 'node-1');
-    expect(within(dialog).getByText('node-1')).toBeInTheDocument();
-  });
-
-  it('opens UserQuickOpenDialog with only user commands and buckets (no admin commands)', async () => {
-    const user = userEvent.setup();
-    const onSelectNav = vi.fn();
-    const onSelectBucket = vi.fn();
-
-    render(
-      <UserQuickOpenDialog
-        open
-        onOpenChange={vi.fn()}
-        buckets={['media-bucket']}
-        shares={[]}
-        repos={[]}
-        onSelectNav={onSelectNav}
-        onSelectBucket={onSelectBucket}
-        onSelectShare={vi.fn()}
-        onSelectRepo={vi.fn()}
-      />,
-    );
-
-    const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('Data browser')).toBeInTheDocument();
-    expect(within(dialog).getByText('media-bucket')).toBeInTheDocument();
-    // User Quick Open must NOT expose Admin views or Diagnostics commands.
-    expect(within(dialog).queryByText('Status')).toBeNull();
-    expect(within(dialog).queryByText('Nodes')).toBeNull();
-    expect(within(dialog).queryByText(/Doctor/i)).toBeNull();
-
-    await user.click(within(dialog).getByText('media-bucket'));
-    expect(onSelectBucket).toHaveBeenCalledWith('media-bucket');
+    const options = within(dialog)
+      .getAllByRole('option')
+      .map((option) => option.textContent);
+    expect(options.slice(0, 4)).toEqual(['Status', 'Nodes', 'Placement', 'Tables and vectorsData']);
+    expect(options.slice(ADMIN_PAGES.length)).toEqual([
+      'Run diagnostics',
+      'Refresh data',
+      'node-1Active',
+      'docs_rag1 parts',
+    ]);
+    expect(within(dialog).getByText('node-1')).toHaveClass('font-code');
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
   });
 
   it.each([
-    ['en', 'Go to a page or name'],
-    ['ko', '페이지나 이름으로 이동'],
-  ] as const)('keeps the name of the search box in %s while the keyboard filters', async (locale, name) => {
-    setLocale(locale);
-    const user = userEvent.setup();
-    const [pick, no] = [vi.fn(), vi.fn()];
-    const shared = { open: true, onOpenChange: vi.fn(), onSelectNav: no, onSelectTable: no, onRefresh: no };
-    for (const dialog of [
-      <AdminQuickOpenDialog {...shared} nodes={[SAMPLE_AGENT]} tables={[]} onSelectNode={pick} onOpenDoctor={no} />,
-      <UserQuickOpenDialog {...shared} buckets={['node-1']} onSelectBucket={pick} shares={[]} repos={[]} onSelectShare={no} onSelectRepo={no} />,
-    ]) {
-      const { unmount } = render(dialog);
-      await user.type(screen.getByRole('combobox', { name }), 'node-1');
-      expect(screen.getByRole('combobox', { name })).toHaveValue('node-1');
+    ['en', 'blake3{Enter}', [['navigate', 'security/audit']]],
+    ['en', 'doctor{Enter}', [['doctor', true]]],
+    ['ko', 'reload{Enter}', [['refresh']]],
+    [
+      'en',
+      'node-1{Enter}',
+      [
+        ['navigate', 'topology'],
+        ['detail', { kind: 'node', agent: SAMPLE_AGENT }],
+      ],
+    ],
+    [
+      'ko',
+      'docs_rag{Enter}',
+      [
+        ['navigate', 'data'],
+        ['detail', { kind: 'table', table: SAMPLE_TABLE }],
+      ],
+    ],
+    ['en', 'node-1{Escape}', []],
+  ] as const)(
+    'closes the admin Quick Open once before the command (%s, %s)',
+    async (locale, keys, runs) => {
+      setLocale(locale);
+      const calls: unknown[][] = [];
+      const log =
+        (name: string) =>
+        (...args: unknown[]) =>
+          void calls.push([name, ...args]);
+      const overlays = {
+        quickOpen: true,
+        setQuickOpen: log('close'),
+        setDoctorOpen: log('doctor'),
+        openDetail: log('detail'),
+      } as unknown as ModalsProps['overlays'];
+      render(
+        adminModals({ overlays, onNavigate: log('navigate'), onRefreshAdminState: log('refresh') }),
+      );
+      const name = locale === 'ko' ? '페이지나 이름으로 이동' : 'Go to a page or name';
+      await userEvent.type(screen.getByRole('combobox', { name }), keys);
       expect(screen.getAllByRole('option')).toHaveLength(1);
+      expect(calls).toEqual([['close', false], ...runs]);
+    },
+  );
+
+  it('opens the user Quick Open with only user commands and goes to the chosen resource', async () => {
+    const replies: Record<string, unknown> = {
+      '/auth/session': USER_SESSION,
+      '/console/api/user/catalog': {
+        buckets: ['node-1'],
+        containers: [{ id: 'node-1', name: 'node-1' }],
+      },
+      '/console/api/user/files/shares': { shares: [{ id: 'sh-1', name: 'team' }] },
+      '/console/api/user/registry/query': { items: ['web/app'] },
+      '/console/api/user/tables': {
+        tables: [SAMPLE_TABLE],
+        containers: [{ id: 'docs_rag', name: 'docs_rag' }],
+      },
+      '/console/api/user/volumes': { volumes: [{ id: 'vol-1', pvc_name: 'pgdata' }] },
+    };
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      urls.push(`${url} ${init?.body ?? ''}`);
+      return Response.json(replies[url.split('?')[0]] ?? {});
+    });
+    const user = userEvent.setup();
+    window.location.hash = '#/credentials';
+    render(<UserApp />);
+    await screen.findByRole('navigation');
+    for (const [query, option, hash, request] of [
+      ['node-1', 'node-1S3', '#/browser', '"container":"node-1"'],
+      ['sh-1', 'teamNFS', '#/files', '"share":"sh-1"'],
+      ['oci web', 'web/appOCI', '#/registry', '"repository":"web/app"'],
+      ['docs_rag', 'docs_ragTable', '#/browser', 'tables/docs_rag/items'],
+      ['vol-1', 'pgdataCSI', '#/volumes', 'volumes/vol-1/snapshots'],
+    ]) {
+      await user.keyboard('{Meta>}k{/Meta}');
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).queryByText(/Status|diagnostics/i)).toBeNull();
+      await user.type(within(dialog).getByRole('combobox'), query);
+      expect(
+        within(dialog)
+          .getAllByRole('option')
+          .map((o) => o.textContent),
+      ).toEqual([option]);
+      urls.length = 0;
       await user.keyboard('{Enter}');
-      unmount();
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      expect(window.location.hash).toBe(hash);
+      await waitFor(() => expect(urls).toContainEqual(expect.stringContaining(request)));
     }
-    expect(pick.mock.calls).toEqual([[SAMPLE_AGENT], ['node-1']]);
-    expect(no).not.toHaveBeenCalled();
-    setLocale('en');
   });
 });
 
