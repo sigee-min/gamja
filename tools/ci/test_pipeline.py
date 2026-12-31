@@ -1490,7 +1490,7 @@ class ExecutionTests(unittest.TestCase):
             path.write_text(path.read_text().replace('time="bad"', 'time="0"'))
             self.assertEqual(timing.parse_junit_stats(path), {"pool": (2.0, 1.5), "model": (0.0, 0.0)})
 
-    def test_count_listed_tests_counts_only_filter_matches(self) -> None:
+    def test_listed_tests_are_only_filter_matches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "list.json"
             path.write_text(
@@ -1508,7 +1508,7 @@ class ExecutionTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(execution.count_listed_tests(path), 1)
+            self.assertEqual(execution.listed_test_ids(path), {"pool a"})
 
     def test_run_parallel_runs_all_tasks_and_reports_failures(self) -> None:
         results = runner.run_parallel([("ok", lambda: 0), ("bad", lambda: 3), ("boom", lambda: 1 // 0)])
@@ -2005,6 +2005,8 @@ class ExecutionTests(unittest.TestCase):
             if "--partition" in cmd:
                 offset = int(cmd[cmd.index("--partition") + 1].split(":")[1].split("/")[0]) - 1
                 names = {key: cases[offset::2] for key, cases in names.items()}
+            if isinstance(omit, tuple) and name == omit[0]:
+                names["gamja-agent"] = omit[1]
             if omit == "bare lib":
                 names["volume"] = []
             if omit == "empty":
@@ -2032,7 +2034,11 @@ class ExecutionTests(unittest.TestCase):
             return 0
 
         evidence = "contracts::decision_evidence"
-        for omit, rc in (("missing", 1), ("empty", 1), ("junit", 1), ("filtered", 0), ("bare lib", 0), (None, 0)):
+        own, other = "list fast gamja-agent:1/2", "proof fast gamja-agent:1/2 2/2"
+        partitions = {(own, ()): "in no partition", (own, ("foreign",)): "not in the unpartitioned list",
+                      (other, ("ordinary::fast_case",)): "listed in partitions 1 and 2"}
+        for omit, rc in (("missing", 1), ("empty", 1), ("junit", 1), *((fault, 1) for fault in partitions),
+                         ("filtered", 0), ("bare lib", 0), (None, 0)):
             output.unlink(missing_ok=True)
             with mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output), CI_PLAN_DIGEST=planning.digest(plan)), \
                     mock.patch.object(runner.JobRunner, "phase", side_effect=phase), \
@@ -2041,6 +2047,7 @@ class ExecutionTests(unittest.TestCase):
                 self.assertEqual(output.exists(), not rc, omit)
             if omit in ("missing", "empty"):
                 self.assertIn(f"discovery evidence: {evidence}", stderr.getvalue())
+            self.assertIn(partitions.get(omit, ""), stderr.getvalue())
         self.assertTrue(any("run" in cmd for cmd in calls))
 
     def test_sandbox_setup_needs_success_on_the_owner(self):

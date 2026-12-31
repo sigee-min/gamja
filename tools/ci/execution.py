@@ -97,16 +97,7 @@ def archive_reuse_args(workspace: pathlib.Path) -> list[str]:
 def listed_test_ids(list_json_path: pathlib.Path) -> set[str]:
     """Test IDs (`<binary-id> <test name>`) that match the filters in a `nextest list` JSON."""
     data = json.loads(list_json_path.read_text(encoding="utf-8"))
-    return {
-        f"{binary_id} {name}"
-        for binary_id, suite in data["rust-suites"].items()
-        for name, case in suite.get("testcases", {}).items()
-        if case.get("filter-match", {}).get("status") == "matches"
-    }
-
-
-def count_listed_tests(list_json_path: pathlib.Path) -> int:
-    return len(listed_test_ids(list_json_path))
+    return {key for key, case in tiers.cases(data) if case["filter-match"]["status"] == "matches"}
 
 
 def partition_errors(full: set[str], shards: list[set[str]]) -> list[str]:
@@ -125,6 +116,10 @@ def partition_errors(full: set[str], shards: list[set[str]]) -> list[str]:
     if extra:
         errors.append(f"{len(extra)} partitioned tests not in the unpartitioned list, e.g. `{extra[0]}`")
     return errors
+
+
+def partition_args(partition: str | None) -> list[str]:
+    return ["--partition", partition] if partition else []
 
 
 def _unit_tag(unit: str) -> str:
@@ -182,64 +177,84 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
 
     def expression(profile, pkgs):
         if scope["full"]:
-            return profile_expr("fast" if profile == "default" else profile, pkgs)
+            return profile_expr(profile, pkgs)
         expr = f"default() & ({targets.binary_filter({p: scope['targets'][p] for p in pkgs})})"
         if "gateway-e2e" in pkgs:
             expr += " - test(/^cold_boot_blackout::/)"
         return expr
 
-    def nextest_list(profile: str, label: str, pkgs: list[str], partition: str | None, out: pathlib.Path) -> int:
-        extra = ["--run-ignored", "all"] if profile == "default" else []
-        expr = expression(profile, pkgs)
-        if not scope["full"]:
-            profile = "fast"
-        part = ["--partition", partition] if partition else []
+    def nextest_list(label: str, profile: str, expr: str, out: pathlib.Path, *extra: str) -> int:
         return runner.phase(
             label,
             ["cargo-nextest", "nextest", "list", "--config-file", cfg, "--profile", profile, *reuse,
-             "--message-format", "json", "-E", expr, *extra, *part],
+             "--message-format", "json", "-E", expr, *extra],
             env=base_env,
             cwd=str(workspace),
             stdout_path=str(out),
         )
 
+    def nextest_run(label: str, profile: str, expr: str, listed: set[str], tag: str, env: dict[str, str],
+                    *extra: str) -> int:
+        """Run `expr` and require a JUnit report of exactly the `listed` tests."""
+        junit = workspace / "target" / "nextest" / profile / "junit.xml"
+        junit.unlink(missing_ok=True)
+        rc = runner.phase(
+            label,
+            ["cargo-nextest", "nextest", "run", "--config-file", cfg, "--profile", profile, *reuse,
+             "--test-threads", str(cpus), "--no-fail-fast", "--no-tests=fail", "-E", expr, *extra],
+            env=env,
+            cwd=str(workspace),
+        )
+        if not junit.is_file():
+            return 1
+        # Keep a copy per invocation: the next run of this profile overwrites the JUnit.
+        shutil.copy2(junit, temp / f"junit-{tag}.xml")
+        if differing := tiers.executed(junit, budgets[profile]) ^ listed:
+            print(f"execution mismatch: {label}: {sorted(differing)}", file=sys.stderr)
+            return 1
+        return rc
+
     def tests_chain() -> int:
-        listing: dict[str, int] = {}
+        listed: dict[tuple[str, str], set[str]] = {}
         proofs: dict[str, dict[str, Any]] = {}
         for name, pkgs, partition in invocations:
             tag = _unit_tag(name)
             selected = []
             for profile in profiles:
+                expr = expression(profile, pkgs)
                 out = temp / f"nextest-list-{profile}-{tag}.json"
-                if nextest_list(profile, f"list {profile} {name}", pkgs, partition, out) != 0:
+                if nextest_list(f"list {profile} {name}", profile, expr, out, *partition_args(partition)):
                     return 1
-                listing[f"{profile} {name}"] = count_listed_tests(out)
+                own = listed[profile, name] = listed_test_ids(out)
                 if partition is None:
-                    selected.append(listed_test_ids(out))
+                    selected.append(own)
                     continue
                 # Exactly-once proof on the archived list: every `count:k/N` of this package.
-                n = int(partition.rsplit("/", 1)[1])
                 full_out = temp / f"proof-{profile}-{tag}-all.json"
-                if nextest_list(profile, f"proof {profile} {name}", pkgs, None, full_out) != 0:
+                if nextest_list(f"proof {profile} {name}", profile, expr, full_out):
                     return 1
+                index, count = map(int, partition.removeprefix("count:").split("/"))
                 parts: list[set[str]] = []
-                for k in range(1, n + 1):
+                for k in range(1, count + 1):
+                    if k == index:
+                        parts.append(own)
+                        continue
                     k_out = temp / f"proof-{profile}-{tag}-{k}.json"
-                    if nextest_list(profile, f"proof {profile} {name} {k}/{n}", pkgs, f"count:{k}/{n}", k_out) != 0:
+                    if nextest_list(f"proof {profile} {name} {k}/{count}", profile, expr, k_out,
+                                    *partition_args(f"count:{k}/{count}")):
                         return 1
                     parts.append(listed_test_ids(k_out))
                 full = listed_test_ids(full_out)
                 selected.append(full)
                 errs = partition_errors(full, parts)
-                if listed_test_ids(out) != parts[int(partition.split(":")[1].split("/")[0]) - 1]:
-                    errs.append("own shard list differs from its proof list")
                 proofs[f"{profile} {name}"] = {"tests": len(full), "per_partition": [len(x) for x in parts], "errors": errs}
                 if errs:
                     for e in errs:
                         print(f"[{name}] PARTITION PROOF FAILED ({profile}): {e}", file=sys.stderr)
                     return 1
             inventory = temp / f"inventory-{tag}.json"
-            if nextest_list("default", f"inventory {name}", pkgs, None, inventory):
+            if nextest_list(f"inventory {name}", "default" if scope["full"] else "fast", expression("fast", pkgs),
+                            inventory, "--run-ignored", "all"):
                 return 1
             data = json.loads(inventory.read_text())
             if not scope["full"]:
@@ -250,37 +265,21 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
                 if missing:
                     raise ValueError(f"missing PR discovery evidence: {', '.join(missing)}")
             tiers.validate_inventory(data, selected)
-        report["listed_tests"] = listing
+        report["listed_tests"] = {f"{profile} {name}": len(ids) for (profile, name), ids in listed.items()}
         report["partition_proofs"] = proofs
         rc_all = 0
         for name, pkgs, partition in invocations:
-            tag = _unit_tag(name)
             for profile in profiles:
-                sync = "1" if profile == "fast" else "0"
-                if not listing[f"{profile} {name}"]:
+                if not listed[profile, name]:
                     continue
-                part = ["--partition", partition] if partition else []
-                junit = workspace / "target" / "nextest" / profile / "junit.xml"
-                junit.unlink(missing_ok=True)
                 with test_tempdir(profile, temp, args.job) as tmpdir:
                     print(f"{profile} TMPDIR={tmpdir}", flush=True)
-                    rc = runner.phase(
-                        f"nextest {profile} {name}",
-                        ["cargo-nextest", "nextest", "run", "--config-file", cfg, "--profile", profile, *reuse,
-                         "--test-threads", str(cpus), "--no-fail-fast", "--no-tests=fail",
-                         "-E", expression(profile, pkgs), *part],
-                        env={**base_env, "GAMJA_TEST_FAST_SYNC": sync, "TMPDIR": str(tmpdir)},
-                        cwd=str(workspace),
+                    rc = nextest_run(
+                        f"nextest {profile} {name}", profile, expression(profile, pkgs), listed[profile, name],
+                        f"{profile}-{_unit_tag(name)}",
+                        {**base_env, "GAMJA_TEST_FAST_SYNC": "1" if profile == "fast" else "0", "TMPDIR": str(tmpdir)},
+                        *partition_args(partition),
                     )
-                # Keep a copy per invocation: the next run of this profile overwrites the JUnit.
-                if junit.is_file():
-                    shutil.copy2(junit, temp / f"junit-{profile}-{tag}.xml")
-                    if tiers.executed(junit, budgets[profile]) != listed_test_ids(temp / f"nextest-list-{profile}-{tag}.json"):
-                        print(f"execution mismatch: {profile} {name}", file=sys.stderr)
-                        rc = 1
-                    junit.unlink()
-                else:
-                    rc = 1
                 rc_all = rc_all or rc
         return rc_all
 
@@ -328,43 +327,15 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
             collect_args += ["--hotpath", str(hotpath)]
             rc = runner.phase("metrics: hotpath", [str(bin_dir / HOTPATH_BINARY), "--json-out", str(hotpath)], env=base_env)
             if rc == 0:
-                discovery = temp / "metrics-inventory.json"
-                rc = runner.phase(
-                    "inventory metrics", ["cargo-nextest", "nextest", "list", "--config-file", cfg,
-                                          "--profile", "default", *reuse, "--message-format", "json",
-                                          "--run-ignored", "all", "-E", METRICS_TEST_FILTER],
-                    env=base_env, cwd=str(workspace), stdout_path=str(discovery),
-                )
-                inventory = temp / "metrics-list.json"
-                rc = rc or runner.phase(
-                    "list metrics", ["cargo-nextest", "nextest", "list", "--config-file", cfg,
-                                     "--profile", "fast", *reuse, "--message-format", "json",
-                                     "-E", metrics_filter_expr()],
-                    env=base_env, cwd=str(workspace), stdout_path=str(inventory),
-                )
-                selected = set()
-                if not rc:
-                    selected = listed_test_ids(inventory)
-                    tiers.validate_inventory(json.loads(discovery.read_text()), [selected])
-                    if not selected:
-                        raise ValueError("empty metrics inventory")
-                junit = workspace / "target" / "nextest" / "fast" / "junit.xml"
-                junit.unlink(missing_ok=True)
-                rc = rc or runner.phase(
-                    "metrics: ci_metrics tests",
-                    ["cargo-nextest", "nextest", "run", "--config-file", cfg, "--profile", "fast", *reuse,
-                     "--test-threads", str(cpus), "--no-fail-fast", "-E", metrics_filter_expr()],
-                    env=base_env,
-                    cwd=str(workspace),
-                )
-                if junit.is_file():
-                    shutil.copy2(junit, temp / "junit-metrics.xml")
-                    actual = tiers.executed(junit, budgets["fast"])
-                    if actual != selected:
-                        print(f"metrics execution mismatch: {actual ^ selected}", file=sys.stderr)
-                        rc = 1
-                else:
-                    rc = 1
+                discovery, inventory = temp / "metrics-inventory.json", temp / "metrics-list.json"
+                rc = (nextest_list("inventory metrics", "default", METRICS_TEST_FILTER, discovery, "--run-ignored", "all")
+                      or nextest_list("list metrics", "fast", metrics_filter_expr(), inventory))
+            if rc == 0:
+                selected = listed_test_ids(inventory)
+                tiers.validate_inventory(json.loads(discovery.read_text()), [selected])
+                if not selected:
+                    raise ValueError("empty metrics inventory")
+                rc = nextest_run("metrics: ci_metrics tests", "fast", metrics_filter_expr(), selected, "metrics", base_env)
         if rc == 0:
             rc = runner.phase("metrics: collect", collect_args, env=base_env)
         if rc != 0:
