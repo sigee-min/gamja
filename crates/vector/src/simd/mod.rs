@@ -6,10 +6,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-mod batch;
 mod scalar;
-
-pub use batch::fastscan32_lut_blocks_batch;
 
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
@@ -27,7 +24,59 @@ use crate::{DistanceMetric, fastscan::AlignedBlock32};
 
 pub(crate) use scalar::finish_cosine_distance;
 pub use scalar::{cosine_distance_f32_scalar, dot_f32_scalar, l2_squared_f32_scalar};
-use scalar::{dot_i8_scalar, fastscan64_lut_blocks_scalar, hamming_binary_scalar};
+use scalar::{dot_i8_scalar, fastscan_lut_blocks_scalar, hamming_binary_scalar};
+
+/// Best instruction set of the current CPU.
+///
+/// Only [`Backend::detect`] constructs a value, so matching a native variant proves that the CPU
+/// features named there are present. No other code probes the CPU.
+#[derive(Clone, Copy)]
+enum Backend {
+    /// `neon`, and `dotprod` when set.
+    #[cfg(target_arch = "aarch64")]
+    Neon {
+        dotprod: bool,
+    },
+    /// `avx512f` (which implies `avx2` and `fma`) and `avx512bw`, and `avx512vnni` when set.
+    #[cfg(target_arch = "x86_64")]
+    Avx512 {
+        vnni: bool,
+    },
+    /// `avx2`, and `fma` when set.
+    #[cfg(target_arch = "x86_64")]
+    Avx2 {
+        fma: bool,
+    },
+    Scalar,
+}
+
+impl Backend {
+    #[inline]
+    fn detect() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return Self::Neon {
+                dotprod: std::arch::is_aarch64_feature_detected!("dotprod"),
+            };
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+            {
+                return Self::Avx512 {
+                    vnni: std::arch::is_x86_feature_detected!("avx512vnni"),
+                };
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return Self::Avx2 {
+                    fma: std::arch::is_x86_feature_detected!("fma"),
+                };
+            }
+        }
+        Self::Scalar
+    }
+}
 
 /// Computes squared L2 distance `sum((a[i] - b[i])^2)` between `a` and `b`.
 ///
@@ -68,51 +117,42 @@ fn score_f32(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let cosine = |(dot, na, nb)| finish_cosine_distance(dot, na, nb);
 
-    #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
+    match Backend::detect() {
+        #[cfg(target_arch = "aarch64")]
         #[allow(unsafe_code)]
-        // SAFETY: NEON is available and both slices have equal length.
-        return unsafe {
+        // SAFETY: `Neon` proves NEON and both slices have equal length.
+        Backend::Neon { .. } => unsafe {
             match metric {
                 DistanceMetric::L2 => neon::l2_squared_f32(a, b),
                 DistanceMetric::Dot => neon::dot_f32(a, b),
                 DistanceMetric::Cosine => cosine(neon::cosine_parts_f32(a, b)),
             }
-        };
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX-512F and AVX-512BW are available and both slices have equal length.
-            return unsafe {
-                match metric {
-                    DistanceMetric::L2 => avx512::l2_squared_f32_avx512(a, b),
-                    DistanceMetric::Dot => avx512::dot_f32_avx512(a, b),
-                    DistanceMetric::Cosine => cosine(avx512::cosine_parts_f32_avx512(a, b)),
-                }
-            };
-        }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX2 and FMA are available and both slices have equal length.
-            return unsafe {
-                match metric {
-                    DistanceMetric::L2 => avx2::l2_squared_f32_avx2(a, b),
-                    DistanceMetric::Dot => avx2::dot_f32_avx2(a, b),
-                    DistanceMetric::Cosine => cosine(avx2::cosine_parts_f32_avx2(a, b)),
-                }
-            };
-        }
-    }
-    match metric {
-        DistanceMetric::L2 => l2_squared_f32_scalar(a, b),
-        DistanceMetric::Dot => dot_f32_scalar(a, b),
-        DistanceMetric::Cosine => cosine_distance_f32_scalar(a, b),
+        },
+        #[cfg(target_arch = "x86_64")]
+        #[allow(unsafe_code)]
+        // SAFETY: `Avx512` proves AVX-512F and AVX-512BW and both slices have equal length.
+        Backend::Avx512 { .. } => unsafe {
+            match metric {
+                DistanceMetric::L2 => avx512::l2_squared_f32_avx512(a, b),
+                DistanceMetric::Dot => avx512::dot_f32_avx512(a, b),
+                DistanceMetric::Cosine => cosine(avx512::cosine_parts_f32_avx512(a, b)),
+            }
+        },
+        #[cfg(target_arch = "x86_64")]
+        #[allow(unsafe_code)]
+        // SAFETY: `Avx2` with `fma` proves AVX2 and FMA and both slices have equal length.
+        Backend::Avx2 { fma: true } => unsafe {
+            match metric {
+                DistanceMetric::L2 => avx2::l2_squared_f32_avx2(a, b),
+                DistanceMetric::Dot => avx2::dot_f32_avx2(a, b),
+                DistanceMetric::Cosine => cosine(avx2::cosine_parts_f32_avx2(a, b)),
+            }
+        },
+        _ => match metric {
+            DistanceMetric::L2 => l2_squared_f32_scalar(a, b),
+            DistanceMetric::Dot => dot_f32_scalar(a, b),
+            DistanceMetric::Cosine => cosine_distance_f32_scalar(a, b),
+        },
     }
 }
 
@@ -126,50 +166,30 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
         return 0;
     }
 
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
-            #[allow(unsafe_code)]
-            // SAFETY: ARM `dotprod` (and NEON) support was verified via
-            // `is_aarch64_feature_detected!("dotprod")`, and `a.len() == b.len()`.
-            return unsafe { neon::dot_i8_dotprod(a, b) };
-        }
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            #[allow(unsafe_code)]
-            // SAFETY: NEON support was verified via `is_aarch64_feature_detected!("neon")`,
-            // and `a.len() == b.len()` was asserted above.
-            return unsafe { neon::dot_i8(a, b) };
-        }
+    match Backend::detect() {
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unsafe_code)]
+        // SAFETY: `Neon` with `dotprod` proves NEON and DotProd and both slices have equal length.
+        Backend::Neon { dotprod: true } => unsafe { neon::dot_i8_dotprod(a, b) },
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unsafe_code)]
+        // SAFETY: `Neon` proves NEON and both slices have equal length.
+        Backend::Neon { dotprod: false } => unsafe { neon::dot_i8(a, b) },
+        #[cfg(target_arch = "x86_64")]
+        #[allow(unsafe_code)]
+        // SAFETY: `Avx512` with `vnni` proves AVX-512F, AVX-512BW and AVX-512VNNI and both
+        // slices have equal length.
+        Backend::Avx512 { vnni: true } => unsafe { avx512::dot_i8_avx512_vnni(a, b) },
+        #[cfg(target_arch = "x86_64")]
+        #[allow(unsafe_code)]
+        // SAFETY: `Avx512` proves AVX-512F and AVX-512BW and both slices have equal length.
+        Backend::Avx512 { vnni: false } => unsafe { avx512::dot_i8_avx512_bw(a, b) },
+        #[cfg(target_arch = "x86_64")]
+        #[allow(unsafe_code)]
+        // SAFETY: `Avx2` proves AVX2 and both slices have equal length.
+        Backend::Avx2 { .. } => unsafe { avx2::dot_i8_avx2(a, b) },
+        Backend::Scalar => dot_i8_scalar(a, b),
     }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-        {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX-512F, AVX-512BW, and AVX-512VNNI were verified via
-            // `is_x86_feature_detected!`, and `a.len() == b.len()` was asserted above.
-            return unsafe { avx512::dot_i8_avx512_vnni(a, b) };
-        }
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX-512F and AVX-512BW were verified via `is_x86_feature_detected!`,
-            // and `a.len() == b.len()` was asserted above.
-            return unsafe { avx512::dot_i8_avx512_bw(a, b) };
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX2 support was verified via `is_x86_feature_detected!("avx2")`,
-            // and `a.len() == b.len()` was asserted above.
-            return unsafe { avx2::dot_i8_avx2(a, b) };
-        }
-    }
-
-    dot_i8_scalar(a, b)
 }
 
 /// Reinterprets two byte slices as signed `i8` slices and computes [`dot_i8`].
@@ -197,37 +217,112 @@ pub fn hamming_binary(a: &[u8], b: &[u8]) -> u32 {
         return 0;
     }
 
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            #[allow(unsafe_code)]
-            // SAFETY: NEON support was verified via `is_aarch64_feature_detected!("neon")`,
-            // and `a.len() == b.len()` was asserted above.
-            return unsafe { neon::hamming_binary(a, b) };
-        }
+    match Backend::detect() {
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unsafe_code)]
+        // SAFETY: `Neon` proves NEON and both slices have equal length.
+        Backend::Neon { .. } => unsafe { neon::hamming_binary(a, b) },
+        #[cfg(target_arch = "x86_64")]
+        #[allow(unsafe_code)]
+        // SAFETY: `Avx512` and `Avx2` both prove AVX2 and both slices have equal length.
+        Backend::Avx512 { .. } | Backend::Avx2 { .. } => unsafe { avx2::hamming_binary_avx2(a, b) },
+        Backend::Scalar => hamming_binary_scalar(a, b),
     }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX2 support was verified via `is_x86_feature_detected!("avx2")`,
-            // and `a.len() == b.len()` was asserted above.
-            return unsafe { avx2::hamming_binary_avx2(a, b) };
-        }
-    }
-
-    hamming_binary_scalar(a, b)
 }
 
+/// Accumulates 4-bit LUT lookups of every query over `B` parallel block slices of 32 lanes each.
+///
+/// `out` holds `B` consecutive entries per query and is overwritten. This is the only shape check
+/// and the only backend dispatch of FastScan; it runs in full before the first write.
+///
+/// # Panics
+/// Panics if `out.len() != B * queries.len()`, the block slices differ in length, or a LUT slice
+/// is not exactly twice as long as a block slice.
 #[inline]
-fn validate_fastscan_luts(luts_len: usize, op: &str) -> usize {
+pub(crate) fn fastscan_accumulate<T, const B: usize>(
+    blocks: [&[AlignedBlock32]; B],
+    queries: &[T],
+    lut_of: impl Fn(&T) -> &[[u8; 16]],
+    out: &mut [[u32; 32]],
+) {
+    let num_pairs = blocks[0].len();
+    let num_luts = 2 * num_pairs;
     assert_eq!(
-        luts_len % 2,
-        0,
-        "{op} requires even number of LUT dimensions"
+        out.len(),
+        B * queries.len(),
+        "FastScan output count mismatch"
     );
-    luts_len / 2
+    for block in blocks {
+        assert_eq!(block.len(), num_pairs, "FastScan block length mismatch");
+    }
+    for query in queries {
+        assert_eq!(
+            lut_of(query).len(),
+            num_luts,
+            "FastScan LUT length mismatch"
+        );
+    }
+    let (outs, _) = out.as_chunks_mut::<B>();
+    match Backend::detect() {
+        #[cfg(target_arch = "aarch64")]
+        Backend::Neon { .. } => {
+            let (query_quads, query_rest) = queries.as_chunks::<4>();
+            let (out_quads, out_rest) = outs.as_chunks_mut::<4>();
+            for (quad, out) in query_quads.iter().zip(out_quads) {
+                #[allow(unsafe_code)]
+                // SAFETY: `Neon` proves NEON; the blocks were checked above and the LUTs are cut to
+                // `num_luts` here.
+                unsafe {
+                    neon::fastscan_lut_blocks(
+                        blocks,
+                        quad.each_ref().map(|query| &lut_of(query)[..num_luts]),
+                        out,
+                    )
+                };
+            }
+            for (query, out) in query_rest.iter().zip(out_rest) {
+                #[allow(unsafe_code)]
+                // SAFETY: `Neon` proves NEON; the blocks were checked above and the LUTs are cut to
+                // `num_luts` here.
+                unsafe {
+                    neon::fastscan_lut_blocks(
+                        blocks,
+                        [&lut_of(query)[..num_luts]],
+                        std::array::from_mut(out),
+                    )
+                };
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx512 { .. } => {
+            for (query, out) in queries.iter().zip(outs) {
+                #[allow(unsafe_code)]
+                // SAFETY: `Avx512` proves AVX-512F and AVX-512BW; the blocks were checked above
+                // and the LUTs are cut to `num_luts` here.
+                unsafe {
+                    avx512::fastscan_lut_blocks(blocks, &lut_of(query)[..num_luts], out)
+                };
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2 { .. } => {
+            for (query, out) in queries.iter().zip(outs) {
+                #[allow(unsafe_code)]
+                // SAFETY: `Avx2` proves AVX2; the blocks were checked above and the LUTs are cut to
+                // `num_luts` here.
+                unsafe {
+                    avx2::fastscan_lut_blocks(blocks, &lut_of(query)[..num_luts], out)
+                };
+            }
+        }
+        Backend::Scalar => {
+            for (query, out) in queries.iter().zip(outs) {
+                for (block, out) in blocks.iter().zip(out) {
+                    fastscan_lut_blocks_scalar(block, lut_of(query), out);
+                }
+            }
+        }
+    }
 }
 
 /// Accumulates 4-bit FastScan32 LUT lookups across 32-byte-aligned `packed_blocks`
@@ -240,11 +335,11 @@ pub fn fastscan32_lut_blocks(
     luts: &[[u8; 16]],
     out_u32: &mut [u32; 32],
 ) {
-    batch::fastscan32_lut_blocks_with_backend(
-        batch::FastScan32Backend::detect(),
-        packed_blocks,
-        luts,
-        out_u32,
+    fastscan_accumulate(
+        [packed_blocks],
+        &[luts],
+        |luts| luts,
+        std::slice::from_mut(out_u32),
     );
 }
 
@@ -259,53 +354,19 @@ pub fn fastscan64_lut_blocks(
     luts: &[[u8; 16]],
     out_u32: &mut [u32; 64],
 ) {
-    let num_pairs = validate_fastscan_luts(luts.len(), "fastscan64_lut_blocks");
-    assert_eq!(
-        blocks_lo.len(),
-        num_pairs,
-        "fastscan64_lut_blocks blocks_lo length mismatch"
-    );
-    assert_eq!(
-        blocks_hi.len(),
-        num_pairs,
-        "fastscan64_lut_blocks blocks_hi length mismatch"
-    );
-    if num_pairs == 0 {
-        out_u32.fill(0);
-        return;
-    }
+    let (halves, _) = out_u32.as_chunks_mut::<32>();
+    fastscan_accumulate([blocks_lo, blocks_hi], &[luts], |luts| luts, halves);
+}
 
-    #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        #[allow(unsafe_code)]
-        // SAFETY: NEON verified; `luts.len()` is even and both block slices have length `num_pairs`.
-        unsafe {
-            neon::fastscan64_lut_blocks_neon(blocks_lo, blocks_hi, luts, out_u32)
-        };
-        return;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX-512F+BW verified; `luts.len()` is even and both block slices have length `num_pairs`.
-            unsafe {
-                avx512::fastscan64_lut_blocks_avx512(blocks_lo, blocks_hi, luts, out_u32)
-            };
-            return;
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX2 verified; `luts.len()` is even and both block slices have length `num_pairs`.
-            unsafe {
-                avx2::fastscan64_lut_blocks_avx2(blocks_lo, blocks_hi, luts, out_u32)
-            };
-            return;
-        }
-    }
-
-    fastscan64_lut_blocks_scalar(blocks_lo, blocks_hi, luts, out_u32);
+/// Scores a batch of `M` queries simultaneously against one `AlignedBlock32` slice.
+///
+/// # Panics
+/// Panics if `out_u32.len() != luts.len()` or any LUT slice length differs from
+/// `packed_blocks.len() * 2`.
+pub fn fastscan32_lut_blocks_batch(
+    packed_blocks: &[AlignedBlock32],
+    luts: &[&[[u8; 16]]],
+    out_u32: &mut [[u32; 32]],
+) {
+    fastscan_accumulate([packed_blocks], luts, |luts| luts, out_u32);
 }
