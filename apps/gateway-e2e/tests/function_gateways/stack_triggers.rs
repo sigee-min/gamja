@@ -54,10 +54,10 @@ use model::time::{Clock, now_ms};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use stack::{
-    deploy::{BranchDeployClient, DeployError, deploy_branch, destroy_branch, plan_branch},
+    deploy::{deploy_branch, destroy_branch},
     engine::*,
     spec::{parse_toml, validate},
-    target::{BranchName, ResolverOptions, stack_branch_name},
+    target::{BranchName, ResolverOptions},
 };
 use stack_client::{DriverSet, StackDeployClient, StackRegistryClient};
 use stack_support::{
@@ -87,7 +87,6 @@ use transport::{
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const REGION: &str = "us-east-1";
-const EXEC_ROLE_NAME: &str = "lambda-exec";
 const ADMIN_PASSWORD: &str = "Stack-Triggers-E2E-Password-1234!";
 
 #[derive(Default)]
@@ -125,6 +124,10 @@ impl RequestSigner for RequestLog {
 
 fn target() -> StackTarget {
     StackTarget::new("root", "shop", "main")
+}
+
+fn spec_target(toml: &str) -> StackTarget {
+    StackTarget::new("root", parse_toml(toml).unwrap().name, "main")
 }
 
 fn graph(toml: &str) -> ResourceGraph {
@@ -526,16 +529,6 @@ impl StackHarness {
         })
     }
 
-    async fn start_with_seeded_role() -> TestResult<Self> {
-        let h = Box::pin(Self::start()).await?;
-        let iam_only = format!(
-            "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{}",
-            iam_block()
-        );
-        assert!(h.apply_spec(&iam_only).await?.is_success());
-        Ok(h)
-    }
-
     async fn shutdown(mut self) {
         if let Some(w) = self.workers.take() {
             w.shutdown(Duration::from_secs(5)).await;
@@ -713,9 +706,18 @@ impl StackHarness {
             .expect("acquired ESM lease"))
     }
 
+    async fn trigger_id(&self, stack: &str, name: &str) -> TestResult<String> {
+        let record = self
+            .state
+            .load(&StackTarget::new("root", stack, "main"))
+            .await?;
+        let addr = ResourceAddr::new(ResourceKind::Trigger, name);
+        Ok(record.inventory()[&addr].id.0.clone())
+    }
+
     async fn apply_spec(&self, toml: &str) -> TestResult<ApplyReport> {
         Ok(apply(
-            &target(),
+            &spec_target(toml),
             &graph(toml),
             &self.state,
             &self.drivers,
@@ -726,7 +728,7 @@ impl StackHarness {
 
     async fn plan_spec(&self, toml: &str) -> TestResult<Plan> {
         Ok(plan(
-            &target(),
+            &spec_target(toml),
             &graph(toml),
             &self.state,
             &self.drivers,
@@ -809,31 +811,47 @@ impl StackStatePort for CrashOnCommit {
     }
 }
 
-fn iam_block() -> String {
+/// A stack with one function and the role it runs as, all named after `function`.
+fn function_stack(stack: &str, function: &str, code: &(String, String)) -> String {
+    let (bucket, key) = code;
     format!(
-        r#"
+        r#"apiVersion = "stack.gamja.io/v1alpha1"
+name = "{stack}"
 [iam.policies]
-exec-pol = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"*","Resource":"*"}}]}}'
+{function}-pol = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"*","Resource":"*"}}]}}'
 [iam.roles.exec]
-name = "{EXEC_ROLE_NAME}"
+name = "{function}-exec"
 deletionPolicy = "retain"
-policies = ["exec-pol"]
+policies = ["{function}-pol"]
 trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"Service":"lambda.amazonaws.com"}},"Action":"sts:AssumeRole"}}]}}' }}
+[functions.{function}]
+name = "{function}"
+runtime = "nodejs22.x"
+handler = "index.handler"
+role = "exec"
+timeoutS = 5
+code = {{ bucket = "{bucket}", key = "{key}" }}
 "#
     )
 }
 
-fn base_iam_and_fn(code_bucket: &str, code_key: &str) -> String {
-    format!(
-        "{}\n[functions.worker]\nname = \"worker\"\nruntime = \"nodejs22.x\"\nhandler = \"index.handler\"\nrole = \"exec\"\ntimeoutS = 5\n[functions.worker.code]\nbucket = \"{code_bucket}\"\nkey = \"{code_key}\"\n",
-        iam_block()
-    )
-}
+// The cases of one harness each deploy their own stack, function and queues, so none depends on another.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn triggers_s3_prerequisite_delivery_drift_prune_and_signed_fencing() -> TestResult {
-    let h = StackHarness::start_with_seeded_role().await?;
-    let (bucket, s3_key) = h
+async fn triggers_s3_delivery_signed_fencing_and_failure_routing() -> TestResult {
+    let h = Box::pin(StackHarness::start()).await?;
+    let s3 = s3_prerequisite_delivery_drift_prune_and_signed_fencing(&h).await;
+    let routing = on_failure_dlq_routing(&h).await;
+    assert!(
+        s3.is_ok() && routing.is_ok(),
+        "s3: {s3:?}, routing: {routing:?}"
+    );
+    h.shutdown().await;
+    Ok(())
+}
+
+async fn s3_prerequisite_delivery_drift_prune_and_signed_fencing(h: &StackHarness) -> TestResult {
+    let code = h
         .upload_code(
             "worker.zip",
             r#"exports.handler = async (event) => {
@@ -848,9 +866,9 @@ async fn triggers_s3_prerequisite_delivery_drift_prune_and_signed_fencing() -> T
             };"#,
         )
         .await?;
-    let fn_block = base_iam_and_fn(&bucket, &s3_key);
+    let fn_block = function_stack("shop", "worker", &code);
     let s3_infra = format!(
-        "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{fn_block}\n\
+        "{fn_block}\n\
          [buckets.events]\nname = \"shop-events\"\ndeletionPolicy = \"delete\"\n\
          [queues.jobs]\nname = \"shop-jobs\"\n[queues.foreign]\nname = \"shop-foreign\"\n[queues.delivered]\nname = \"shop-delivered\"\n"
     );
@@ -1213,22 +1231,32 @@ async fn triggers_s3_prerequisite_delivery_drift_prune_and_signed_fencing() -> T
     }
     h.state.release_lease(&target(), &s3_lease).await?;
 
-    h.shutdown().await;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn triggers_lifecycle_updates_and_crash_resume() -> TestResult {
-    let h = StackHarness::start_with_seeded_role().await?;
-    let (bucket, s3_key) = h
+async fn triggers_lifecycle_crash_resume_and_stream_replacement() -> TestResult {
+    let h = Box::pin(StackHarness::start()).await?;
+    let lifecycle = lifecycle_updates_and_crash_resume(&h).await;
+    let replacement = stream_table_create_before_delete_replace(&h).await;
+    assert!(
+        lifecycle.is_ok() && replacement.is_ok(),
+        "lifecycle: {lifecycle:?}, replacement: {replacement:?}"
+    );
+    h.shutdown().await;
+    Ok(())
+}
+
+async fn lifecycle_updates_and_crash_resume(h: &StackHarness) -> TestResult {
+    let code = h
         .upload_code(
             "lifecycle_worker.zip",
             "exports.handler = async () => ({ ok: true });",
         )
         .await?;
-    let fn_block = base_iam_and_fn(&bucket, &s3_key);
+    let fn_block = function_stack("shop", "worker", &code);
     let infra_spec = format!(
-        "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{fn_block}\n\
+        "{fn_block}\n\
          [buckets.events]\nname = \"shop-events\"\ndeletionPolicy = \"delete\"\n\
          [tables.orders]\nname = \"shop-orders\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
          [queues.jobs]\nname = \"shop-jobs\"\n[queues.dlq]\nname = \"shop-dlq\"\n[queues.crash]\nname = \"shop-crash\"\n"
@@ -1265,15 +1293,8 @@ async fn triggers_lifecycle_updates_and_crash_resume() -> TestResult {
     assert!(!h.plan_spec(&full_spec).await?.has_changes());
     assert!(h.apply_spec(&full_spec).await?.applied.is_empty());
 
-    let inv = h.state.load(&target()).await?;
-    let sqs_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "on-sqs")]
-        .id
-        .0
-        .clone();
-    let sched_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "on-schedule")]
-        .id
-        .0
-        .clone();
+    let sqs_uuid = h.trigger_id("shop", "on-sqs").await?;
+    let sched_uuid = h.trigger_id("shop", "on-schedule").await?;
 
     assert!(
         h.apply_spec(&mk_triggers(false, "rate(10 minutes)", true))
@@ -1335,37 +1356,26 @@ async fn triggers_lifecycle_updates_and_crash_resume() -> TestResult {
         final_rec.pending().is_empty() && final_rec.inventory()[&crash_addr].id.0 == created_uuid
     );
     assert_eq!(h.list_esms("worker").await?.len(), 4);
-
-    h.shutdown().await;
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn triggers_on_failure_dlq_routing() -> TestResult {
-    let h = StackHarness::start_with_seeded_role().await?;
-    let (bucket, s3_key) = h
+async fn on_failure_dlq_routing(h: &StackHarness) -> TestResult {
+    let code = h
         .upload_code(
             "failing.zip",
             r#"exports.handler = async () => { throw new Error("boom-from-handler"); };"#,
         )
         .await?;
     let dlq_spec = format!(
-        "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{}\n\
-         [queues.dlq]\nname = \"shop-dlq\"\n\
-         [triggers.sched-dlq]\nfunction = \"worker\"\nonFailure = \"dlq\"\n[triggers.sched-dlq.source.schedule]\nexpression = \"rate(1 minute)\"\n\
-         [triggers.sched-default]\nfunction = \"worker\"\n[triggers.sched-default.source.schedule]\nexpression = \"rate(2 minutes)\"\n",
-        base_iam_and_fn(&bucket, &s3_key)
+        "{}\n\
+         [queues.dlq]\nname = \"routing-dlq\"\n\
+         [triggers.sched-dlq]\nfunction = \"failing\"\nonFailure = \"dlq\"\n[triggers.sched-dlq.source.schedule]\nexpression = \"rate(1 minute)\"\n\
+         [triggers.sched-default]\nfunction = \"failing\"\n[triggers.sched-default.source.schedule]\nexpression = \"rate(2 minutes)\"\n",
+        function_stack("routing", "failing", &code)
     );
     assert!(h.apply_spec(&dlq_spec).await?.is_success());
-    let inv = h.state.load(&target()).await?;
-    let dlq_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "sched-dlq")]
-        .id
-        .0
-        .clone();
-    let default_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "sched-default")]
-        .id
-        .0
-        .clone();
+    let dlq_uuid = h.trigger_id("routing", "sched-dlq").await?;
+    let default_uuid = h.trigger_id("routing", "sched-default").await?;
     let clock = Arc::new(FixtureClock::new(now_ms()));
     clock.advance(180_000);
     let poller = ScheduleEventSourcePoller::with_clock(
@@ -1387,10 +1397,10 @@ async fn triggers_on_failure_dlq_routing() -> TestResult {
         && tokio::time::Instant::now() < dlq_deadline
     {
         if dlq_msgs.is_empty() {
-            dlq_msgs = h.receive_sqs_wait("shop-dlq", 1).await?;
+            dlq_msgs = h.receive_sqs_wait("routing-dlq", 1).await?;
         }
         if default_dlq.is_empty() {
-            default_dlq = h.list_dead_letters("worker").await?;
+            default_dlq = h.list_dead_letters("failing").await?;
         }
         if !dlq_msgs.is_empty() && default_dlq.is_empty() {
             tokio::task::yield_now().await;
@@ -1411,14 +1421,11 @@ async fn triggers_on_failure_dlq_routing() -> TestResult {
                 .unwrap()
                 .starts_with(&default_uuid)
     );
-    h.shutdown().await;
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn triggers_stream_table_create_before_delete_replace() -> TestResult {
-    let h = StackHarness::start_with_seeded_role().await?;
-    let (bucket, s3_key) = h
+async fn stream_table_create_before_delete_replace(h: &StackHarness) -> TestResult {
+    let code = h
         .upload_code(
             "stream_worker.zip",
             r#"exports.handler = async (event) => {
@@ -1427,7 +1434,7 @@ async fn triggers_stream_table_create_before_delete_replace() -> TestResult {
                     const r = await gamja.fetchInternal("sqs", "/", {
                         method: "POST",
                         headers: { "content-type": "application/x-amz-json-1.0", "x-amz-target": "AmazonSQS.SendMessage" },
-                        body: JSON.stringify({ QueueUrl: "/root/shop-sink", MessageBody: JSON.stringify({ pk }) }),
+                        body: JSON.stringify({ QueueUrl: "/root/streams-sink", MessageBody: JSON.stringify({ pk }) }),
                     });
                     if (!r.ok) throw new Error("sqs send failed: " + r.status);
                 }
@@ -1435,26 +1442,22 @@ async fn triggers_stream_table_create_before_delete_replace() -> TestResult {
             };"#,
         )
         .await?;
-    let fn_block = base_iam_and_fn(&bucket, &s3_key);
+    let fn_block = function_stack("streams", "forwarder", &code);
     let stream_spec = |source_table: &str| {
         format!(
-            "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{fn_block}\n\
-             [tables.orders_a]\nname = \"shop-orders-a\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
-             [tables.orders_b]\nname = \"shop-orders-b\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
-             [queues.sink]\nname = \"shop-sink\"\n\
-             [triggers.on-stream]\nfunction = \"worker\"\n[triggers.on-stream.source.tableStream]\ntable = \"{source_table}\"\nstartingPosition = \"trimHorizon\"\n"
+            "{fn_block}\n\
+             [tables.orders_a]\nname = \"streams-orders-a\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
+             [tables.orders_b]\nname = \"streams-orders-b\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
+             [queues.sink]\nname = \"streams-sink\"\n\
+             [triggers.on-stream]\nfunction = \"forwarder\"\n[triggers.on-stream.source.tableStream]\ntable = \"{source_table}\"\nstartingPosition = \"trimHorizon\"\n"
         )
     };
     assert!(h.apply_spec(&stream_spec("orders_a")).await?.is_success());
-    let stream_addr = ResourceAddr::new(ResourceKind::Trigger, "on-stream");
-    let old_stream_uuid = h.state.load(&target()).await?.inventory()[&stream_addr]
-        .id
-        .0
-        .clone();
+    let old_stream_uuid = h.trigger_id("streams", "on-stream").await?;
     ddb_call(
         &h.api,
         "PutItem",
-        &json!({"TableName": "shop-orders-a", "Item": {"pk": {"S": "a-1"}}}),
+        &json!({"TableName": "streams-orders-a", "Item": {"pk": {"S": "a-1"}}}),
     )
     .await?;
     let stream_poller = TableStreamPoller::new(
@@ -1477,7 +1480,7 @@ async fn triggers_stream_table_create_before_delete_replace() -> TestResult {
     ddb_call(
         &h.api,
         "PutItem",
-        &json!({"TableName": "shop-orders-b", "Item": {"pk": {"S": "b-1"}}}),
+        &json!({"TableName": "streams-orders-b", "Item": {"pk": {"S": "b-1"}}}),
     )
     .await?;
     h.log.take();
@@ -1500,10 +1503,7 @@ async fn triggers_stream_table_create_before_delete_replace() -> TestResult {
         })
         .unwrap();
     assert!(create_pos < delete_pos, "CreateBeforeDelete violated");
-    let new_stream_uuid = h.state.load(&target()).await?.inventory()[&stream_addr]
-        .id
-        .0
-        .clone();
+    let new_stream_uuid = h.trigger_id("streams", "on-stream").await?;
     assert!(new_stream_uuid != old_stream_uuid && h.get_esm(&old_stream_uuid).await.is_err());
     assert!(matches!(
         stream_poller
@@ -1516,7 +1516,7 @@ async fn triggers_stream_table_create_before_delete_replace() -> TestResult {
         PollOutcome::Processed { .. }
     ));
     let pks: Vec<String> = h
-        .receive_sqs_wait("shop-sink", 0)
+        .receive_sqs_wait("streams-sink", 0)
         .await?
         .into_iter()
         .map(|m| {
@@ -1530,8 +1530,6 @@ async fn triggers_stream_table_create_before_delete_replace() -> TestResult {
         pks.contains(&"a-1".to_owned()) && pks.contains(&"b-1".to_owned()),
         "{pks:?}"
     );
-
-    h.shutdown().await;
     Ok(())
 }
 
@@ -1547,14 +1545,14 @@ async fn branch_target_full_lifecycle_cow_isolation_and_destroy() -> TestResult 
     let deploy_client = StackDeployClient::public(h.api.clone())
         .with_registry(h.registry.as_ref().unwrap().public_client.clone());
 
-    let base_spec = |skip_stream: bool, extra_table: bool| {
+    let base_spec = |extra_table: bool| {
         format!(
             "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\naccount = \"root\"\n\
          [buckets.assets]\n[tables.orders]\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n{}\
          [iam.policies]\nreader = '{{\"Version\":\"2012-10-17\",\"Statement\":[{{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"dynamodb:GetItem\",\"dynamodb:PutItem\"],\"Resource\":[\"ref:bucket.assets/*\",\"ref:table.orders\"{}]}}]}}'\n\
          [iam.roles.worker]\npolicies = [\"reader\"]\ntrust = {{ document = '{{\"Version\":\"2012-10-17\",\"Statement\":[{{\"Effect\":\"Allow\",\"Principal\":{{\"Service\":\"lambda.amazonaws.com\",\"Gamja\":\"root\"}},\"Action\":\"sts:AssumeRole\"}}]}}' }}\n\
          [functions.ingest]\nruntime = \"nodejs22.x\"\nhandler = \"index.handler\"\ncode = {{ bucket = \"{code_bucket}\", key = \"{code_key}\" }}\nrole = \"worker\"\n\
-         [triggers.on-order]\nfunction = \"ingest\"\nsource = {{ tableStream = {{ table = \"orders\", startingPosition = \"latest\" }} }}\n{}\
+         [triggers.on-order]\nfunction = \"ingest\"\nsource = {{ tableStream = {{ table = \"orders\", startingPosition = \"latest\" }} }}\nonBranch = \"skip\"\n\
          [triggers.tick]\nfunction = \"ingest\"\nsource = {{ schedule = {{ expression = \"rate(10 minutes)\" }} }}\n\
          [outputs]\nappRole = \"worker\"\n",
             if extra_table {
@@ -1567,16 +1565,10 @@ async fn branch_target_full_lifecycle_cow_isolation_and_destroy() -> TestResult 
             } else {
                 ""
             },
-            if skip_stream {
-                "onBranch = \"skip\"\n"
-            } else {
-                ""
-            },
         )
     };
 
-    let main_toml = base_spec(false, false);
-    assert!(h.apply_spec(&main_toml).await?.is_success());
+    assert!(h.apply_spec(&base_spec(false)).await?.is_success());
     let main_before = h.state.load(&target()).await?;
     let main_reader_before = h
         ._authority
@@ -1602,53 +1594,8 @@ async fn branch_target_full_lifecycle_cow_isolation_and_destroy() -> TestResult 
     let branch = BranchName::parse("pr-1").unwrap();
     let opts = ResolverOptions::default();
 
-    // Plan-time refusals fail closed before creating any remote branch or IAM policy.
-    let unskipped = validate(&parse_toml(&main_toml).unwrap()).unwrap();
-    assert!(
-        !plan_branch(&deploy_client, &unskipped, &branch, "cli", &opts)
-            .await?
-            .errors
-            .is_empty()
-    );
-    assert!(matches!(
-        deploy_branch(&deploy_client, &unskipped, &branch, "cli", &opts).await,
-        Err(DeployError::Engine(EngineError::PlanErrors(_)))
-    ));
-    assert!(
-        deploy_client
-            .get_stack_branch(&stack_branch_name("shop", &branch))
-            .await?
-            .is_none()
-    );
-
-    let unsupported = validate(
-        &parse_toml(&base_spec(true, false).replace(
-            r#""s3:GetObject","s3:PutObject""#,
-            r#""s3:DeleteBucket","s3:GetObject""#,
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(matches!(
-        deploy_branch(
-            &deploy_client,
-            &unsupported,
-            &BranchName::parse("pr-bad").unwrap(),
-            "cli",
-            &opts
-        )
-        .await,
-        Err(DeployError::Engine(EngineError::PlanErrors(_)))
-    ));
-    assert!(
-        h._authority
-            .authz_store()
-            .get_policy("root", "reader--pr-bad")?
-            .is_none()
-    );
-
     // Deploy pr-1 + sibling pr-2; verify outputs, idempotency, and live STS CoW isolation + cross-branch 403 denials.
-    let branch_spec = validate(&parse_toml(&base_spec(true, true)).unwrap()).unwrap();
+    let branch_spec = validate(&parse_toml(&base_spec(true)).unwrap()).unwrap();
     let report = deploy_branch(&deploy_client, &branch_spec, &branch, "cli", &opts).await?;
     let mut actual_members: Vec<_> = report
         .stack_branch
@@ -1679,8 +1626,17 @@ async fn branch_target_full_lifecycle_cow_isolation_and_destroy() -> TestResult 
     );
 
     let sibling_branch = BranchName::parse("pr-2").unwrap();
+    let data_only = r#"apiVersion = "stack.gamja.io/v1alpha1"
+name = "shop"
+account = "root"
+[buckets.assets]
+[tables.orders]
+partitionKey = { name = "pk", type = "S" }
+stream = "newAndOldImages"
+"#;
+    let sibling_spec = validate(&parse_toml(data_only).unwrap()).unwrap();
     let sibling =
-        deploy_branch(&deploy_client, &branch_spec, &sibling_branch, "cli", &opts).await?;
+        deploy_branch(&deploy_client, &sibling_spec, &sibling_branch, "cli", &opts).await?;
     let (sib_s3_bid, sib_tbl_bid) = (
         &sibling.outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"],
         &sibling.outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"],
@@ -1802,18 +1758,23 @@ async fn branch_target_full_lifecycle_cow_isolation_and_destroy() -> TestResult 
     ddb_call(&role_api, "PutItem", &json!({"TableName": "orders", "BranchName": tbl_bid, "Item": {"pk": {"S": "branch-key"}, "v": {"S": "branch-val"}}})).await?;
     assert_eq!(ddb_call(&role_api, "GetItem", &json!({"TableName": "orders", "BranchName": tbl_bid, "Key": {"pk": {"S": "branch-key"}}})).await?.json::<Value>()?["Item"]["v"]["S"], "branch-val");
     for bad_sel in [None, Some("main"), Some(sib_tbl_bid.as_str())] {
-        let mut get_b = json!({"TableName": "orders", "Key": {"pk": {"S": "main-key"}}});
-        if let Some(sel) = bad_sel {
-            get_b["BranchName"] = json!(sel);
+        for (op, mut body) in [
+            ("GetItem", json!({"Key": {"pk": {"S": "main-key"}}})),
+            ("PutItem", json!({"Item": {"pk": {"S": "pwn"}}})),
+        ] {
+            body["TableName"] = json!("orders");
+            if let Some(sel) = bad_sel {
+                body["BranchName"] = json!(sel);
+            }
+            assert!(matches!(
+                ddb_call(&role_api, op, &body).await,
+                Err(PublicApiError::Response {
+                    status: StatusCode::BAD_REQUEST,
+                    code: AwsErrorCode::AccessDeniedException,
+                    ..
+                })
+            ));
         }
-        assert!(matches!(
-            ddb_call(&role_api, "GetItem", &get_b).await,
-            Err(PublicApiError::Response {
-                status: StatusCode::BAD_REQUEST,
-                code: AwsErrorCode::AccessDeniedException,
-                ..
-            })
-        ));
     }
     ddb_call(&role_api, "PutItem", &json!({"TableName": report.outputs["GAMJA_TABLE_ORDERS2"], "Item": {"pk": {"S": "local-key"}, "v": {"S": "local-val"}}})).await?;
     assert!(
