@@ -24,7 +24,7 @@ use nfs_v4::{
     OpenFlag4, OpenOwner4, ResOpData, Stateid4,
 };
 use onc_xdr::{Pack, Unpack};
-use pki::{CaAuthority, JoinToken};
+use pki::JoinToken;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -155,10 +155,16 @@ impl ProcessGuard {
         let _ = self.child.kill();
         assert!(!self.child.wait().unwrap().success());
     }
-    fn terminate_and_wait(&mut self) {
+    fn terminate(&self) {
         let _ = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .output();
+    }
+    fn terminate_and_wait(&mut self) {
+        self.terminate();
+        self.wait_for_success();
+    }
+    fn wait_for_success(&mut self) {
         let dl = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(st) = self.child.try_wait().unwrap() {
@@ -638,23 +644,24 @@ async fn create_sa(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn provision_e2e_sa(
+/// Create one static key per policy through a short-lived admin console.
+pub(crate) async fn provision_e2e_sas<const N: usize>(
     edge: &EdgePeerClient,
-    _dir: &Path,
     tag: &str,
-    a_bind: SocketAddr,
-    a_met: SocketAddr,
+    (a_bind, a_met): (SocketAddr, SocketAddr),
     auth: &str,
     logs: &Path,
-    policy_json: &str,
-) -> (String, String) {
+    policies: [&str; N],
+) -> [(String, String); N] {
     let mut conp = spawn_console(SiblingBin::ConsoleAdmin, tag, a_bind, a_met, auth, logs);
     let con_o = EdgePeerClient::origin(a_bind);
     let (ck, csrf) = login_admin(edge, &con_o).await;
-    let creds = create_sa(edge, &con_o, &ck, &csrf, &format!("sa-{tag}"), policy_json).await;
+    let mut keys = Vec::with_capacity(N);
+    for (i, policy) in policies.iter().enumerate() {
+        keys.push(create_sa(edge, &con_o, &ck, &csrf, &format!("sa-{tag}-{i}"), policy).await);
+    }
     conp.terminate_and_wait();
-    creds
+    keys.try_into().unwrap()
 }
 
 struct Nfs {
@@ -1388,7 +1395,11 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let (_, branch_proxy) = assert_runbook_snapshot(&edge, a[14], a[4], &guide_creds, true).await;
         branch_proxy.abort();
 
-        for mut p in [usrp, conp, davp, regp, nfsp, s3p, idvp, agent, ctrl] { p.terminate_and_wait(); }
+        // Drain the gateways side by side, then what they depend on.
+        let mut gateways = [usrp, conp, davp, regp, nfsp, s3p];
+        gateways.iter().for_each(ProcessGuard::terminate);
+        gateways.iter_mut().for_each(ProcessGuard::wait_for_success);
+        for mut p in [idvp, agent, ctrl] { p.terminate_and_wait(); }
     });
 }
 
@@ -1578,37 +1589,20 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let img = dir.path().join("direct.img");
         create_pool_image(&img);
 
-        let now = pki::now_secs();
-        let (mat, ca) = CaAuthority::generate("msa-direct-cluster", now).unwrap();
-        let ca_pem = mat.cert_pem.into_bytes();
-        let dns = ["localhost".to_owned()];
-        let ips = [std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let issue_dir = |serial: u64, subdir: &str, role: pki::PeerRole, node_id: &str| {
-            let d = dir.path().join(subdir);
-            let kp = pki::generate_keypair_and_pop(|_| b"msa-direct-pop".to_vec()).unwrap();
-            let signed = ca
-                .sign_leaf(&pki::LeafCertSpec {
-                    serial,
-                    role,
-                    node_id,
-                    dns_names: &dns,
-                    ip_addrs: &ips,
-                    pubkey_sec1: &kp.pubkey_sec1,
-                    now_unix_secs: now,
-                    ttl_secs: 3600,
-                })
-                .unwrap();
-            let cert_pem = signed.cert_pem.into_bytes();
-            let key_pem = kp.key_pem.as_bytes().to_vec();
+        let mut pki = super::TestPki::new("msa-direct-cluster");
+        let ca_pem = pki.ca_pem.clone();
+        let mut issue_dir = |role: PeerRole, node_id: &str| {
+            let d = dir.path().join(node_id);
+            let (cert_pem, key_pem) = pki.issue(role, node_id);
             write_pki_files_atomic(&d, &ca_pem, &cert_pem, &key_pem).unwrap();
             (d, cert_pem, key_pem)
         };
-        let (agent_tls, _, _) = issue_dir(10, "tls-agent", pki::PeerRole::Agent, "direct-agent-1");
-        let (s3_tls, _, _) = issue_dir(11, "tls-s3", pki::PeerRole::GatewayS3, "direct-gw-s3");
-        let (nfs_tls, _, _) = issue_dir(12, "tls-nfs", pki::PeerRole::GatewayNfs, "direct-gw-nfs");
-        let (con_tls, _, _) = issue_dir(13, "tls-console", pki::PeerRole::Console, "direct-console");
-        let (cli_tls_dir, cli_cert, cli_key) = issue_dir(14, "tls-cli", pki::PeerRole::CliAdmin, "direct-cli");
-        let (_, edge_cert, edge_key) = issue_dir(15, "tls-edge", pki::PeerRole::Edge, "direct-edge");
+        let (agent_tls, _, _) = issue_dir(PeerRole::Agent, "direct-agent-1");
+        let (s3_tls, _, _) = issue_dir(PeerRole::GatewayS3, "direct-gw-s3");
+        let (nfs_tls, _, _) = issue_dir(PeerRole::GatewayNfs, "direct-gw-nfs");
+        let (con_tls, _, _) = issue_dir(PeerRole::Console, "direct-console");
+        let (cli_tls_dir, cli_cert, cli_key) = issue_dir(PeerRole::CliAdmin, "direct-cli");
+        let (_, edge_cert, edge_key) = issue_dir(PeerRole::Edge, "direct-edge");
 
         let mut agent = spawn_svc(SiblingBin::Agent, "agent", &["serve"], &format!(
             "GAMJA_NODE_ID=direct-agent-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TLS_DIR={}\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_ROOT_TENANT=root\nGAMJA_NFS_CREATE=true\nGAMJA_NFS_ROOT_MODE=777",
@@ -1670,15 +1664,16 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let (c2, _) = login_admin(&http, &con_o).await;
         let s2: Value = http.send(HttpRequest::get(format!("{con_o}/console/api/cluster/snapshot")).header("cookie", &c2).unwrap()).await.unwrap().json().unwrap();
         assert_eq!(s2["agents"][0]["node_id"], "direct-agent-1");
-        let (_, db_cert, db_key) = issue_dir(16, "tls-db", PeerRole::GatewayRdb, "direct-gw-rdb");
-        let (table_tls, _, _) = issue_dir(17, "tls-table", PeerRole::GatewayTable, "direct-table");
-        let (user_tls, _, _) = issue_dir(18, "tls-user", PeerRole::Console, "console-user");
+        let (_, db_cert, db_key) = issue_dir(PeerRole::GatewayRdb, "direct-gw-rdb");
+        let (table_tls, _, _) = issue_dir(PeerRole::GatewayTable, "direct-table");
+        let (user_tls, _, _) = issue_dir(PeerRole::Console, "console-user");
         let user = spawn_console(SiblingBin::ConsoleUser, "user", a[8], a[9], &dauth(a[0], &user_tls), &logs);
         let table = spawn_svc(SiblingBin::GwTable,"table",&["serve"], &format!("GAMJA_NODE_ID=direct-table\nGAMJA_TABLE_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TABLE_REGION=us-east-1\nGAMJA_PUBLIC_ORIGIN=http://{}\nGAMJA_ALLOW_INSECURE_LOOPBACK=true\n{}",a[10],a[11],a[10],dauth(a[0], &table_tls)),a[11],&logs);
         let (ck,csrf)=login_admin(&edge,&con_o).await;
         let creds=create_sa(&edge,&con_o,&ck,&csrf,"direct-stack",r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["branch:*","s3:*","dynamodb:*","rds-data:*"],"Resource":"*"}]}"#).await;
         let db=transport::DirectPeerPool::new_mtls(&ca_pem,&db_cert,&db_key).unwrap().rdb_client(a[0],Duration::from_secs(10)).unwrap();
         branch_lifecycle(&edge, a[8],a[2],a[10],db,creds).await;
+        gateway_entrypoints(dir.path(), a[0], |role| issue_dir(role, role.as_str()).0);
         for mut p in [user,table,con_v2, s3_v2, nfsp, agent] { p.terminate_and_wait(); }
     });
 }
@@ -1720,7 +1715,7 @@ fn msa_controller_3node_quorum_leader_kill_and_control_outage() {
         create_pool_image(&img);
         let mut agent = spawn_svc(SiblingBin::Agent, "agent", &["serve"], &format!("GAMJA_NODE_ID=agent-ha-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_HEARTBEAT_INTERVAL_MS=300\n{}", img.display(), a[6], a[7], cauth(&seeds, &t_ag, &dir.path().join("pki-ag"))), a[7], &logs);
         let edge = EdgePeerClient::enroll(&cc, &init_l, "edge-ha");
-        let (s3_ak, s3_sk) = provision_e2e_sa(&edge, dir.path(), "ha", a[10], a[11], &cauth(&seeds, &t_con, &dir.path().join("pki-con")), &logs, r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#).await;
+        let [(s3_ak, s3_sk)] = provision_e2e_sas(&edge, "ha", (a[10], a[11]), &cauth(&seeds, &t_con, &dir.path().join("pki-con")), &logs, [r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#]).await;
         let mut s3p = spawn_s3("ha", a[8], a[9], &cauth(&seeds, &t_s3, &dir.path().join("pki-s3")), &logs);
         assert_eq!(s3(&edge, a[8], &s3_ak, &s3_sk, "PUT", "/photos", b"").await.0, 200);
         assert_eq!(s3(&edge, a[8], &s3_ak, &s3_sk, "PUT", "/photos/pre.txt", b"pre-kill").await.0, 200);
@@ -1944,44 +1939,11 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
     });
 }
 
-#[test]
-fn msa_gateway_entrypoint_lifecycle() {
+/// Every gateway binary: refuse a bad file, check a good one, serve it, answer the probe
+/// and exit 0 on SIGTERM.
+fn gateway_entrypoints(dir: &Path, agent: SocketAddr, mut issue: impl FnMut(PeerRole) -> PathBuf) {
     use SiblingBin::*;
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let ports = reserve_loopback_addrs(34);
-    let mut pki = super::TestPki::new("gateway-startup");
-    let mut issue = |role: PeerRole| {
-        let (cert, key) = pki.issue(role, role.as_str());
-        let path = dir.join(role.as_str());
-        write_pki_files_atomic(&path, &pki.ca_pem, &cert, &key).unwrap();
-        path
-    };
-    let image = dir.join("agent.img");
-    create_pool_image(&image);
-    let mut agent = spawn_svc(
-        Agent,
-        "agent",
-        &["serve"],
-        &format!(
-            "GAMJA_NODE_ID=agent\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TLS_DIR={}\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_ROOT_TENANT=root\nGAMJA_NFS_CREATE=true\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true",
-            image.display(),
-            ports[0],
-            ports[1],
-            issue(PeerRole::Agent).display()
-        ),
-        ports[1],
-        dir,
-    );
-    // Seed the read-only gateways' authority through the normal admin bootstrap.
-    let mut admin = spawn_console(
-        ConsoleAdmin,
-        "startup",
-        ports[32],
-        ports[33],
-        &dauth(ports[0], &issue(PeerRole::Console)),
-        dir,
-    );
+    let ports = reserve_loopback_addrs(30);
     let bad = dir.join("invalid.toml");
     fs::write(&bad, "unrecognized_setting = true").unwrap();
     for (i, (bin, role)) in [
@@ -2004,7 +1966,7 @@ fn msa_gateway_entrypoint_lifecycle() {
             let status = bin.command().arg(verb).arg(&bad).output().unwrap().status;
             assert_eq!(status.code(), Some(1), "{name} {verb}");
         }
-        let [bind, metrics, secondary] = ports[2 + i * 3..5 + i * 3] else {
+        let [bind, metrics, secondary] = ports[i * 3..3 + i * 3] else {
             unreachable!()
         };
         let extra = match bin {
@@ -2022,16 +1984,10 @@ fn msa_gateway_entrypoint_lifecycle() {
         )
         .unwrap();
         let path = path.to_str().unwrap();
-        let env = format!(
-            "GAMJA_AGENT={}\nGAMJA_TLS_DIR={}\nGAMJA_NODE_ID={name}",
-            ports[0],
-            issue(role).display()
-        );
+        let env = format!("{}\nGAMJA_NODE_ID={name}", dauth(agent, &issue(role)));
         run_bin_ok(bin, &["check-config", path], &[]);
         let mut gateway = spawn_svc(bin, name, &["serve", path], &env, metrics, dir);
         run_bin_ok(bin, &["probe", &format!("http://{metrics}/readyz")], &[]);
         gateway.terminate_and_wait();
     }
-    admin.terminate_and_wait();
-    agent.terminate_and_wait();
 }

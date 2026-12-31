@@ -2,7 +2,7 @@
 
 use super::msa_e2e::{
     EdgePeerClient, ProcessGuard, SiblingBin, cauth, http_get_raw, init_single_controller,
-    issue_token_rpc, provision_e2e_sa, reserve_loopback_addrs, run_bin_ok, spawn_svc, wait_until,
+    issue_token_rpc, provision_e2e_sas, reserve_loopback_addrs, run_bin_ok, spawn_svc, wait_until,
 };
 use contracts::controller::PeerRole;
 use serde_json::{Value, json};
@@ -217,7 +217,7 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         let _a2 = spawn_agent(dir.path(), "agent-2", "rack-2", a[4], a[5], &co, &t2, &logs);
         wait_until(15, "2 agents", || (cc.cluster_snapshot().ok()?.agents.len() >= 2).then_some(()));
         let http = EdgePeerClient::enroll(&cc, &co, "edge-data-1");
-        let (ak, sk) = provision_e2e_sa(&http, dir.path(), "tbl", a[10], a[11], &cauth(&co, &tcon, &dir.path().join("pki-con")), &logs, TABLE_SA_POLICY).await;
+        let [(ak, sk)] = provision_e2e_sas(&http, "tbl", (a[10], a[11]), &cauth(&co, &tcon, &dir.path().join("pki-con")), &logs, [TABLE_SA_POLICY]).await;
         let _gw = spawn_gw(dir.path(), a[8], a[9], &co, &tgw, &logs);
         let gw = a[8];
 
@@ -253,11 +253,6 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         assert!(dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u3"},"sk":{"N":"1"}},"ConsistentRead":true}"#).unwrap()).await.get("Item").is_none());
         dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.TransactWriteItems", &serde_json::from_str(r#"{"ClientRequestToken":"tx-1","TransactItems":[{"Put":{"TableName":"orders_tbl","Item":{"pk":{"S":"u3"},"sk":{"N":"1"},"score":{"N":"5"},"cnt":{"N":"1"}}}},{"Update":{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"1"}},"UpdateExpression":"SET cnt = cnt + :i","ExpressionAttributeValues":{":i":{"N":"5"}}}}]}"#).unwrap()).await;
         assert_eq!(dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"1"}},"ConsistentRead":true}"#).unwrap()).await["Item"]["cnt"]["N"], "15");
-        let ttl_dl = Instant::now() + Duration::from_secs(15);
-        while dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"999"}},"ConsistentRead":true}"#).unwrap()).await.get("Item").is_some() {
-            assert!(Instant::now() < ttl_dl, "TTL item not reaped");
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
 
         // 1b. Index dialect contract: CLI vs DynamoDB vs User API defaults, BM25, boundaries, errors, round-trip.
         let cs = cli_tbl("vector create cli_idx_tbl --namespace root --dense d_idx:emb:16 --sparse s_idx:body:bm25:unicode:1500:700 --payload p_idx:tags:tagset --multivec mv_idx:tok:8 --dry-run", &co, &pki)["request"]["spec"].clone();
@@ -345,6 +340,13 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
             (rb, hb) = (rb + t.vector_rabitq4_fastscan_queries_total, hb + t.vector_hot_extent_bytes);
         }
         assert!(rb >= 20 && hb > 0);
+
+        // The TTL worker ran beside the vector checks.
+        let ttl_dl = Instant::now() + Duration::from_secs(15);
+        while dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"999"}},"ConsistentRead":true}"#).unwrap()).await.get("Item").is_some() {
+            assert!(Instant::now() < ttl_dl, "TTL item not reaped");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
 
         // 3. Online SplitPartition under live concurrent traffic with zero lost writes.
         let _a3 = spawn_agent(dir.path(), "agent-3", "rack-3", a[6], a[7], &co, &t3, &logs);
@@ -477,23 +479,21 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
         &logs,
     );
     let direct = |config: String| format!("GAMJA_AGENT={}\n{config}", a[0]);
-    let full = provision_e2e_sa(&edge,dir.path(),"full",a[2],a[3],&direct(tls(PeerRole::Console,"console-full")),&logs,
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["branch:*","dynamodb:*"],"Resource":"*"}]}"#).await;
-    let limited = provision_e2e_sa(&edge,dir.path(),"limited",a[8],a[9],&direct(tls(PeerRole::Console,"console-limited")),&logs,
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"branch:DiffBranch","Resource":"*"}]}"#).await;
-    let restricted = provision_e2e_sa(
+    let [full, limited, restricted] = provision_e2e_sas(
         &edge,
-        dir.path(),
-        "restricted",
-        a[10],
-        a[11],
-        &direct(tls(PeerRole::Console, "console-restricted")),
+        "admin",
+        (a[2], a[3]),
+        &direct(tls(PeerRole::Console, "console-admin")),
         &logs,
-        r#"{"Version":"2012-10-17","Statement":[
-            {"Effect":"Allow","Action":["branch:*","dynamodb:*"],"Resource":"*"},
-            {"Effect":"Deny","Action":"dynamodb:GetItem","Resource":"*",
-             "Condition":{"ForAnyValue:StringEquals":{"dynamodb:LeadingKeys":["one"]}}}
-        ]}"#,
+        [
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["branch:*","dynamodb:*"],"Resource":"*"}]}"#,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"branch:DiffBranch","Resource":"*"}]}"#,
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["branch:*","dynamodb:*"],"Resource":"*"},
+                {"Effect":"Deny","Action":"dynamodb:GetItem","Resource":"*",
+                 "Condition":{"ForAnyValue:StringEquals":{"dynamodb:LeadingKeys":["one"]}}}
+            ]}"#,
+        ],
     )
     .await;
     let _user = spawn_svc(
