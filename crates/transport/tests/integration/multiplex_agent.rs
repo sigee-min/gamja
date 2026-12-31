@@ -61,6 +61,7 @@ fn relay(targets: [std::net::SocketAddr; 2], reply: u64) -> Result<Relay> {
         for (i, mut c) in ln.incoming().flatten().enumerate() {
             ab.fetch_add(1, Ordering::SeqCst);
             let mut b = TcpStream::connect(targets[i % 2]).unwrap();
+            c.set_nodelay(true).and(b.set_nodelay(true)).unwrap();
             let (mut cw, br) = (c.try_clone().unwrap(), b.try_clone().unwrap());
             cb.lock().unwrap().push(c.try_clone().unwrap());
             spawn(move || copy(&mut c, &mut b).and(b.shutdown(Shutdown::Both)));
@@ -1177,8 +1178,8 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
     let latch = Arc::new(Latch(entry, Mutex::new(gate)));
     let cert = TestCerts::new("Latch-CA")?.issue(PeerRole::Agent, "a")?;
     let credits = Credits::new(16, 16 << 20, 1 << 20, [true; 3])?;
-    let mut cfg = ServerConfig::mtls(mtls_addr());
-    (cfg.max_workers, cfg.request_timeout) = (1, Duration::from_secs(1));
+    let (mut cfg, limit) = (ServerConfig::mtls(mtls_addr()), Duration::from_secs(1));
+    (cfg.max_workers, cfg.request_timeout) = (1, limit);
     cfg.node_credits = Some(credits.clone());
     let memory = Credits::new(64, 32 << 20, 1, [true; 3])?;
     let pool = memory.clone();
@@ -1215,7 +1216,7 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
             max_bytes: 4 << 20,
         })
     };
-    let call = |route, wait| match route {
+    let call = |route, addr, wait| match route {
         "fetch" => fetch(addr, wait, 0).map(drop),
         "branch" => direct
             .branch_client(addr, wait)?
@@ -1244,14 +1245,22 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
         }));
     };
     // The permit stays taken while the job runs, after its waiter has gone.
-    let abandoned = |route, wait| {
-        assert!(matches!(call(route, wait), Err(Error::OutcomeUnknown(_))));
+    let refused = |route| {
         until(&idle);
         assert!(matches!(
-            call(route, long),
+            call(route, addr, long),
             Err(Error::ResourceExhausted(_))
         ));
         assert!(held().contains(&1));
+    };
+    let abandoned = |route, wait| {
+        let start = std::time::Instant::now();
+        let (got, after) = (call(route, addr, wait), start.elapsed());
+        refused(route);
+        assert!(matches!(got, Err(Error::OutcomeUnknown(_))));
+        // Not before the earlier of both deadlines, and long before the late one.
+        assert!((wait.min(limit)..long).contains(&after), "{after:?}");
+        got.unwrap_err().to_string()
     };
     let drained = || until(&|| held() == [0; 6] && bytes() == [[0; 6]; 2]);
     let finish = |jobs| {
@@ -1259,21 +1268,29 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
         entered.recv().unwrap();
         drained();
     };
+    // The one deadline of all extension routes; the message tells it from the client's.
+    assert!(abandoned("branch", long).contains("RPC extension handler timed out"));
+    finish(1);
+    let (via, _, conns) = relay([addr; 2], u64::MAX)?;
     let lost = "extension RPC blocking task panicked";
-    for (route, lost, first) in [
-        ("branch", lost, long),
-        ("events", lost, long),
-        ("slab", "internal service", long),
-        ("fetch", "internal service", short), // No server deadline after the body.
+    for (route, lost) in [
+        ("branch", lost),
+        ("events", lost),
+        ("slab", "internal service"),
+        ("fetch", "internal service"),
     ] {
-        // The server times out a long first waiter; a short one leaves on its own.
-        for wait in [first, short] {
-            abandoned(route, wait);
-            finish(1);
-        }
+        // A closed connection drops the waiter while its job runs.
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(call(route, via, long).is_err()));
+            entered.recv().unwrap();
+            drop_all(&conns);
+        });
+        refused(route);
+        release.send(false).unwrap();
+        drained();
         for panics in [false, true] {
             release.send(panics).unwrap();
-            let error = call(route, long).unwrap_err();
+            let error = call(route, addr, long).unwrap_err();
             entered.recv().unwrap();
             let done = matches!(error, Error::NotFound);
             assert!(
@@ -1293,18 +1310,6 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
         abandoned(route, short);
         finish(2);
     }
-    // A closed connection drops the FetchLog waiter while its read runs.
-    let (via, _, conns) = relay([addr; 2], u64::MAX)?;
-    std::thread::scope(|scope| {
-        scope.spawn(|| assert!(fetch(via, long, 0).is_err()));
-        entered.recv().unwrap();
-        drop_all(&conns);
-    });
-    until(&idle);
-    let second = call("fetch", long);
-    assert!(matches!(second, Err(Error::ResourceExhausted(_))));
-    release.send(false).unwrap();
-    drained();
     for (reply, taken, want) in [
         (64 << 10, 0, Err(ErrorKind::OutcomeUnknown)), // Cut in the middle of the reply.
         (u64::MAX, 63 << 19, Err(ErrorKind::ResourceExhausted)),
@@ -1326,10 +1331,10 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
             std::thread::sleep(short);
             release.send(false)
         });
-        server.shutdown()
-    })?;
-    assert_eq!(held(), [0; 6]);
-    Ok(())
+        server.shutdown()?;
+        assert_eq!(held(), [0; 6]);
+        Ok(())
+    })
 }
 
 #[test]

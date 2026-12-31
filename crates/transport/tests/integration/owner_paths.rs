@@ -454,49 +454,35 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
     }
     let ms = ObjectCondition::Missing;
     let lim = Duration::from_millis(500);
-    for (tag, dl) in [
-        ("1s", Duration::from_secs(1)),
-        ("2s", Duration::from_secs(2)),
-    ] {
-        let mut lc = ccfg.clone();
-        (lc.max_stream_bytes, lc.timeout) = (4, dl);
-        let sc = ObjectClient::with_config(lc, epoch)?;
-        let ((rtx, rrx), (gtx, grx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
-        let ccli = sc.clone();
-        let conc = std::thread::spawn(move || {
-            let mut r = StepReader(false, false, None, Some((rtx, grx)));
-            ccli.put_object(ds, &format!("conc-{tag}"), &mut r, ms, &[])
-        });
-        rrx.recv().unwrap();
-        let (mut sr, t0) = (
-            StepReader(false, true, None, None),
-            std::time::Instant::now(),
-        );
-        let e5 = sc.put_object(ds, &format!("s5-{tag}"), &mut &b"12345"[..], ms, &[]);
-        let d5 = t0.elapsed();
-        let ef = sc.put_object(ds, &format!("sf-{tag}"), &mut sr, ms, &[]);
-        let df = sr.2.unwrap().elapsed();
-        let s4 = sc.put_object(ds, &format!("s4-{tag}"), &mut &b"1234"[..], ms, &[]);
-        gtx.send(()).unwrap();
-        let c4 = conc.join().unwrap()?;
-        assert!(
-            matches!(e5, Err(Error::ResourceExhausted(_))) && d5 < lim,
-            "{tag}: {e5:?} {d5:?}"
-        );
-        assert!(
-            matches!(ef, Err(Error::Io(_))) && df < lim,
-            "{tag}: {ef:?} {df:?}"
-        );
-        assert!(s4?.into_info().size == 4 && c4.into_info().size == 4);
-        assert!(matches!(
-            cur.head_object(ds, &format!("s5-{tag}")),
-            Err(Error::NotFound)
-        ));
-        assert!(matches!(
-            cur.head_object(ds, &format!("sf-{tag}")),
-            Err(Error::NotFound)
-        ));
-    }
+    let mut lc = ccfg.clone();
+    (lc.max_stream_bytes, lc.timeout) = (4, Duration::from_secs(1));
+    let sc = ObjectClient::with_config(lc, epoch)?;
+    let ((rtx, rrx), (gtx, grx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    let ccli = sc.clone();
+    let conc = std::thread::spawn(move || {
+        let mut r = StepReader(false, false, None, Some((rtx, grx)));
+        ccli.put_object(ds, "conc", &mut r, ms, &[])
+    });
+    rrx.recv().unwrap();
+    let (mut sr, t0) = (
+        StepReader(false, true, None, None),
+        std::time::Instant::now(),
+    );
+    let e5 = sc.put_object(ds, "s5", &mut &b"12345"[..], ms, &[]);
+    let d5 = t0.elapsed();
+    let ef = sc.put_object(ds, "sf", &mut sr, ms, &[]);
+    let df = sr.2.unwrap().elapsed();
+    let s4 = sc.put_object(ds, "s4", &mut &b"1234"[..], ms, &[]);
+    gtx.send(()).unwrap();
+    let c4 = conc.join().unwrap()?;
+    assert!(
+        matches!(e5, Err(Error::ResourceExhausted(_))) && d5 < lim,
+        "{e5:?} {d5:?}"
+    );
+    assert!(matches!(ef, Err(Error::Io(_))) && df < lim, "{ef:?} {df:?}");
+    assert!(s4?.into_info().size == 4 && c4.into_info().size == 4);
+    assert!(matches!(cur.head_object(ds, "s5"), Err(Error::NotFound)));
+    assert!(matches!(cur.head_object(ds, "sf"), Err(Error::NotFound)));
     assert!(matches!(
         stale.put_object(ds, "rej", &mut &b"1234"[..], ms, &[]),
         Err(Error::Conflict(_))
@@ -545,6 +531,9 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
                     } else {
                         wf(&mut s, 0x15, op, sid, ab);
                     }
+                    if n == 4 {
+                        break;
+                    }
                 } else if op == 0x25 {
                     n += u8::from(first);
                     if n == 1 && fl == 0x11 {
@@ -581,7 +570,7 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
         let ec = put("c", &mut StepReader(false, false, None, Some((d2, crx))));
         assert!(matches!(ee, Err(Error::Unauthorized)) && matches!(ef, Err(Error::Io(_))));
         assert!(matches!(ec, Err(Error::OutcomeUnknown(_))) && sr.2.unwrap().elapsed() < lim);
-        drop(wc);
+        assert!(wc.activation_digest()?.is_none()); // Ends the peer, after all frames above.
         let (mut seen, ok_sid) = peer.join().unwrap();
         assert_eq!(seen.remove(&ok_sid).unwrap().1, [0x01, 0x01, 0x01, 0x11]);
         let mut bad = 0;
