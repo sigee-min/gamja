@@ -2,21 +2,10 @@
 use crate::support::*;
 use contracts::files::{FileKind, FileSetAttributes};
 use nfs::{Config, filesystem::*, wire};
-use nfs_v4::{ArgOp, CompoundArgs, CompoundRes, OpenClaim4, OpenFlag4, OpenOwner4, ResOpData};
-use onc_xdr::{Pack, Unpack};
+use nfs_v4::{ArgOp, CompoundRes, OpenClaim4, OpenFlag4, OpenOwner4, ResOpData};
+use onc_xdr::Unpack;
 use std::{sync::Arc, time::Duration};
 
-fn body(ops: Vec<ArgOp>) -> Vec<u8> {
-    let mut b = Vec::new();
-    CompoundArgs {
-        tag: "read-replay".into(),
-        minorversion: 0,
-        ops,
-    }
-    .pack(&mut b)
-    .unwrap();
-    b
-}
 fn res(bytes: &[u8]) -> CompoundRes {
     CompoundRes::unpack(&mut &bytes[24..]).unwrap().0
 }
@@ -92,7 +81,7 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
         file,
         open,
     } = fixture();
-    let read = body(vec![ArgOp::Putfh(file.clone()), op_read(open, 0, 7)]);
+    let read = packed(vec![ArgOp::Putfh(file.clone()), op_read(open, 0, 7)]);
     assert_eq!(read_data(&c.raw(&read, Some(101))), b"first!!");
     fs.write(inode, 0, b"changed").unwrap();
     drop(c);
@@ -133,7 +122,7 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
     srv.resume().unwrap();
 
     // Duplicate WRITE and mixed OPEN+READ / CLOSE+READ replay exact mutation replies.
-    let wr = body(vec![
+    let wr = packed(vec![
         ArgOp::Putfh(file.clone()),
         op_write(open, 0, 2, b"network"),
     ]);
@@ -149,7 +138,7 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
         offset: 0,
         count: 7,
     };
-    let mixed = body(vec![
+    let mixed = packed(vec![
         ArgOp::Putfh(root),
         ArgOp::Open {
             seqid: 0,
@@ -170,7 +159,7 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
     fs.write(inode, 0, b"changed").unwrap();
     assert!(c.raw(&mixed, Some(202)) == f2 && fs.opens(inode) == opens);
 
-    let cl = body(vec![ArgOp::Putfh(file), op_close(2, open), anon_read]);
+    let cl = packed(vec![ArgOp::Putfh(file), op_close(2, open), anon_read]);
     let f3 = c.raw(&cl, Some(203));
     assert_eq!(read_data(&f3), b"changed");
     let opens = fs.opens(inode);

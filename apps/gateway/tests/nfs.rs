@@ -71,6 +71,16 @@ fn sb(id: nfs_v4::Stateid4) -> [u8; 16] {
     b.try_into().unwrap()
 }
 
+fn create_how() -> OpenFlag4 {
+    let mut empty = nfs::wire::Encoder::default();
+    empty.bitmap(0);
+    empty.opaque(&[]);
+    OpenFlag4::Create {
+        mode: CreateMode4::Unchecked,
+        attrs: empty.bytes,
+    }
+}
+
 struct Rpc(TcpStream, u32);
 impl Rpc {
     fn connect(addr: SocketAddr) -> Self {
@@ -88,15 +98,15 @@ impl Rpc {
         }
         .pack(&mut body)
         .unwrap();
-        let mut call = Vec::new();
+        // One write per request: a second small write would wait for the delayed ACK of the first.
+        let mut call = vec![0; 4];
         let host = u32::from_be_bytes(*b"test");
         for w in [self.1, 0, 2, 100003, 4, 1, 1, 24, 0, 4, host, 0, 0, 0, 0, 0] {
             call.extend_from_slice(&w.to_be_bytes());
         }
         call.extend_from_slice(&body);
-        self.0
-            .write_all(&(0x8000_0000u32 | call.len() as u32).to_be_bytes())
-            .unwrap();
+        let marker = 0x8000_0000 | (call.len() - 4) as u32;
+        call[..4].copy_from_slice(&marker.to_be_bytes());
         self.0.write_all(&call).unwrap();
         let mut hdr = [0u8; 4];
         self.0.read_exact(&mut hdr).unwrap();
@@ -298,14 +308,13 @@ fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> R
 
     let mut rpc = Rpc::connect(gw.nfs_addr());
     let cid = rpc.handshake(b"gw-nfs-test-client");
-    let mut empty = nfs::wire::Encoder::default();
-    empty.bitmap(0);
-    empty.opaque(&[]);
-    let how = OpenFlag4::Create {
-        mode: CreateMode4::Unchecked,
-        attrs: empty.bytes,
-    };
-    let (fh, st) = rpc.open_ok(vec![ArgOp::Putrootfh], cid, b"o1", "hello.txt", how);
+    let (fh, st) = rpc.open_ok(
+        vec![ArgOp::Putrootfh],
+        cid,
+        b"o1",
+        "hello.txt",
+        create_how(),
+    );
     let rw = rpc.call(vec![
         ArgOp::Putfh(fh),
         ArgOp::Write {
@@ -744,13 +753,6 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
 
     let mut rpc = Rpc::connect(gw.nfs_addr());
     let cid = rpc.handshake(b"gw-nfs-standard-quarantine");
-    let mut empty = nfs::wire::Encoder::default();
-    empty.bitmap(0);
-    empty.opaque(&[]);
-    let create_how = || OpenFlag4::Create {
-        mode: CreateMode4::Unchecked,
-        attrs: empty.bytes.clone(),
-    };
 
     // Open a file on the standard catalog share (/team-share/notes.txt) and on root export (/root.txt).
     let (share_fh, share_st) = rpc.open_ok(
@@ -973,13 +975,6 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
 
     let mut rpc = Rpc::connect(gw.nfs_addr());
     let cid = rpc.handshake(b"gw-nfs-startup-fail-closed");
-    let mut empty = nfs::wire::Encoder::default();
-    empty.bitmap(0);
-    empty.opaque(&[]);
-    let create_how = || OpenFlag4::Create {
-        mode: CreateMode4::Unchecked,
-        attrs: empty.bytes.clone(),
-    };
 
     // 1. Before any sync succeeds, BOTH writes and reads MUST fail closed with NFS4ERR_PERM.
     let write_attempt = rpc.call(vec![

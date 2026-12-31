@@ -271,15 +271,7 @@ impl Client {
         self.call(vec![ArgOp::Putfh(fh.to_vec()), op])
     }
     pub fn call(&mut self, ops: Vec<ArgOp>) -> CompoundRes {
-        let mut body = Vec::new();
-        CompoundArgs {
-            tag: "independent-client".into(),
-            minorversion: 0,
-            ops,
-        }
-        .pack(&mut body)
-        .unwrap();
-        let bytes = self.raw(&body, None);
+        let bytes = self.raw(&packed(ops), None);
         let mut input = &bytes[24..];
         let (res, _) = CompoundRes::unpack(&mut input).unwrap();
         if res.status == wire::DENIED {
@@ -302,7 +294,16 @@ impl Client {
         assert!(input.is_empty(), "trailing XDR bytes");
         res
     }
+    /// One write per request: a second small write would wait for the delayed ACK of the first.
     pub fn raw(&mut self, body: &[u8], fixed_xid: Option<u32>) -> Vec<u8> {
+        let message = self.message(body, fixed_xid);
+        let marker = message.len() as u32 | 0x8000_0000;
+        self.socket
+            .write_all(&[&marker.to_be_bytes()[..], &message].concat())
+            .unwrap();
+        self.reply()
+    }
+    pub fn message(&mut self, body: &[u8], fixed_xid: Option<u32>) -> Vec<u8> {
         let xid = fixed_xid.unwrap_or(self.xid);
         self.xid += 1;
         let mut auth = Encoder::default();
@@ -319,17 +320,9 @@ impl Client {
         call.u32(0);
         call.opaque(&[]);
         call.fixed(body);
-        let split = call.bytes.len() / 2;
-        for (hdr, part) in [
-            (split as u32, &call.bytes[..split]),
-            (
-                (call.bytes.len() - split) as u32 | 0x80000000,
-                &call.bytes[split..],
-            ),
-        ] {
-            self.socket.write_all(&hdr.to_be_bytes()).unwrap();
-            self.socket.write_all(part).unwrap();
-        }
+        call.bytes
+    }
+    pub fn reply(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         loop {
             let mut hdr = [0u8; 4];
@@ -377,6 +370,17 @@ impl Client {
     }
 }
 
+pub fn packed(ops: Vec<ArgOp>) -> Vec<u8> {
+    let mut body = Vec::new();
+    CompoundArgs {
+        tag: "independent-client".into(),
+        minorversion: 0,
+        ops,
+    }
+    .pack(&mut body)
+    .unwrap();
+    body
+}
 pub fn start_srv<F: FileSystem + 'static>(fs: Arc<F>, cfg: Config) -> RunningServer {
     Server::bind("127.0.0.1:0", fs, cfg)
         .unwrap()
