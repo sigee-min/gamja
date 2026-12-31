@@ -1,5 +1,6 @@
 # Rust / Cargo / Nextest / Profiling & Coverage
 /target/
+/target-*/
 **/*.rs.bk
 *.profraw
 *.profdata
@@ -93,3 +94,10 @@ Desktop.ini
 *.orig
 .idea/
 .vscode/
+
+# Local captures and scratch space at the root
+/captures/
+/tmp/
+/scratch/
+/.scratch/
+/.metadata_never_index

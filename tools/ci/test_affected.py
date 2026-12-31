@@ -702,12 +702,12 @@ class PlanGoldenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp, "list.json")
             with self.assertRaises(FileNotFoundError):
-                execution.count_listed_tests(path)
+                execution.listed_test_ids(path)
             path.write_text("{}", encoding="utf-8")
             with self.assertRaises(KeyError):
-                execution.count_listed_tests(path)
+                execution.listed_test_ids(path)
             path.write_text('{"rust-suites": {}}', encoding="utf-8")
-            self.assertEqual(execution.count_listed_tests(path), 0)
+            self.assertEqual(execution.listed_test_ids(path), set())
 
     def test_stale_scope(self):
         with patch.dict(os.environ, CI_BASE_SHA="a", CI_HEAD_SHA="b", GITHUB_SHA="c"):

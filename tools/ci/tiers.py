@@ -48,18 +48,17 @@ def validate_inventory(discovered, selected, *, scheduled=False):
     expected = set()
     heavy = modules("heavy")
     manual = modules("manual")
-    for binary, module in heavy | manual:
+    for binary, module in heavy:
         suite = discovered["rust-suites"].get(binary)
         if not suite or suite["status"] != "listed":
-            if scheduled and (binary, module) in heavy:
+            if scheduled:
                 raise ValueError(f"missing heavy binary {binary}")
             continue
-        if (binary, module) in heavy:
-            members = [case for name, case in suite["testcases"].items() if name.startswith(module + "::")]
-            if not any(c["ignored"] for c in members):
-                raise ValueError(f"missing heavy module {binary} {module}")
-            if module.split("::")[-1] == "scale" and not any(not c["ignored"] for c in members):
-                raise ValueError(f"missing witness in {binary} {module}")
+        members = [case for name, case in suite["testcases"].items() if name.startswith(module + "::")]
+        if not any(c["ignored"] for c in members):
+            raise ValueError(f"missing heavy module {binary} {module}")
+        if module.split("::")[-1] == "scale" and not any(not c["ignored"] for c in members):
+            raise ValueError(f"missing witness in {binary} {module}")
     for key, case in cases(discovered):
         binary, name = key.split(" ", 1)
         if case["ignored"]:
