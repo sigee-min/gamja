@@ -588,12 +588,13 @@ async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
     let budget_bytes = 3 * gamja_gateway::kvstore::PREAUTH_MIN_CONN_CHARGE;
     let stack = LiveKvStoreStack::start_with(|cfg| {
         cfg.preauth_memory_budget_bytes = budget_bytes;
-        cfg.handshake_timeout_seconds = 3;
+        cfg.handshake_timeout_seconds = 2;
     })
     .await;
     let tok = tenant_token(&stack, "tenant-preauth").await;
     let budget = Arc::clone(stack.pod_a.preauth_budget());
     assert_eq!(budget.used(), 0);
+    let opened = std::time::Instant::now();
     let (mut c1, mut c2, mut c3) = (
         stack.connect_pod_a_tls().await,
         stack.connect_pod_a_tls().await,
@@ -626,7 +627,7 @@ async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
         gamja_gateway::kvstore::PREAUTH_MIN_CONN_CHARGE
     );
     assert_eq!(c1.cmd(&["SET", "after-auth", "1"]).await, RespValue::ok());
-    let mut closed = false;
+    let mut closed = None;
     for _ in 0..40 {
         c2.write_cmd(&["PING"]).await;
         if c2
@@ -634,12 +635,13 @@ async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
             .await
             .is_none()
         {
-            closed = true;
+            closed = Some(opened.elapsed());
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(closed, "pre-auth session must close at auth deadline");
+    let closed = closed.expect("pre-auth session must close at auth deadline");
+    assert!(closed >= Duration::from_millis(1_500), "closed too early");
     crate::stack_support::wait_until(
         Duration::from_secs(10),
         Duration::from_millis(20),

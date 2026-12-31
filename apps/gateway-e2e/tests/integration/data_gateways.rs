@@ -5,7 +5,7 @@ use crate::cluster::{self, LeafIssuer, k4_cluster_agent_cfg};
 use crate::common::auth_helpers::mint_sts_creds_in_ns;
 use crate::stack_support::{
     FixtureClock as FixtureTime, StackRegistryServer, bootstrap_agent_authority,
-    configure_direct_gateway, lower_root_graph,
+    configure_direct_gateway, lower_root_graph, stop_all,
 };
 use gamja_agent::test_support::replicated_pair;
 use replicated_pair::{K4ReplicatedAgentPair, k4_storage};
@@ -645,9 +645,12 @@ async fn exercise(restart: Option<(&std::path::Path, bool)>, standalone: bool) -
             }
         }
         edge.stop().await;
-        s3.shutdown().await?;
-        table.shutdown().await?;
-        sqs.shutdown().await?;
+        stop_all(vec![vec![
+            Box::pin(s3.shutdown()),
+            Box::pin(table.shutdown()),
+            Box::pin(sqs.shutdown()),
+        ]])
+        .await?;
         tokio::task::spawn_blocking(move || -> model::Result<()> {
             if let Some(pair) = pair {
                 pair.primary().retire_pending_datasets(256)?;

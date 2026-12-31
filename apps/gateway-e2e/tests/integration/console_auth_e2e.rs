@@ -258,9 +258,7 @@ async fn console_auth_workload_oidc_hot_reload_and_restart_persistence() -> Resu
     assert!(!saved_json.contains("oidc-boot-secret-7777") && !saved_json.contains(&rotated.token));
     assert_active_secrets(&auth2, Some("oidc-boot-secret-7777"), Some(&rotated.token));
 
-    admin2.shutdown().await?;
-    cluster.shutdown().await;
-    Ok(())
+    cluster.shutdown(vec![Box::pin(admin2.shutdown())]).await
 }
 
 async fn assert_primary_lost_reply_recovery(
@@ -453,8 +451,7 @@ async fn assert_primary_lost_reply_recovery(
 
     restarted.shutdown().await?;
     restart_proxy.shutdown()?;
-    cluster.shutdown().await;
-    Ok(())
+    cluster.shutdown(vec![]).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

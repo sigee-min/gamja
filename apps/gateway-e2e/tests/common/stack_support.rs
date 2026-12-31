@@ -74,6 +74,32 @@ impl Drop for StopTask {
     }
 }
 
+pub type Stop = std::pin::Pin<Box<dyn Future<Output = model::Result<()>> + Send>>;
+
+pub fn blocking_stop(stop: impl FnOnce() -> model::Result<()> + Send + 'static) -> Stop {
+    Box::pin(async {
+        tokio::task::spawn_blocking(stop)
+            .await
+            .expect("stop panicked")
+    })
+}
+
+/// Stop the stages in order and the services of one stage side by side. All of them finish and
+/// every error is reported.
+pub async fn stop_all(stages: Vec<Vec<Stop>>) -> model::Result<()> {
+    let mut errors = Vec::new();
+    for stage in stages {
+        let stops: tokio::task::JoinSet<_> = stage.into_iter().collect();
+        errors.extend(stops.join_all().await.into_iter().filter_map(Result::err));
+    }
+    if errors.is_empty() {
+        return Ok(());
+    }
+    Err(model::Error::backend_message(format!(
+        "stop failed: {errors:?}"
+    )))
+}
+
 /// Poll `cond` every `interval` until it returns `true` or `timeout` elapses.
 pub async fn wait_until(
     timeout: Duration,
