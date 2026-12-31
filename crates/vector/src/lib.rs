@@ -17,6 +17,7 @@ pub mod rabitq4;
 pub mod simd;
 pub mod sparse;
 pub mod spfresh;
+mod topk;
 
 pub use contracts::table::{DistanceMetric, QuantizationKind as QuantizerKind};
 pub use fastscan::{AlignedBlock32, FastScanBlock32, QueryLut4};

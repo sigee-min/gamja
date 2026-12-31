@@ -3,11 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::{cmp::Reverse, convert::Infallible};
+use std::convert::Infallible;
 
 use super::{
     super::bm25::{BOUND_EPSILON, PostingBlock, PostingList, bm25_idf, bm25_tf},
-    CursorState, ScoredDoc, SparseScoreMode, WandSearchScratch,
+    CursorState, SparseScoreMode, WandSearchScratch,
 };
 use crate::Result;
 
@@ -282,10 +282,7 @@ fn run_wand_ranked<K: Ord, E>(
     mut rank_key: impl FnMut(u64) -> std::result::Result<K, E>,
     scratch: &mut WandSearchScratch<K>,
 ) -> std::result::Result<Vec<(K, f32)>, E> {
-    scratch.heap.clear();
-    if scratch.heap.capacity() < top_k {
-        scratch.heap.reserve(top_k);
-    }
+    scratch.top.begin(top_k);
     let cursors = &mut scratch.cursors;
 
     loop {
@@ -295,18 +292,12 @@ fn run_wand_ranked<K: Ord, E>(
         }
         cursors.sort_unstable_by_key(|c| (c.doc_id, c.list_idx));
 
-        let heap_full = scratch.heap.len() >= top_k;
-        let threshold = if heap_full {
-            scratch.heap.peek().map_or(0.0, |r| r.0.score)
-        } else {
-            0.0
-        };
-
+        let threshold = scratch.top.worst_score();
         let mut ub_sum = 0.0f32;
         let mut pivot_idx = None;
         for (idx, cur) in cursors.iter().enumerate() {
             ub_sum += cur.term_max_ub;
-            if !heap_full || ub_sum * BOUND_EPSILON >= threshold {
+            if threshold.is_none_or(|worst| ub_sum * BOUND_EPSILON >= worst) {
                 pivot_idx = Some(idx);
                 break;
             }
@@ -319,7 +310,7 @@ fn run_wand_ranked<K: Ord, E>(
             p += 1;
         }
 
-        if heap_full {
+        if let Some(threshold) = threshold {
             let mut block_sum = 0.0f32;
             let mut min_block_end = u64::MAX;
             for cur in &cursors[..=p] {
@@ -352,31 +343,12 @@ fn run_wand_ranked<K: Ord, E>(
             for cur in &cursors[..=p] {
                 doc_score += cur.current_score(lists, mode);
             }
-            if !heap_full || !doc_score.total_cmp(&threshold).is_lt() {
-                let cand = ScoredDoc {
-                    score: doc_score,
-                    key: rank_key(pivot_doc)?,
-                };
-                if !heap_full {
-                    scratch.heap.push(Reverse(cand));
-                } else if let Some(mut worst) = scratch.heap.peek_mut()
-                    && cand > worst.0
-                {
-                    *worst = Reverse(cand);
-                }
-            }
+            scratch.top.offer(doc_score, || rank_key(pivot_doc))?;
         }
         for cur in &mut cursors[..=p] {
             cur.advance_next(lists);
         }
     }
 
-    scratch.scored_buf.clear();
-    scratch.scored_buf.extend(scratch.heap.drain().map(|r| r.0));
-    scratch.scored_buf.sort_by(|a, b| b.cmp(a));
-    Ok(scratch
-        .scored_buf
-        .drain(..)
-        .map(|s| (s.key, s.score))
-        .collect())
+    Ok(scratch.top.drain_ranked())
 }

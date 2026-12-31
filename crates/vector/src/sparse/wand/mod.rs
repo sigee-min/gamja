@@ -5,13 +5,8 @@
 pub mod doc_lens;
 pub mod search;
 
-use std::{
-    cmp::{Ordering, Reverse},
-    collections::BinaryHeap,
-};
-
 use super::bm25::Bm25Params;
-use crate::{Error, Result};
+use crate::{Error, Result, topk::TopK};
 
 pub use doc_lens::DocLenTable;
 pub use search::{wand_search_lists_with_df_and_scratch, wand_search_lists_with_scratch};
@@ -30,34 +25,6 @@ pub enum SparseScoreMode<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct ScoredDoc<K> {
-    pub(super) score: f32,
-    pub(super) key: K,
-}
-
-impl<K: Ord> PartialEq for ScoredDoc<K> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl<K: Ord> Eq for ScoredDoc<K> {}
-
-impl<K: Ord> Ord for ScoredDoc<K> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.score
-            .total_cmp(&other.score)
-            .then_with(|| other.key.cmp(&self.key))
-    }
-}
-
-impl<K: Ord> PartialOrd for ScoredDoc<K> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
 pub(super) struct CursorState {
     pub(super) list_idx: usize,
     pub(super) block_idx: usize,
@@ -72,16 +39,14 @@ pub(super) struct CursorState {
 #[derive(Debug)]
 pub struct WandSearchScratch<K: Ord = u64> {
     pub(super) cursors: Vec<CursorState>,
-    pub(super) heap: BinaryHeap<Reverse<ScoredDoc<K>>>,
-    pub(super) scored_buf: Vec<ScoredDoc<K>>,
+    pub(super) top: TopK<K>,
 }
 
 impl<K: Ord> Default for WandSearchScratch<K> {
     fn default() -> Self {
         Self {
             cursors: Vec::new(),
-            heap: BinaryHeap::new(),
-            scored_buf: Vec::new(),
+            top: TopK::default(),
         }
     }
 }
