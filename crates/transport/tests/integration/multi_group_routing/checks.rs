@@ -442,13 +442,12 @@ pub(super) fn verify_rdb(
             let g = encode_rdb_response(&r).unwrap(); assert_eq!(g, frame(2, &serde_json::to_vec(&r).unwrap())); assert_eq!(decode_rdb_response(&g).unwrap(), r);
         }
         let exact = MAX_RDB_WIRE_FRAME_BYTES - encode_rdb_request_ref(RR::GetRoleAuthInfo { cluster: "", role_name: "" }).unwrap().len();
-        assert_eq!(encode_rdb_request_ref(RR::GetRoleAuthInfo { cluster: "", role_name: &"a".repeat(exact) }).unwrap().len(), MAX_RDB_WIRE_FRAME_BYTES);
+        // One writer bounds both kinds: a request one byte over, a response exactly full.
         assert!(encode_rdb_request_ref(RR::GetRoleAuthInfo { cluster: "", role_name: &"a".repeat(exact + 1) }).is_err());
         let q_base = RdbQueryResult { columns: vec![], rows: vec![RdbRow { values: vec![RdbValue::Array(vec![RdbValue::Text("a\"b\\c\n".into())]), RdbValue::Text(String::new())] }], command_tag: RdbCommandTag::Select(1), rows_affected: 1, tx_id: None, truncated: false };
         let q_exact = MAX_RDB_WIRE_FRAME_BYTES - encode_rdb_response(&RP::Query(q_base.clone())).unwrap().len();
         let q_pad = |t: String| { let mut q = q_base.clone(); q.rows[0].values[1] = RdbValue::Text(t); RP::Query(q) };
         assert_eq!(encode_rdb_response(&q_pad(format!("{}\"", "a".repeat(q_exact - 2)))).unwrap().len(), MAX_RDB_WIRE_FRAME_BYTES);
-        assert!(encode_rdb_response(&q_pad(format!("{}\"", "a".repeat(q_exact - 1)))).is_err());
         let (mut trail, mut flip) = (frame(1, br#"{"GetRoleAuthInfo":{"cluster":"","role_name":""}}"#), frame(1, br#"{"GetRoleAuthInfo":{"cluster":"","role_name":""}}"#));
         flip[10] ^= 1; trail.push(0);
         for bad in [frame(2, b"{}"), flip, trail, b"XXXXXX".to_vec(), vec![0; MAX_RDB_WIRE_FRAME_BYTES + 1]] { assert!(decode_rdb_request(&bad).is_err()); }

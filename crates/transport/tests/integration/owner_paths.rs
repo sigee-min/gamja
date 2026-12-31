@@ -545,6 +545,9 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
                     } else {
                         wf(&mut s, 0x15, op, sid, ab);
                     }
+                    if n == 4 {
+                        break;
+                    }
                 } else if op == 0x25 {
                     n += u8::from(first);
                     if n == 1 && fl == 0x11 {
@@ -581,7 +584,7 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
         let ec = put("c", &mut StepReader(false, false, None, Some((d2, crx))));
         assert!(matches!(ee, Err(Error::Unauthorized)) && matches!(ef, Err(Error::Io(_))));
         assert!(matches!(ec, Err(Error::OutcomeUnknown(_))) && sr.2.unwrap().elapsed() < lim);
-        drop(wc);
+        assert!(wc.activation_digest()?.is_none()); // Ends the peer, after all frames above.
         let (mut seen, ok_sid) = peer.join().unwrap();
         assert_eq!(seen.remove(&ok_sid).unwrap().1, [0x01, 0x01, 0x01, 0x11]);
         let mut bad = 0;
