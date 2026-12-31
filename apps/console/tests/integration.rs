@@ -1144,82 +1144,138 @@ async fn status_at(
 }
 
 #[tokio::test]
-async fn user_binary_404s_admin_surface_and_admin_binary_404s_user_portal() -> Result<()> {
+async fn direct_consoles_bind_their_routes_and_404_the_other_surface() -> Result<()> {
+    use transport::http_client::{HttpRequest, Method};
     let pw = "pw-isolation-123";
     let h = DirectHarness::start(pw, None, None, None).await?;
-    let admin = Session::login_local(&h.origin, pw).await;
+    let adm = Session::login_local(&h.origin, pw).await;
     let (user_addr, admin_addr) = (h.node.user.http_addr(), h.node.admin.http_addr());
+    let snapshot = adm.get_j("/console/api/cluster/snapshot").await;
+    let none = serde_json::json!({"15m": [], "1h": [], "6h": []});
+    assert_eq!(snapshot["read_write_series"], none);
+    adm.run_cases(
+        r#"
+GET /console/api/admin/shield/policy | 404
+GET /console/api/admin/shield/status | 503
+HEAD /console/api/ops/doctor | 404
+POST /console/api/hooks/delete | 404
+POST /console/api/hooks//delete | 404
+POST /console/api/admin/ops/preview | 400 | not-json
+GET /console/api/admin/branches | 400
+GET /console/api/admin/autorag/dlq | 400
+GET /console/api/admin/autorag/p1/dlq | 400
+GET /console/api/ops/telemetry | 503
+GET /console/api/ops/telemetry?window=5m | 503
+GET /console/api/ops/telemetry?window=1d | 400
+GET /console/api/ops/telemetry?window= | 400
+GET /console/api/snapshot | 200 | - | {}
+GET /console/api/admin/unknown | 404
+GET /auth/v1/authz/roles | 200 | - | {}
+"#,
+    )
+    .await;
+    let anon = Session::anon();
+    for p in [
+        "/console/api/admin/shield/policy",
+        "/console/api/admin/autorag/dlq",
+        "/console/api/admin/branches",
+        "/console/api/admin/branches?kind=bucket&target=%20",
+        "/console/api/ops/telemetry?window=1d",
+        "/console/api/events/outbox?since_seq=bad&limit=bad",
+        "/console/api/events/stream?once=typo",
+    ] {
+        let r = anon
+            .send(HttpRequest::get(format!("{}{p}", h.origin)))
+            .await
+            .unwrap();
+        assert_eq!(r.status.as_u16(), 401, "anon GET {p}");
+    }
+    adm.run_cases(
+        "GET /console/api/user/unknown | 404
+HEAD /console/api/user/stack-branches | 404
+HEAD /console/api/user/endpoints | 404
+GET /console/api/user/objects/copy | 404
+GET /console/api/user/objects/summary | 400
+GET /console/api/user/kv/containers | 404
+POST /console/api/user/kv/containers/extra | 404
+GET /console/api/user/autorag/bucket/get | 400
+DELETE /console/api/user/autorag/bucket/get | 404
+GET /console/api/user/rdb | 404
+POST /console/api/user/rdb/unknown | 404
+POST /console/api/user/tables/orders/items/delete | 400 | not-json
+GET /console/api/user/endpoints | 200 | - | {}
+GET /console/api/user/catalog | 200 | - | {}",
+    )
+    .await;
+    for l in "GET /console/api/user/rdb 401\nGET /console/api/user/rdb/config 401\nPOST /console/api/user/rdb/unknown 401\nPOST /console/api/user/kv/containers 401\nGET /console/api/user/tables 401\nGET /console/api/user/volumes 401\nGET /console/api/user/webhooks 401\nGET /console/api/user/autorag/dlq 401\nGET /console/api/user/events/stream 401\nGET /console/api/user/objects/summary?bucket=b1 401\nGET /console/api/snapshot 404\nGET /auth/v1/authz/roles 404".lines() {
+        let mut s = l.split(' ');
+        let (m, p, exp) = (s.next().unwrap(), s.next().unwrap(), s.next().unwrap().parse::<u16>().unwrap());
+        let mut r = HttpRequest::new(m.parse().unwrap(), format!("https://{user_addr}{p}"));
+        if m == "POST" { r = r.header("origin", &h.origin).unwrap(); }
+        assert_eq!(anon.send(r).await.unwrap().status.as_u16(), exp, "{m} {p}");
+    }
+    let bad_put = HttpRequest::post(route_url(&h.origin, "/console/api/user/tables/o/items/put"))
+        .header("origin", &h.origin)
+        .unwrap()
+        .header("cookie", &adm.cookie)
+        .unwrap()
+        .header("x-csrf-token", &adm.csrf)
+        .unwrap()
+        .header("x-gamja-as-of", "123")
+        .unwrap()
+        .json(&serde_json::json!({}))
+        .unwrap();
+    let bad_get = HttpRequest::get(route_url(&h.origin, "/console/api/user/tables"))
+        .header("cookie", &adm.cookie)
+        .unwrap()
+        .header("x-gamja-as-of", "123")
+        .unwrap();
+    for r in [bad_put, bad_get] {
+        assert_eq!(adm.client.send(r).await.unwrap().status.as_u16(), 400);
+    }
 
-    for path in USER_BLOCKED {
-        for method in [
-            transport::http_client::Method::GET,
-            transport::http_client::Method::POST,
-        ] {
-            assert_eq!(
-                status_at(&admin, user_addr, method.clone(), path).await,
-                404,
-                "gamja-console-user must fail closed with 404 on {method} {path}"
-            );
+    for (addr, blocked) in [(user_addr, USER_BLOCKED), (admin_addr, ADMIN_BLOCKED)] {
+        for path in blocked {
+            for method in [Method::GET, Method::POST] {
+                assert_eq!(
+                    status_at(&adm, addr, method.clone(), path).await,
+                    404,
+                    "{addr} must fail closed with 404 on {method} {path}"
+                );
+            }
         }
     }
-    for path in ADMIN_BLOCKED {
-        for method in [
-            transport::http_client::Method::GET,
-            transport::http_client::Method::POST,
-        ] {
-            assert_eq!(
-                status_at(&admin, admin_addr, method.clone(), path).await,
-                404,
-                "gamja-console-admin must fail closed with 404 on {method} {path}"
-            );
-        }
-    }
 
-    // Each binary still serves its own surface and the shared session routes.
-    assert_eq!(
-        status_at(
-            &admin,
-            user_addr,
-            transport::http_client::Method::GET,
-            "/console/api/user/endpoints"
-        )
-        .await,
-        200
-    );
+    // Both binaries serve the shared session routes.
     for addr in [user_addr, admin_addr] {
         assert_eq!(
-            status_at(
-                &admin,
-                addr,
-                transport::http_client::Method::GET,
-                "/auth/session"
-            )
-            .await,
+            status_at(&adm, addr, Method::GET, "/auth/session").await,
             200
         );
         assert_ne!(
-            status_at(
-                &admin,
-                addr,
-                transport::http_client::Method::POST,
-                "/auth/v1/authz/capabilities"
-            )
-            .await,
+            status_at(&adm, addr, Method::POST, "/auth/v1/authz/capabilities").await,
             404
         );
     }
-    for path in ["/auth/v1/authz/roles", "/console/api/admin/branches"] {
-        assert_ne!(
-            status_at(
-                &admin,
-                admin_addr,
-                transport::http_client::Method::GET,
-                path
-            )
-            .await,
-            404,
-            "gamja-console-admin must serve {path}"
-        );
+    let ops = "/console/api/admin/ops";
+    let op = r#"{"op":{"action":"seal_segment","target_node_id":"direct-agent-1","dry_run":true}"#;
+    let preview = adm
+        .post_j(&format!("{ops}/preview"), &format!("{op}}}"))
+        .await;
+    assert_eq!(preview["impact"], serde_json::json!({"dry_run": true}));
+    let token = &preview["confirmation_token"];
+    let run = format!(r#"{op},"confirmation_token":{token},"confirm_target":"direct-agent-1"}}"#);
+    for (from, to, previewed, ran) in [
+        ("true", "false", 200, 401),
+        ("direct-agent-1", "node-9", 200, 401),
+        ("true", r#"true,"segment":null"#, 400, 400),
+        ("true", r#"true,"scheme":null"#, 400, 400),
+    ] {
+        let (op, run) = (op.replace(from, to), run.replace(from, to));
+        let preview = format!("POST {ops}/preview | {previewed} | {op}}}");
+        adm.run_cases(&format!("{preview}\nPOST {ops} | {ran} | {run}"))
+            .await;
     }
+    assert_eq!(adm.post_j(ops, &run).await["detail"], "feature not active");
     h.shutdown().await
 }
