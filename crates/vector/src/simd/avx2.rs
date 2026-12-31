@@ -234,195 +234,75 @@ pub(super) unsafe fn hamming_binary_avx2(a: &[u8], b: &[u8]) -> u32 {
     total
 }
 
+/// Accumulates one LUT set over `B` block slices, loading each LUT once for all slices.
+// SAFETY: Requires `avx2`, equally long `blocks` and `luts.len() == 2 * blocks[b].len()`.
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn fastscan32_lut_blocks_avx2(
-    packed_blocks: &[AlignedBlock32],
+pub(super) unsafe fn fastscan_lut_blocks<const B: usize>(
+    blocks: [&[AlignedBlock32]; B],
     luts: &[[u8; 16]],
-    out_u32: &mut [u32; 32],
+    out: &mut [[u32; 32]; B],
 ) {
-    assert_eq!(luts.len() % 2, 0, "fastscan32 luts len must be even");
-    let num_pairs = luts.len() / 2;
-    assert_eq!(
-        packed_blocks.len(),
-        num_pairs,
-        "fastscan32 packed_blocks length mismatch"
-    );
-    let code_ptr = packed_blocks.as_ptr().cast::<u8>();
-    debug_assert_eq!(code_ptr.align_offset(32), 0);
+    let num_pairs = blocks[0].len();
+    debug_assert!(blocks.iter().all(|block| block.len() == num_pairs));
+    debug_assert_eq!(luts.len(), 2 * num_pairs);
     let mask_0f = _mm256_set1_epi8(0x0F);
     let zero = _mm256_setzero_si256();
-    let mut acc32 = [_mm256_setzero_si256(); 4];
+    let mut acc32 = [[zero; 4]; B];
 
     let mut pair_idx = 0usize;
     while pair_idx < num_pairs {
+        // 128 pairs = 256 additions of `u8` (max 65280 <= 65535) per `u16` lane.
         let chunk_end = (pair_idx + 128).min(num_pairs);
-        let mut acc_lo16 = _mm256_setzero_si256();
-        let mut acc_hi16 = _mm256_setzero_si256();
+        let mut acc16 = [[zero; 2]; B];
 
         while pair_idx < chunk_end {
-            // SAFETY: `AlignedBlock32` is 32-byte aligned and 32 bytes in size, `pair_idx < num_pairs`,
-            // and `luts[2 * pair_idx]` / `luts[2 * pair_idx + 1]` are 16-byte arrays within bounds.
-            let (codes, lut128_lo, lut128_hi) = unsafe {
+            // SAFETY: `2 * pair_idx + 1 < 2 * num_pairs == luts.len()` and a LUT has 16 bytes.
+            let (lut_lo, lut_hi) = unsafe {
+                let lut_ptr = luts.get_unchecked(2 * pair_idx..2 * pair_idx + 2).as_ptr();
                 (
-                    _mm256_load_si256(code_ptr.add(pair_idx * 32).cast::<__m256i>()),
-                    _mm_loadu_si128(luts.get_unchecked(2 * pair_idx).as_ptr().cast::<__m128i>()),
-                    _mm_loadu_si128(
-                        luts.get_unchecked(2 * pair_idx + 1)
-                            .as_ptr()
-                            .cast::<__m128i>(),
-                    ),
+                    _mm_loadu_si128(lut_ptr.cast::<__m128i>()),
+                    _mm_loadu_si128(lut_ptr.add(1).cast::<__m128i>()),
                 )
             };
-            let lut256_lo = _mm256_set_m128i(lut128_lo, lut128_lo);
-            let lut256_hi = _mm256_set_m128i(lut128_hi, lut128_hi);
-            fastscan_step_u16_avx2(
-                lut256_lo,
-                lut256_hi,
-                codes,
-                mask_0f,
-                zero,
-                &mut acc_lo16,
-                &mut acc_hi16,
-            );
+            let lut_lo = _mm256_set_m128i(lut_lo, lut_lo);
+            let lut_hi = _mm256_set_m128i(lut_hi, lut_hi);
+            for b in 0..B {
+                // SAFETY: `pair_idx < num_pairs == blocks[b].len()` and `AlignedBlock32` is
+                // 32 bytes long and 32-byte aligned.
+                let codes = unsafe {
+                    let block = blocks[b].get_unchecked(pair_idx);
+                    _mm256_load_si256(std::ptr::from_ref(block).cast::<__m256i>())
+                };
+                let lo = _mm256_and_si256(codes, mask_0f);
+                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(codes), mask_0f);
+                let acc = &mut acc16[b];
+                for sums in [
+                    _mm256_shuffle_epi8(lut_lo, lo),
+                    _mm256_shuffle_epi8(lut_hi, hi),
+                ] {
+                    acc[0] = _mm256_add_epi16(acc[0], _mm256_unpacklo_epi8(sums, zero));
+                    acc[1] = _mm256_add_epi16(acc[1], _mm256_unpackhi_epi8(sums, zero));
+                }
+            }
             pair_idx += 1;
         }
 
-        flush_u16_to_u32_avx2(&mut acc32, acc_lo16, acc_hi16);
-    }
-
-    let out_ptr = out_u32.as_mut_ptr();
-    for (i, acc) in acc32.into_iter().enumerate() {
-        // SAFETY: `out_u32` has 32 `u32` elements (`128` bytes) and `i < 4`.
-        unsafe { _mm256_storeu_si256(out_ptr.add(i * 8).cast::<__m256i>(), acc) };
-    }
-}
-
-// SAFETY: Requires `avx2`.
-#[target_feature(enable = "avx2")]
-#[inline]
-fn flush_u16_to_u32_avx2(acc32: &mut [__m256i], acc_lo16: __m256i, acc_hi16: __m256i) {
-    acc32[0] = _mm256_add_epi32(
-        acc32[0],
-        _mm256_cvtepu16_epi32(_mm256_castsi256_si128(acc_lo16)),
-    );
-    acc32[1] = _mm256_add_epi32(
-        acc32[1],
-        _mm256_cvtepu16_epi32(_mm256_castsi256_si128(acc_hi16)),
-    );
-    acc32[2] = _mm256_add_epi32(
-        acc32[2],
-        _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(acc_lo16)),
-    );
-    acc32[3] = _mm256_add_epi32(
-        acc32[3],
-        _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(acc_hi16)),
-    );
-}
-
-// SAFETY: Requires `avx2`.
-#[target_feature(enable = "avx2")]
-#[inline]
-fn fastscan_step_u16_avx2(
-    lut256_lo: __m256i,
-    lut256_hi: __m256i,
-    codes: __m256i,
-    mask_0f: __m256i,
-    zero: __m256i,
-    acc_lo16: &mut __m256i,
-    acc_hi16: &mut __m256i,
-) {
-    let res_lo = _mm256_shuffle_epi8(lut256_lo, _mm256_and_si256(codes, mask_0f));
-    let res_hi = _mm256_shuffle_epi8(
-        lut256_hi,
-        _mm256_and_si256(_mm256_srli_epi16::<4>(codes), mask_0f),
-    );
-    *acc_lo16 = _mm256_add_epi16(*acc_lo16, _mm256_unpacklo_epi8(res_lo, zero));
-    *acc_lo16 = _mm256_add_epi16(*acc_lo16, _mm256_unpacklo_epi8(res_hi, zero));
-    *acc_hi16 = _mm256_add_epi16(*acc_hi16, _mm256_unpackhi_epi8(res_lo, zero));
-    *acc_hi16 = _mm256_add_epi16(*acc_hi16, _mm256_unpackhi_epi8(res_hi, zero));
-}
-
-// SAFETY: Requires `avx2`, even `luts.len()`, and `blocks_lo.len() == blocks_hi.len() == luts.len() / 2`.
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn fastscan64_lut_blocks_avx2(
-    blocks_lo: &[AlignedBlock32],
-    blocks_hi: &[AlignedBlock32],
-    luts: &[[u8; 16]],
-    out_u32: &mut [u32; 64],
-) {
-    assert_eq!(luts.len() % 2, 0, "fastscan64 luts len must be even");
-    let num_pairs = luts.len() / 2;
-    assert_eq!(
-        blocks_lo.len(),
-        num_pairs,
-        "fastscan64 blocks_lo length mismatch"
-    );
-    assert_eq!(
-        blocks_hi.len(),
-        num_pairs,
-        "fastscan64 blocks_hi length mismatch"
-    );
-    let lo_ptr = blocks_lo.as_ptr().cast::<u8>();
-    let hi_ptr = blocks_hi.as_ptr().cast::<u8>();
-    debug_assert_eq!(lo_ptr.align_offset(32), 0);
-    debug_assert_eq!(hi_ptr.align_offset(32), 0);
-    let mask_0f = _mm256_set1_epi8(0x0F);
-    let zero = _mm256_setzero_si256();
-    let mut acc32 = [_mm256_setzero_si256(); 8];
-
-    let mut pair_idx = 0usize;
-    while pair_idx < num_pairs {
-        let chunk_end = (pair_idx + 128).min(num_pairs);
-        let mut acc_lo16_a = _mm256_setzero_si256();
-        let mut acc_hi16_a = _mm256_setzero_si256();
-        let mut acc_lo16_b = _mm256_setzero_si256();
-        let mut acc_hi16_b = _mm256_setzero_si256();
-
-        while pair_idx < chunk_end {
-            // SAFETY: Both `blocks_lo` and `blocks_hi` are 32-byte aligned slices of
-            // `num_pairs * 32` bytes, `pair_idx < num_pairs`, and both LUTs are in bounds.
-            let (codes_a, codes_b, lut128_lo, lut128_hi) = unsafe {
-                (
-                    _mm256_load_si256(lo_ptr.add(pair_idx * 32).cast::<__m256i>()),
-                    _mm256_load_si256(hi_ptr.add(pair_idx * 32).cast::<__m256i>()),
-                    _mm_loadu_si128(luts.get_unchecked(2 * pair_idx).as_ptr().cast::<__m128i>()),
-                    _mm_loadu_si128(
-                        luts.get_unchecked(2 * pair_idx + 1)
-                            .as_ptr()
-                            .cast::<__m128i>(),
-                    ),
-                )
-            };
-            let lut256_lo = _mm256_set_m128i(lut128_lo, lut128_lo);
-            let lut256_hi = _mm256_set_m128i(lut128_hi, lut128_hi);
-            fastscan_step_u16_avx2(
-                lut256_lo,
-                lut256_hi,
-                codes_a,
-                mask_0f,
-                zero,
-                &mut acc_lo16_a,
-                &mut acc_hi16_a,
-            );
-            fastscan_step_u16_avx2(
-                lut256_lo,
-                lut256_hi,
-                codes_b,
-                mask_0f,
-                zero,
-                &mut acc_lo16_b,
-                &mut acc_hi16_b,
-            );
-            pair_idx += 1;
+        // Unpacking works per 128-bit half: the low halves hold lanes 0..16, the high 16..32.
+        for (acc32, acc16) in acc32.iter_mut().zip(acc16) {
+            for (i, sums) in acc16.into_iter().enumerate() {
+                let lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(sums));
+                let hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(sums));
+                acc32[i] = _mm256_add_epi32(acc32[i], lo);
+                acc32[i + 2] = _mm256_add_epi32(acc32[i + 2], hi);
+            }
         }
-
-        flush_u16_to_u32_avx2(&mut acc32[..4], acc_lo16_a, acc_hi16_a);
-        flush_u16_to_u32_avx2(&mut acc32[4..], acc_lo16_b, acc_hi16_b);
     }
 
-    let out_ptr = out_u32.as_mut_ptr();
-    for (i, acc) in acc32.into_iter().enumerate() {
-        // SAFETY: `out_u32` has 64 `u32` elements (`256` bytes) and `i < 8`.
-        unsafe { _mm256_storeu_si256(out_ptr.add(i * 8).cast::<__m256i>(), acc) };
+    for (out, acc32) in out.iter_mut().zip(acc32) {
+        let out_ptr = out.as_mut_ptr();
+        for (i, sums) in acc32.into_iter().enumerate() {
+            // SAFETY: `i < 4` and `out` has 32 `u32` elements.
+            unsafe { _mm256_storeu_si256(out_ptr.add(8 * i).cast::<__m256i>(), sums) };
+        }
     }
 }

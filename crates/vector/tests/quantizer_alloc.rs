@@ -11,8 +11,13 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    panic::{AssertUnwindSafe, catch_unwind},
 };
-use vector::{DistanceMetric, Error, Int8ScalarQuantizer, PreparedQuery, Quantizer};
+use vector::{
+    AlignedBlock32, DistanceMetric, Error, FastScanBlock32, Int8ScalarQuantizer, PreparedQuery,
+    Quantizer, QueryLut4,
+    fastscan::{fastscan32_lut_blocks, fastscan32_lut_blocks_batch, fastscan64_lut_blocks},
+};
 
 struct CountingAlloc;
 
@@ -303,4 +308,96 @@ fn int8_encode_and_prepare_reject_mismatched_dimensions_without_mutating_outputs
         q.prepare_query_into(&vec_short, &mut prepared),
         Err(Error::InvalidArgument(_))
     ));
+}
+
+/// Expected lane sums from the block layout alone: byte `lane` of pair `p` holds dimension `2p`
+/// in its low nibble and dimension `2p + 1` in its high nibble.
+fn reference_fastscan(blocks: &[AlignedBlock32], luts: &[[u8; 16]]) -> [u32; 32] {
+    std::array::from_fn(|lane| {
+        let pairs = blocks.iter().zip(luts.chunks(2));
+        pairs
+            .map(|(block, lut)| {
+                let code = usize::from(block.0[lane]);
+                u32::from(lut[0][code % 16]) + u32::from(lut[1][code / 16])
+            })
+            .sum()
+    })
+}
+
+#[test]
+fn fastscan_single_pair_and_batch_match_reference_and_check_shapes_before_writing() {
+    let mut state = 0x4934u64;
+    let mut byte = |max: bool| {
+        state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        if max { 0xFF } else { (state >> 56) as u8 }
+    };
+    // Chunk boundaries (128 pairs, 256 for AVX-512), odd tails and the largest possible sums.
+    for pairs in [0usize, 1, 2, 3, 127, 128, 129, 255, 256, 257, 515] {
+        for max in [false, true] {
+            let mut blocks =
+                || Vec::from_iter((0..pairs).map(|_| AlignedBlock32([0; 32].map(|_| byte(max)))));
+            let (lo, hi) = (blocks(), blocks());
+            let tables = Vec::from_iter(
+                (0..33).map(|_| Vec::from_iter((0..2 * pairs).map(|_| [0; 16].map(|_| byte(max))))),
+            );
+            let luts = Vec::from_iter(tables.iter().map(Vec::as_slice));
+            let want = Vec::from_iter(luts.iter().map(|lut| reference_fastscan(&lo, lut)));
+            let (mut single, mut pair) = ([7; 32], [7; 64]);
+            let ((), allocs) = count_thread_allocations(|| {
+                fastscan32_lut_blocks(&lo, luts[0], &mut single);
+                fastscan64_lut_blocks(&lo, &hi, luts[0], &mut pair);
+            });
+            assert_eq!((single, allocs), (want[0], 0), "pairs={pairs} max={max}");
+            assert_eq!(pair[..32], want[0], "pairs={pairs} max={max}");
+            assert_eq!(pair[32..], reference_fastscan(&hi, luts[0]));
+            for batch in [0usize, 1, 3, 4, 5, 8, 31, 32, 33] {
+                let mut out = [[7; 32]; 33];
+                fastscan32_lut_blocks_batch(&lo, &luts[..batch], &mut out[..batch]);
+                assert_eq!(out[..batch], want[..batch], "pairs={pairs} batch={batch}");
+                assert!(out[batch..].iter().flatten().all(|&sum| sum == 7));
+            }
+        }
+    }
+
+    let (blocks, luts) = ([AlignedBlock32([0x11; 32]); 3], [[1u8; 16]; 8]);
+    for (lo, hi, lut) in [(3, 3, 5), (3, 3, 7), (3, 3, 4), (3, 2, 6), (2, 3, 6)] {
+        let mut out = [7; 64];
+        let run = || fastscan64_lut_blocks(&blocks[..lo], &blocks[..hi], &luts[..lut], &mut out);
+        assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
+        assert_eq!(out, [7; 64], "pair {lo}/{hi}/{lut}");
+        let mut out = [7; 32];
+        let run = || fastscan32_lut_blocks(&blocks[..lo.min(hi)], &luts[..lut], &mut out);
+        assert_eq!(
+            catch_unwind(AssertUnwindSafe(run)).is_err(),
+            lut != 2 * lo.min(hi)
+        );
+    }
+
+    // 33 packed vectors cross the lane 31/32 boundary; the last LUT of a 33-query batch is wrong.
+    let query = QueryLut4::from_rotated_query(&deterministic_vec(6, 1)).unwrap();
+    let short = QueryLut4::from_rotated_query(&deterministic_vec(4, 1)).unwrap();
+    let mut packed = [
+        FastScanBlock32::new(6).unwrap(),
+        FastScanBlock32::new(6).unwrap(),
+    ];
+    for vector in 0..33usize {
+        let code = [vector as u8, 0xF0, 0x0F];
+        packed[vector / 32].pack_vector(vector % 32, &code).unwrap();
+    }
+    let (mut first, mut both) = ([7; 32], [7; 64]);
+    packed[0].accumulate(&query, &mut first);
+    FastScanBlock32::accumulate_pair(&packed[0], &packed[1], &query, &mut both);
+    let want = [0, 1].map(|i| reference_fastscan(packed[i].as_blocks(), query.luts()));
+    assert_eq!((first, both.as_slice()), (want[0], want.as_flattened()));
+    let mut queries = [&query; 33];
+    let mut out = [[7; 32]; 33];
+    packed[0].accumulate_batch(&queries, &mut out);
+    assert_eq!(out, [want[0]; 33]);
+    for (last, count) in [(&short, 33), (&query, 32)] {
+        queries[32] = last;
+        let mut out = [[7; 32]; 33];
+        let run = || packed[0].accumulate_batch(&queries, &mut out[..count]);
+        assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
+        assert_eq!(out, [[7; 32]; 33], "batch wrote before its shape check");
+    }
 }

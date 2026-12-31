@@ -115,94 +115,17 @@ pub(crate) fn hamming_binary_scalar(a: &[u8], b: &[u8]) -> u32 {
     count
 }
 
-#[inline]
-fn fastscan32_lut_pair_into(
-    chunk: &[u8; 32],
-    lut_lo: &[u8; 16],
-    lut_hi: &[u8; 16],
-    out_u32: &mut [u32; 32],
-) {
-    for i in 0..32 {
-        let b = chunk[i];
-        let lo = (b & 0x0F) as usize;
-        let hi = (b >> 4) as usize;
-        out_u32[i] += u32::from(lut_lo[lo]) + u32::from(lut_hi[hi]);
-    }
-}
-
-pub(crate) fn fastscan32_lut_blocks_scalar(
-    packed_blocks: &[AlignedBlock32],
+pub(super) fn fastscan_lut_blocks_scalar(
+    blocks: &[AlignedBlock32],
     luts: &[[u8; 16]],
-    out_u32: &mut [u32; 32],
+    out: &mut [u32; 32],
 ) {
-    assert_eq!(
-        luts.len() % 2,
-        0,
-        "fastscan32_lut_blocks_scalar requires even number of LUT dimensions"
-    );
-    let num_pairs = luts.len() / 2;
-    assert_eq!(
-        packed_blocks.len(),
-        num_pairs,
-        "fastscan32_lut_blocks_scalar packed_blocks length mismatch"
-    );
-    out_u32.fill(0);
+    out.fill(0);
     let (lut_pairs, _) = luts.as_chunks::<2>();
-    for (block, [lut_lo, lut_hi]) in packed_blocks.iter().zip(lut_pairs.iter()) {
-        fastscan32_lut_pair_into(&block.0, lut_lo, lut_hi, out_u32);
-    }
-}
-
-pub(crate) fn fastscan64_lut_blocks_scalar(
-    blocks_lo: &[AlignedBlock32],
-    blocks_hi: &[AlignedBlock32],
-    luts: &[[u8; 16]],
-    out_u32: &mut [u32; 64],
-) {
-    assert_eq!(
-        luts.len() % 2,
-        0,
-        "fastscan64_lut_blocks_scalar requires even number of LUT dimensions"
-    );
-    let num_pairs = luts.len() / 2;
-    assert_eq!(
-        blocks_lo.len(),
-        num_pairs,
-        "fastscan64_lut_blocks_scalar blocks_lo length mismatch"
-    );
-    assert_eq!(
-        blocks_hi.len(),
-        num_pairs,
-        "fastscan64_lut_blocks_scalar blocks_hi length mismatch"
-    );
-    out_u32.fill(0);
-    let (lut_pairs, _) = luts.as_chunks::<2>();
-    let (out_halves, _) = out_u32.as_chunks_mut::<32>();
-    let [out_lo, out_hi] = out_halves else {
-        return;
-    };
-    for ((lo, hi), [lut_lo, lut_hi]) in blocks_lo.iter().zip(blocks_hi.iter()).zip(lut_pairs.iter())
-    {
-        fastscan32_lut_pair_into(&lo.0, lut_lo, lut_hi, out_lo);
-        fastscan32_lut_pair_into(&hi.0, lut_lo, lut_hi, out_hi);
-    }
-}
-
-pub(crate) fn fastscan32_lut_blocks_batch_scalar(
-    packed_blocks: &[AlignedBlock32],
-    luts: &[&[[u8; 16]]],
-    out_u32: &mut [[u32; 32]],
-) {
-    assert_eq!(luts.len(), out_u32.len(), "batch lut/out length mismatch");
-    if luts.is_empty() {
-        return;
-    }
-    for out in out_u32.iter_mut() {
-        out.fill(0);
-    }
-    for (p, block) in packed_blocks.iter().enumerate() {
-        for (lut, out) in luts.iter().zip(out_u32.iter_mut()) {
-            fastscan32_lut_pair_into(&block.0, &lut[2 * p], &lut[2 * p + 1], out);
+    for (block, [lut_lo, lut_hi]) in blocks.iter().zip(lut_pairs) {
+        for (sum, code) in out.iter_mut().zip(block.0) {
+            *sum += u32::from(lut_lo[usize::from(code & 0x0F)])
+                + u32::from(lut_hi[usize::from(code >> 4)]);
         }
     }
 }

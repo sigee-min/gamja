@@ -3,16 +3,14 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::arch::x86_64::{
-    __m128i, __m256i, __m512, __m512i, _mm_loadu_si128, _mm256_add_epi16, _mm256_and_si256,
-    _mm256_load_si256, _mm256_loadu_si256, _mm256_set_m128i, _mm256_set1_epi8,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
-    _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm512_add_epi16, _mm512_add_epi32, _mm512_add_ps,
-    _mm512_and_si512, _mm512_broadcast_i32x4, _mm512_castsi256_si512, _mm512_castsi512_si256,
-    _mm512_cvtepi8_epi16, _mm512_cvtepu16_epi32, _mm512_dpbusd_epi32, _mm512_extracti64x4_epi64,
-    _mm512_fmadd_ps, _mm512_inserti64x4, _mm512_loadu_ps, _mm512_loadu_si512, _mm512_madd_epi16,
-    _mm512_reduce_add_epi32, _mm512_reduce_add_ps, _mm512_set1_epi8, _mm512_setzero_ps,
-    _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_srli_epi16, _mm512_sub_ps,
-    _mm512_unpackhi_epi8, _mm512_unpacklo_epi8, _mm512_xor_si512,
+    __m128i, __m256i, __m512, __m512i, _mm_loadu_si128, _mm_setzero_si128, _mm256_load_si256,
+    _mm256_loadu_si256, _mm256_set_m128i, _mm256_setzero_si256, _mm256_storeu_si256,
+    _mm512_add_epi16, _mm512_add_epi32, _mm512_add_ps, _mm512_and_si512, _mm512_castsi256_si512,
+    _mm512_castsi512_si256, _mm512_cvtepi8_epi16, _mm512_cvtepu16_epi32, _mm512_dpbusd_epi32,
+    _mm512_extracti64x4_epi64, _mm512_fmadd_ps, _mm512_inserti64x4, _mm512_loadu_ps,
+    _mm512_loadu_si512, _mm512_madd_epi16, _mm512_reduce_add_epi32, _mm512_reduce_add_ps,
+    _mm512_set1_epi8, _mm512_setzero_ps, _mm512_setzero_si512, _mm512_shuffle_epi8,
+    _mm512_srli_epi16, _mm512_sub_ps, _mm512_unpackhi_epi8, _mm512_unpacklo_epi8, _mm512_xor_si512,
 };
 
 use super::scalar::{dot_f32_scalar, dot_i8_scalar, l2_squared_f32_scalar};
@@ -28,79 +26,6 @@ unsafe fn load_f32x16_pair(ap: *const f32, bp: *const f32, offset: usize) -> (__
             _mm512_loadu_ps(ap.add(offset)),
             _mm512_loadu_ps(bp.add(offset)),
         )
-    }
-}
-
-// SAFETY: Requires `avx512f,avx512bw` CPU features.
-#[target_feature(enable = "avx512f,avx512bw")]
-#[inline]
-fn broadcast_pair_lut(p0: __m128i, p1: __m128i) -> __m512i {
-    _mm512_inserti64x4::<1>(
-        _mm512_castsi256_si512(_mm256_set_m128i(p0, p0)),
-        _mm256_set_m128i(p1, p1),
-    )
-}
-
-// SAFETY: Requires `avx512f,avx512bw` CPU features.
-#[target_feature(enable = "avx512f,avx512bw")]
-#[inline]
-fn fastscan_step_u16(
-    lut512_lo: __m512i,
-    lut512_hi: __m512i,
-    codes: __m512i,
-    acc16: &mut [__m512i; 2],
-) {
-    let mask_0f = _mm512_set1_epi8(0x0F);
-    let zero = _mm512_setzero_si512();
-    let res_lo = _mm512_shuffle_epi8(lut512_lo, _mm512_and_si512(codes, mask_0f));
-    let res_hi = _mm512_shuffle_epi8(
-        lut512_hi,
-        _mm512_and_si512(_mm512_srli_epi16::<4>(codes), mask_0f),
-    );
-    acc16[0] = _mm512_add_epi16(acc16[0], _mm512_unpacklo_epi8(res_lo, zero));
-    acc16[0] = _mm512_add_epi16(acc16[0], _mm512_unpacklo_epi8(res_hi, zero));
-    acc16[1] = _mm512_add_epi16(acc16[1], _mm512_unpackhi_epi8(res_lo, zero));
-    acc16[1] = _mm512_add_epi16(acc16[1], _mm512_unpackhi_epi8(res_hi, zero));
-}
-
-// SAFETY: `ptr` must point to a valid 16-byte `[u8; 16]` LUT.
-#[target_feature(enable = "avx512f,avx512bw")]
-#[inline]
-unsafe fn load_lut128(luts: &[[u8; 16]], idx: usize) -> __m128i {
-    // SAFETY: Caller guarantees `idx < luts.len()`.
-    unsafe { _mm_loadu_si128(luts.get_unchecked(idx).as_ptr().cast::<__m128i>()) }
-}
-
-// SAFETY: Requires `avx512f` CPU feature.
-#[target_feature(enable = "avx512f")]
-#[inline]
-fn flush_u16_halves_to_u32(acc16: __m512i, lo32: &mut __m512i, hi32: &mut __m512i) {
-    *lo32 = _mm512_add_epi32(*lo32, _mm512_cvtepu16_epi32(_mm512_castsi512_si256(acc16)));
-    *hi32 = _mm512_add_epi32(
-        *hi32,
-        _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(acc16)),
-    );
-}
-
-// SAFETY: `dst` must have at least 32 `u32` elements writable.
-#[target_feature(enable = "avx512f,avx512bw")]
-#[inline]
-unsafe fn store_u32x32_lanes(dst: *mut u32, acc_0_7_16_23: __m512i, acc_8_15_24_31: __m512i) {
-    // SAFETY: Caller guarantees 32 `u32` elements (`128` bytes) are writable from `dst`.
-    unsafe {
-        _mm256_storeu_si256(dst.cast::<__m256i>(), _mm512_castsi512_si256(acc_0_7_16_23));
-        _mm256_storeu_si256(
-            dst.add(8).cast::<__m256i>(),
-            _mm512_castsi512_si256(acc_8_15_24_31),
-        );
-        _mm256_storeu_si256(
-            dst.add(16).cast::<__m256i>(),
-            _mm512_extracti64x4_epi64::<1>(acc_0_7_16_23),
-        );
-        _mm256_storeu_si256(
-            dst.add(24).cast::<__m256i>(),
-            _mm512_extracti64x4_epi64::<1>(acc_8_15_24_31),
-        );
     }
 }
 
@@ -275,158 +200,131 @@ pub(super) unsafe fn dot_i8_avx512_bw(a: &[i8], b: &[i8]) -> i32 {
     sum
 }
 
-// SAFETY: Requires `avx512f,avx512bw`, even `luts.len()`, and `packed_blocks.len() == luts.len() / 2`.
+/// One code block with its low and high nibble LUT; fills one 256-bit half of a 512-bit step.
+type HalfStep = (__m256i, __m128i, __m128i);
+
+// SAFETY: Requires `avx512f,avx512bw`, `pair_idx < blocks.len()` and `luts.len() == 2 * blocks.len()`.
 #[target_feature(enable = "avx512f,avx512bw")]
-pub(super) unsafe fn fastscan32_lut_blocks_avx512(
-    packed_blocks: &[AlignedBlock32],
+#[inline]
+unsafe fn load_half_step(
+    blocks: &[AlignedBlock32],
     luts: &[[u8; 16]],
-    out_u32: &mut [u32; 32],
-) {
-    assert_eq!(luts.len() % 2, 0, "fastscan32 luts len must be even");
-    let num_pairs = luts.len() / 2;
-    assert_eq!(
-        packed_blocks.len(),
-        num_pairs,
-        "fastscan32 packed_blocks length mismatch"
-    );
-    let code_ptr = packed_blocks.as_ptr().cast::<u8>();
-    debug_assert_eq!(code_ptr.align_offset(32), 0);
-    let mut acc_0_7_16_23 = _mm512_setzero_si512();
-    let mut acc_8_15_24_31 = _mm512_setzero_si512();
-
-    let even_pairs = num_pairs & !1;
-    let mut pair_idx = 0usize;
-    while pair_idx < even_pairs {
-        // 128 two-pair steps = at most 256 additions of `u8` (max 65280 <= 65535) per `u16` lane.
-        let chunk_end = (pair_idx + 256).min(even_pairs);
-        let mut acc16 = [_mm512_setzero_si512(); 2];
-
-        while pair_idx < chunk_end {
-            // SAFETY: `pair_idx + 2 <= num_pairs`, so 64 code bytes and 4 LUT entries are in bounds.
-            let (codes, l0_lo, l0_hi, l1_lo, l1_hi) = unsafe {
-                (
-                    _mm512_loadu_si512(code_ptr.add(pair_idx * 32).cast::<__m512i>()),
-                    load_lut128(luts, 2 * pair_idx),
-                    load_lut128(luts, 2 * pair_idx + 1),
-                    load_lut128(luts, 2 * pair_idx + 2),
-                    load_lut128(luts, 2 * pair_idx + 3),
-                )
-            };
-            let lut512_lo = broadcast_pair_lut(l0_lo, l1_lo);
-            let lut512_hi = broadcast_pair_lut(l0_hi, l1_hi);
-            fastscan_step_u16(lut512_lo, lut512_hi, codes, &mut acc16);
-            pair_idx += 2;
-        }
-
-        let lo_p0 = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(acc16[0]));
-        let lo_p1 = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(acc16[0]));
-        let hi_p0 = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(acc16[1]));
-        let hi_p1 = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(acc16[1]));
-        acc_0_7_16_23 = _mm512_add_epi32(acc_0_7_16_23, _mm512_add_epi32(lo_p0, lo_p1));
-        acc_8_15_24_31 = _mm512_add_epi32(acc_8_15_24_31, _mm512_add_epi32(hi_p0, hi_p1));
+    pair_idx: usize,
+) -> HalfStep {
+    // SAFETY: The caller keeps all three indices in bounds. `AlignedBlock32` is 32 bytes long and
+    // 32-byte aligned, and a LUT has 16 bytes.
+    unsafe {
+        let block = blocks.get_unchecked(pair_idx);
+        let lut_ptr = luts.get_unchecked(2 * pair_idx..2 * pair_idx + 2).as_ptr();
+        (
+            _mm256_load_si256(std::ptr::from_ref(block).cast::<__m256i>()),
+            _mm_loadu_si128(lut_ptr.cast::<__m128i>()),
+            _mm_loadu_si128(lut_ptr.add(1).cast::<__m128i>()),
+        )
     }
-
-    if pair_idx < num_pairs {
-        // SAFETY: `AlignedBlock32` is 32-byte aligned and `pair_idx < num_pairs` leaves one valid
-        // 32-byte pair and two LUT tables.
-        let (codes, lut128_lo, lut128_hi) = unsafe {
-            (
-                _mm256_load_si256(code_ptr.add(pair_idx * 32).cast::<__m256i>()),
-                load_lut128(luts, 2 * pair_idx),
-                load_lut128(luts, 2 * pair_idx + 1),
-            )
-        };
-        let mask256_0f = _mm256_set1_epi8(0x0F);
-        let zero256 = _mm256_setzero_si256();
-        let res_lo = _mm256_shuffle_epi8(
-            _mm256_set_m128i(lut128_lo, lut128_lo),
-            _mm256_and_si256(codes, mask256_0f),
-        );
-        let res_hi = _mm256_shuffle_epi8(
-            _mm256_set_m128i(lut128_hi, lut128_hi),
-            _mm256_and_si256(_mm256_srli_epi16::<4>(codes), mask256_0f),
-        );
-        let lo16 = _mm256_add_epi16(
-            _mm256_unpacklo_epi8(res_lo, zero256),
-            _mm256_unpacklo_epi8(res_hi, zero256),
-        );
-        let hi16 = _mm256_add_epi16(
-            _mm256_unpackhi_epi8(res_lo, zero256),
-            _mm256_unpackhi_epi8(res_hi, zero256),
-        );
-        acc_0_7_16_23 = _mm512_add_epi32(acc_0_7_16_23, _mm512_cvtepu16_epi32(lo16));
-        acc_8_15_24_31 = _mm512_add_epi32(acc_8_15_24_31, _mm512_cvtepu16_epi32(hi16));
-    }
-
-    // SAFETY: `out_u32` has 32 `u32` elements writable.
-    unsafe { store_u32x32_lanes(out_u32.as_mut_ptr(), acc_0_7_16_23, acc_8_15_24_31) };
 }
 
-// SAFETY: Requires `avx512f,avx512bw`, even `luts.len()`, and `blocks_lo.len() == blocks_hi.len() == luts.len() / 2`.
 #[target_feature(enable = "avx512f,avx512bw")]
-pub(super) unsafe fn fastscan64_lut_blocks_avx512(
-    blocks_lo: &[AlignedBlock32],
-    blocks_hi: &[AlignedBlock32],
+#[inline]
+fn fastscan_step(acc16: &mut [__m512i; 2], low: HalfStep, high: HalfStep) {
+    let join = |low, high| _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
+    let mask_0f = _mm512_set1_epi8(0x0F);
+    let zero = _mm512_setzero_si512();
+    let codes = join(low.0, high.0);
+    let lut_lo = join(
+        _mm256_set_m128i(low.1, low.1),
+        _mm256_set_m128i(high.1, high.1),
+    );
+    let lut_hi = join(
+        _mm256_set_m128i(low.2, low.2),
+        _mm256_set_m128i(high.2, high.2),
+    );
+    let lo = _mm512_and_si512(codes, mask_0f);
+    let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(codes), mask_0f);
+    for sums in [
+        _mm512_shuffle_epi8(lut_lo, lo),
+        _mm512_shuffle_epi8(lut_hi, hi),
+    ] {
+        acc16[0] = _mm512_add_epi16(acc16[0], _mm512_unpacklo_epi8(sums, zero));
+        acc16[1] = _mm512_add_epi16(acc16[1], _mm512_unpackhi_epi8(sums, zero));
+    }
+}
+
+/// Widens `acc16` and adds its low half to the first and its high half to the last block slice.
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+fn fastscan_widen<const B: usize>(acc32: &mut [[__m512i; 2]; B], acc16: [__m512i; 2]) {
+    for (i, sums) in acc16.into_iter().enumerate() {
+        let low = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(sums));
+        let high = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(sums));
+        acc32[0][i] = _mm512_add_epi32(acc32[0][i], low);
+        acc32[B - 1][i] = _mm512_add_epi32(acc32[B - 1][i], high);
+    }
+}
+
+/// Accumulates one LUT set over one or two block slices.
+///
+/// A 512-bit step covers two adjacent pairs of a single slice or the same pair of two slices.
+// SAFETY: Requires `avx512f,avx512bw`, equally long `blocks` and `luts.len() == 2 * blocks[b].len()`.
+#[target_feature(enable = "avx512f,avx512bw")]
+pub(super) unsafe fn fastscan_lut_blocks<const B: usize>(
+    blocks: [&[AlignedBlock32]; B],
     luts: &[[u8; 16]],
-    out_u32: &mut [u32; 64],
+    out: &mut [[u32; 32]; B],
 ) {
-    assert_eq!(luts.len() % 2, 0, "fastscan64 luts len must be even");
-    let num_pairs = luts.len() / 2;
-    assert_eq!(
-        blocks_lo.len(),
-        num_pairs,
-        "fastscan64 blocks_lo length mismatch"
-    );
-    assert_eq!(
-        blocks_hi.len(),
-        num_pairs,
-        "fastscan64 blocks_hi length mismatch"
-    );
-    let (lo_ptr, hi_ptr) = (
-        blocks_lo.as_ptr().cast::<u8>(),
-        blocks_hi.as_ptr().cast::<u8>(),
-    );
-    debug_assert_eq!(lo_ptr.align_offset(32), 0);
-    debug_assert_eq!(hi_ptr.align_offset(32), 0);
-    let mut acc_0_7_16_23 = _mm512_setzero_si512();
-    let mut acc_8_15_24_31 = _mm512_setzero_si512();
-    let mut acc_32_39_48_55 = _mm512_setzero_si512();
-    let mut acc_40_47_56_63 = _mm512_setzero_si512();
+    const { assert!(B == 1 || B == 2) };
+    let num_pairs = blocks[0].len();
+    debug_assert!(blocks.iter().all(|block| block.len() == num_pairs));
+    debug_assert_eq!(luts.len(), 2 * num_pairs);
+    let step_pairs = 2 / B;
+    let full_pairs = num_pairs - num_pairs % step_pairs;
+    let zero = _mm512_setzero_si512();
+    let mut acc32 = [[zero; 2]; B];
 
     let mut pair_idx = 0usize;
-    while pair_idx < num_pairs {
-        let chunk_end = (pair_idx + 128).min(num_pairs);
-        let mut acc16 = [_mm512_setzero_si512(); 2];
-
+    while pair_idx < full_pairs {
+        // 128 steps = 256 additions of `u8` (max 65280 <= 65535) per `u16` lane.
+        let chunk_end = (pair_idx + 128 * step_pairs).min(full_pairs);
+        let mut acc16 = [zero; 2];
         while pair_idx < chunk_end {
-            // SAFETY: Both `blocks_lo` and `blocks_hi` are 32-byte aligned slices of
-            // `num_pairs * 32` bytes, `pair_idx < num_pairs`, and both LUTs are in bounds.
-            let (codes, lut128_lo, lut128_hi) = unsafe {
-                let c0 = _mm256_load_si256(lo_ptr.add(pair_idx * 32).cast::<__m256i>());
-                let c1 = _mm256_load_si256(hi_ptr.add(pair_idx * 32).cast::<__m256i>());
+            // SAFETY: `pair_idx + step_pairs <= num_pairs`, the length of both slices.
+            let (low, high) = unsafe {
                 (
-                    _mm512_inserti64x4::<1>(_mm512_castsi256_si512(c0), c1),
-                    load_lut128(luts, 2 * pair_idx),
-                    load_lut128(luts, 2 * pair_idx + 1),
+                    load_half_step(blocks[0], luts, pair_idx),
+                    load_half_step(blocks[B - 1], luts, pair_idx + step_pairs - 1),
                 )
             };
-            fastscan_step_u16(
-                _mm512_broadcast_i32x4(lut128_lo),
-                _mm512_broadcast_i32x4(lut128_hi),
-                codes,
-                &mut acc16,
-            );
-            pair_idx += 1;
+            fastscan_step(&mut acc16, low, high);
+            pair_idx += step_pairs;
         }
-
-        flush_u16_halves_to_u32(acc16[0], &mut acc_0_7_16_23, &mut acc_32_39_48_55);
-        flush_u16_halves_to_u32(acc16[1], &mut acc_8_15_24_31, &mut acc_40_47_56_63);
+        fastscan_widen(&mut acc32, acc16);
+    }
+    if pair_idx < num_pairs {
+        // Only a single slice of odd length gets here; the empty half adds zeros.
+        // SAFETY: `pair_idx < num_pairs`.
+        let low = unsafe { load_half_step(blocks[0], luts, pair_idx) };
+        let high = (
+            _mm256_setzero_si256(),
+            _mm_setzero_si128(),
+            _mm_setzero_si128(),
+        );
+        let mut acc16 = [zero; 2];
+        fastscan_step(&mut acc16, low, high);
+        fastscan_widen(&mut acc32, acc16);
     }
 
-    let out_ptr = out_u32.as_mut_ptr();
-    // SAFETY: `out_u32` has 64 `u32` elements writable (32 in `0..32`, 32 in `32..64`).
-    unsafe {
-        store_u32x32_lanes(out_ptr, acc_0_7_16_23, acc_8_15_24_31);
-        store_u32x32_lanes(out_ptr.add(32), acc_32_39_48_55, acc_40_47_56_63);
+    for (out, [even, odd]) in out.iter_mut().zip(acc32) {
+        // Unpacking works per 128-bit part: `even` holds lanes 0..8 and 16..24, `odd` the others.
+        let eights = [
+            _mm512_castsi512_si256(even),
+            _mm512_castsi512_si256(odd),
+            _mm512_extracti64x4_epi64::<1>(even),
+            _mm512_extracti64x4_epi64::<1>(odd),
+        ];
+        let out_ptr = out.as_mut_ptr();
+        for (i, sums) in eights.into_iter().enumerate() {
+            // SAFETY: `i < 4` and `out` has 32 `u32` elements.
+            unsafe { _mm256_storeu_si256(out_ptr.add(8 * i).cast::<__m256i>(), sums) };
+        }
     }
 }
