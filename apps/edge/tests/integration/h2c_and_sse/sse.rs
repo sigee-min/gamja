@@ -23,18 +23,18 @@ use super::common::{
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn downstream_h1_and_h2c_with_sse_flush_before_eof() {
     install_rustls_ring_provider();
-    exercise_console(
-        EdgeRole::Control,
-        "/console/api/events/stream",
-        "/console/api/snapshot",
-    )
-    .await;
-    exercise_console(
-        EdgeRole::Data,
-        "/console/api/user/events/stream",
-        "/console/api/user/profile",
-    )
-    .await;
+    tokio::join!(
+        exercise_console(
+            EdgeRole::Control,
+            "/console/api/events/stream",
+            "/console/api/snapshot",
+        ),
+        exercise_console(
+            EdgeRole::Data,
+            "/console/api/user/events/stream",
+            "/console/api/user/profile",
+        )
+    );
 }
 
 async fn exercise_console(role: EdgeRole, events: &'static str, api: &'static str) {
