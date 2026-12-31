@@ -286,9 +286,8 @@ pub(crate) fn http_get_raw(
         TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| e.to_string())?;
-    write!(
-        s,
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    s.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
     )
     .map_err(|e| e.to_string())?;
     let mut raw = String::new();
@@ -672,6 +671,7 @@ struct Nfs {
 impl Nfs {
     fn connect(addr: SocketAddr, tag: &[u8]) -> Self {
         let s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        s.set_nodelay(true).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut n = Self { s, xid: 1, cid: 0 };
         let r = n.call(vec![ArgOp::Setclientid {
@@ -1416,6 +1416,7 @@ async fn spawn_edge_branch_proxy(
             let conn = connector.clone();
             tokio::spawn(async move {
                 let stream = tokio::net::TcpStream::connect(user).await.unwrap();
+                stream.set_nodelay(true).unwrap();
                 let mut server = conn.connect(user.ip().into(), stream).await.unwrap();
                 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
                 let mut client = BufReader::new(client);
