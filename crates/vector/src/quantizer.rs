@@ -131,97 +131,68 @@ pub(crate) fn read_f32_le(bytes: &[u8], offset: usize) -> f32 {
     ])
 }
 
+/// Uncompressed float quantizer storing `WIDTH` little-endian bytes per component.
+#[derive(Debug, Clone, Copy)]
+pub struct FloatQuantizer<const WIDTH: usize> {
+    dim: usize,
+}
+
 /// Lossless `f32` little-endian quantizer.
-#[derive(Debug, Clone, Copy)]
-pub struct Float32Quantizer {
-    dim: usize,
-}
-
-impl Float32Quantizer {
-    pub fn new(dim: usize) -> Self {
-        Self { dim }
-    }
-}
-
-impl Quantizer for Float32Quantizer {
-    fn kind(&self) -> QuantizerKind {
-        QuantizerKind::Float32
-    }
-    fn dim(&self) -> usize {
-        self.dim
-    }
-    fn code_bytes(&self) -> usize {
-        self.dim * 4
-    }
-    fn meta_bytes(&self) -> usize {
-        0
-    }
-
-    fn encode(&self, vec: &[f32], code_out: &mut [u8], meta_out: &mut [u8]) -> Result<()> {
-        validate_encode_args(self.dim, self.code_bytes(), 0, vec, code_out, meta_out)?;
-        let (chunks, _) = code_out.as_chunks_mut::<4>();
-        for (&v, dst) in vec.iter().zip(chunks.iter_mut()) {
-            *dst = v.to_le_bytes();
-        }
-        Ok(())
-    }
-
-    fn decode(&self, code: &[u8], meta: &[u8], out: &mut [f32]) -> Result<()> {
-        validate_decode_args(self.dim, self.code_bytes(), 0, code, meta, out)?;
-        let (chunks, _) = code.as_chunks::<4>();
-        for (src, dst) in chunks.iter().zip(out.iter_mut()) {
-            *dst = f32::from_le_bytes(*src);
-        }
-        Ok(())
-    }
-
-    fn prepare_query_into(&self, query: &[f32], out: &mut PreparedQuery) -> Result<()> {
-        if query.len() != self.dim {
-            return Err(Error::InvalidArgument("query dimension mismatch".into()));
-        }
-        out.kind = Some(QuantizerKind::Float32);
-        out.dim = self.dim;
-        out.floats.clear();
-        out.floats.extend_from_slice(query);
-        Ok(())
-    }
-
-    fn score_prepared(
-        &self,
-        prepared: &PreparedQuery,
-        metric: DistanceMetric,
-        code: &[u8],
-        _meta: &[u8],
-        scratch_f32: &mut Vec<f32>,
-    ) -> f32 {
-        scratch_f32.clear();
-        let (chunks, _) = code.as_chunks::<4>();
-        scratch_f32.extend(chunks.iter().map(|c| f32::from_le_bytes(*c)));
-        metric.distance(&prepared.floats, scratch_f32)
-    }
-}
-
+pub type Float32Quantizer = FloatQuantizer<4>;
 /// 2x compression pure-Rust IEEE-754 `f16` quantizer.
-#[derive(Debug, Clone, Copy)]
-pub struct Float16Quantizer {
-    dim: usize,
-}
+pub type Float16Quantizer = FloatQuantizer<2>;
 
-impl Float16Quantizer {
+impl<const WIDTH: usize> FloatQuantizer<WIDTH> {
     pub fn new(dim: usize) -> Self {
         Self { dim }
     }
 }
 
-impl Quantizer for Float16Quantizer {
+/// Kind and native byte conversion of one float width.
+trait FloatFormat {
+    const KIND: QuantizerKind;
+    fn write_le(src: &[f32], dst: &mut [u8]);
+    /// Panics unless `src` holds exactly one component per element of `dst`.
+    fn read_le(src: &[u8], dst: &mut [f32]);
+}
+
+impl FloatFormat for Float32Quantizer {
+    const KIND: QuantizerKind = QuantizerKind::Float32;
+    fn write_le(src: &[f32], dst: &mut [u8]) {
+        for (v, out) in src.iter().zip(dst.as_chunks_mut().0) {
+            *out = v.to_le_bytes();
+        }
+    }
+    fn read_le(src: &[u8], dst: &mut [f32]) {
+        assert_eq!(src.len(), dst.len() * 4, "f32 code size mismatch");
+        for (bytes, out) in src.as_chunks().0.iter().zip(dst) {
+            *out = f32::from_le_bytes(*bytes);
+        }
+    }
+}
+
+impl FloatFormat for Float16Quantizer {
+    const KIND: QuantizerKind = QuantizerKind::Float16;
+    fn write_le(src: &[f32], dst: &mut [u8]) {
+        encode_f16_le(src, dst);
+    }
+    fn read_le(src: &[u8], dst: &mut [f32]) {
+        decode_f16_le(src, dst);
+    }
+}
+
+impl<const WIDTH: usize> Quantizer for FloatQuantizer<WIDTH>
+where
+    Self: FloatFormat,
+{
     fn kind(&self) -> QuantizerKind {
-        QuantizerKind::Float16
+        Self::KIND
     }
     fn dim(&self) -> usize {
         self.dim
     }
     fn code_bytes(&self) -> usize {
-        self.dim * 2
+        self.dim * WIDTH
     }
     fn meta_bytes(&self) -> usize {
         0
@@ -229,13 +200,13 @@ impl Quantizer for Float16Quantizer {
 
     fn encode(&self, vec: &[f32], code_out: &mut [u8], meta_out: &mut [u8]) -> Result<()> {
         validate_encode_args(self.dim, self.code_bytes(), 0, vec, code_out, meta_out)?;
-        encode_f16_le(vec, code_out);
+        Self::write_le(vec, code_out);
         Ok(())
     }
 
     fn decode(&self, code: &[u8], meta: &[u8], out: &mut [f32]) -> Result<()> {
         validate_decode_args(self.dim, self.code_bytes(), 0, code, meta, out)?;
-        decode_f16_le(code, out);
+        Self::read_le(code, out);
         Ok(())
     }
 
@@ -243,7 +214,7 @@ impl Quantizer for Float16Quantizer {
         if query.len() != self.dim {
             return Err(Error::InvalidArgument("query dimension mismatch".into()));
         }
-        out.kind = Some(QuantizerKind::Float16);
+        out.kind = Some(Self::KIND);
         out.dim = self.dim;
         out.floats.clear();
         out.floats.extend_from_slice(query);
@@ -259,7 +230,7 @@ impl Quantizer for Float16Quantizer {
         scratch_f32: &mut Vec<f32>,
     ) -> f32 {
         scratch_f32.resize(self.dim, 0.0);
-        decode_f16_le(code, scratch_f32);
+        Self::read_le(code, scratch_f32);
         metric.distance(&prepared.floats, scratch_f32)
     }
 }
