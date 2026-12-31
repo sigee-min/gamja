@@ -1,11 +1,17 @@
 import * as React from 'react';
-import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
-import { USER_PAGES, type UserPage } from '@/components/layout/consoleNav';
+import {
+  pageLabel,
+  pageSearchValue,
+  USER_PAGES,
+  type UserPage,
+} from '@/components/layout/consoleNav';
 import { lazyView, ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
+import { CommandDialog } from '@/components/ui/command';
 import type { ReadySession } from '@/hooks/useConsoleSession';
 import { SessionBoundary } from './SessionBoundary';
 import { type UserSelectionState, useUserInventory } from '@/hooks/useUserInventory';
+import { t } from '@/lib/i18n';
 import { formatUserHashRoute, parseUserHashRoute } from '@/lib/userRouting';
 
 const FunctionsView = lazyView(() => import('@/views/user/functions'));
@@ -73,6 +79,11 @@ function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
     setActivePage(page);
     window.location.hash = formatUserHashRoute(page);
   }, []);
+
+  const show = (page: UserPage, patch: Partial<UserSelectionState>) => {
+    updateSelection(patch);
+    navigate(page);
+  };
 
   return (
     <>
@@ -152,41 +163,80 @@ function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
         </ViewErrorBoundary>
       </ConsoleShell>
 
-      <UserQuickOpenDialog
+      <CommandDialog
         open={quickOpen}
         onOpenChange={setQuickOpen}
-        userTables={inventory.tables}
-        buckets={inventory.buckets}
-        shares={inventory.shares}
-        repos={inventory.repos}
-        volumes={inventory.volumes}
-        onSelectNav={(pg) => {
-          if (pg === 'browser') updateSelection({ bucket: null, tableName: null });
-          if (pg === 'files') updateSelection({ shareId: null });
-          if (pg === 'registry') updateSelection({ repo: null });
-          if (pg === 'volumes') updateSelection({ volumeId: null });
-          navigate(pg);
-        }}
-        onSelectUserTable={(tableName) => {
-          updateSelection({ tableName, bucket: null });
-          navigate('browser');
-        }}
-        onSelectBucket={(bucket) => {
-          updateSelection({ bucket, tableName: null });
-          navigate('browser');
-        }}
-        onSelectShare={(shareId) => {
-          updateSelection({ shareId });
-          navigate('files');
-        }}
-        onSelectRepo={(repo) => {
-          updateSelection({ repo });
-          navigate('registry');
-        }}
-        onSelectVolume={(volumeId) => {
-          updateSelection({ volumeId });
-          navigate('volumes');
-        }}
+        groups={[
+          {
+            heading: 'quick_open.group_pages',
+            commands: USER_PAGES.map((page) => ({
+              id: page.id,
+              value: pageSearchValue('user', page),
+              name: pageLabel(page),
+              run: () => {
+                if (page.id === 'browser') updateSelection({ bucket: null, tableName: null });
+                if (page.id === 'files') updateSelection({ shareId: null });
+                if (page.id === 'registry') updateSelection({ repo: null });
+                if (page.id === 'volumes') updateSelection({ volumeId: null });
+                navigate(page.id);
+              },
+            })),
+          },
+          {
+            heading: 'quick_open.group_buckets',
+            commands: inventory.buckets.map((bucket) => ({
+              id: bucket,
+              value: `bucket s3 ${bucket}`,
+              name: bucket,
+              code: true,
+              hint: 'S3',
+              run: () => show('browser', { bucket, tableName: null }),
+            })),
+          },
+          {
+            heading: 'quick_open.group_shares',
+            commands: inventory.shares.map((share) => ({
+              id: share.id,
+              value: `share file nfs webdav ${share.name} ${share.id}`,
+              name: share.name,
+              hint: 'NFS',
+              run: () => show('files', { shareId: share.id }),
+            })),
+          },
+          {
+            heading: 'quick_open.group_repos',
+            commands: inventory.repos.map((repo) => ({
+              id: repo,
+              value: `oci registry repo ${repo}`,
+              name: repo,
+              code: true,
+              hint: 'OCI',
+              run: () => show('registry', { repo }),
+            })),
+          },
+          {
+            heading: 'quick_open.group_user_tables',
+            commands: inventory.tables.map((table) => ({
+              id: table.name,
+              value: `user table vector ${table.name}`,
+              name: table.name,
+              code: true,
+              hint: t('quick_open.tag_table'),
+              run: () => show('browser', { tableName: table.name, bucket: null }),
+            })),
+          },
+          {
+            heading: 'quick_open.group_volumes',
+            commands: inventory.volumes.map((volume) => ({
+              id: volume.id,
+              value: `volume csi pvc ${volume.id} ${volume.pvc_name ?? ''}`,
+              name: volume.pvc_name || volume.id,
+              code: true,
+              hint: 'CSI',
+              run: () => show('volumes', { volumeId: volume.id }),
+            })),
+          },
+        ]}
       />
     </>
   );

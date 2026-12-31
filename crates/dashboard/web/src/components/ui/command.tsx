@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { Command as CommandPrimitive } from 'cmdk';
 import { Search } from 'lucide-react';
-import { t } from '@/lib/i18n';
+import { t, type TranslationKey } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { Dialog, DialogContent, DialogTitle } from './dialog';
 
@@ -62,53 +62,20 @@ const CommandEmpty = React.forwardRef<
 ));
 CommandEmpty.displayName = CommandPrimitive.Empty.displayName;
 
-export const CommandGroup = React.forwardRef<
-  React.ElementRef<typeof CommandPrimitive.Group>,
-  React.ComponentPropsWithoutRef<typeof CommandPrimitive.Group>
->(({ className, ...props }, ref) => (
-  <CommandPrimitive.Group
-    ref={ref}
-    className={cn(
-      'overflow-hidden text-ink not-first:mt-1 not-first:border-t not-first:border-line not-first:pt-1 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-ink3',
-      className,
-    )}
-    {...props}
-  />
-));
-CommandGroup.displayName = CommandPrimitive.Group.displayName;
-
-const CommandItem = React.forwardRef<
-  React.ElementRef<typeof CommandPrimitive.Item>,
-  React.ComponentPropsWithoutRef<typeof CommandPrimitive.Item>
->(({ className, ...props }, ref) => (
-  <CommandPrimitive.Item
-    ref={ref}
-    className={cn(
-      'flex cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-2 text-sm text-ink outline-none select-none data-[selected=true]:bg-sunk data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-40 phone:min-h-11',
-      className,
-    )}
-    {...props}
-  />
-));
-CommandItem.displayName = CommandPrimitive.Item.displayName;
-
-/** One target: its name (`code` for machine names) and what kind of thing it is. */
-export function CommandEntry({
-  name,
-  code = false,
-  hint,
-  ...props
-}: React.ComponentPropsWithoutRef<typeof CommandPrimitive.Item> & {
-  name: string;
-  code?: boolean;
-  hint?: React.ReactNode;
-}) {
-  return (
-    <CommandItem {...props}>
-      <span className={cn('min-w-0 truncate', code && 'font-code')}>{name}</span>
-      {hint && <span className="shrink-0 text-xs text-ink3">{hint}</span>}
-    </CommandItem>
-  );
+export interface CommandGroup {
+  heading: TranslationKey;
+  commands: {
+    /** Unique within its group. */
+    id: string;
+    /** The text the search runs over. */
+    value: string;
+    name: string;
+    /** The name is a machine name. */
+    code?: boolean;
+    /** What kind of thing it is. */
+    hint?: React.ReactNode;
+    run: () => void;
+  }[];
 }
 
 /** Plain word search; the default fuzzy match puts "Vector query" first for "doctor". */
@@ -117,15 +84,15 @@ function matchesEveryWord(value: string, search: string) {
   return search.toLowerCase().split(/\s+/).every((word) => text.includes(word)) ? 1 : 0;
 }
 
-/** The Quick Open frame of both consoles; `children` are its groups. */
+/** The Quick Open of both consoles; it closes before it runs the chosen command. */
 export function CommandDialog({
   open,
   onOpenChange,
-  children,
+  groups,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  children: React.ReactNode;
+  groups: CommandGroup[];
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -138,7 +105,31 @@ export function CommandDialog({
           <CommandInput placeholder={t('quick_open.placeholder')} />
           <CommandList>
             <CommandEmpty>{t('quick_open.empty')}</CommandEmpty>
-            {children}
+            {groups.map(
+              ({ heading, commands }) =>
+                commands.length > 0 && (
+                  <CommandPrimitive.Group
+                    key={heading}
+                    heading={t(heading)}
+                    className="overflow-hidden text-ink not-first:mt-1 not-first:border-t not-first:border-line not-first:pt-1 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-ink3"
+                  >
+                    {commands.map(({ id, value, name, code, hint, run }) => (
+                      <CommandPrimitive.Item
+                        key={id}
+                        value={value}
+                        onSelect={() => {
+                          onOpenChange(false);
+                          run();
+                        }}
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-2 text-sm text-ink outline-none select-none data-[selected=true]:bg-sunk data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-40 phone:min-h-11"
+                      >
+                        <span className={cn('min-w-0 truncate', code && 'font-code')}>{name}</span>
+                        {hint && <span className="shrink-0 text-xs text-ink3">{hint}</span>}
+                      </CommandPrimitive.Item>
+                    ))}
+                  </CommandPrimitive.Group>
+                ),
+            )}
           </CommandList>
         </Command>
       </DialogContent>

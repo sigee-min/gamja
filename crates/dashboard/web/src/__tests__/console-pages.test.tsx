@@ -1,8 +1,8 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
-import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
+import { UserApp } from '@/apps/UserApp';
+import type { AdminOverlayController } from '@/components/modals/diagnostics/types';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
 import {
   ADMIN_HOME_PAGE,
@@ -13,16 +13,18 @@ import {
   USER_HOME_PAGE,
   USER_PAGES,
 } from '@/components/layout/consoleNav';
+import { DiagnosticsModals } from '@/components/modals/DiagnosticsModals';
 import { formatAdminHashRoute, parseAdminHashRoute } from '@/lib/adminRouting';
 import { DICT, setLocale } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 import { formatUserHashRoute, parseUserHashRoute } from '@/lib/userRouting';
-import { ADMIN_SESSION } from './fixtures';
+import { ADMIN_SESSION, USER_SESSION } from './fixtures';
 
 const LOCALES: readonly Locale[] = ['en', 'ko'];
 
 afterEach(() => {
   setLocale('en');
+  vi.unstubAllGlobals();
 });
 
 describe('console page metadata (single declaration per page)', () => {
@@ -156,16 +158,13 @@ describe('header, sidebar and Quick Open render the same localized label', () =>
     const user = userEvent.setup();
     const onSelectNav = vi.fn();
     render(
-      <AdminQuickOpenDialog
-        open
-        onOpenChange={vi.fn()}
-        nodes={[]}
-        tables={[]}
-        onSelectNav={onSelectNav}
-        onSelectNode={vi.fn()}
-        onSelectTable={vi.fn()}
-        onOpenDoctor={vi.fn()}
-        onRefresh={vi.fn()}
+      <DiagnosticsModals
+        session={USER_SESSION}
+        clusterSnapshot={null}
+        autopilotStatus={null}
+        overlays={{ quickOpen: true, setQuickOpen: vi.fn() } as unknown as AdminOverlayController}
+        onNavigate={onSelectNav}
+        onRefreshAdminState={vi.fn()}
       />,
     );
     const dialog = await screen.findByRole('dialog');
@@ -173,6 +172,7 @@ describe('header, sidebar and Quick Open render the same localized label', () =>
       expect(within(dialog).getByText(pageLabel(page, 'ko'))).toBeInTheDocument();
     }
     expect(within(dialog).queryByText('Nodes')).toBeNull();
+    expect(within(dialog).getAllByRole('group')).toHaveLength(2);
 
     const search = within(dialog).getByRole('combobox');
     await user.type(search, 'doctor');
@@ -184,31 +184,27 @@ describe('header, sidebar and Quick Open render the same localized label', () =>
   });
 
   it('renders user Quick Open page commands in both locales and matches keywords', async () => {
+    vi.stubGlobal('fetch', async (url: string) =>
+      Response.json(url === '/auth/session' ? USER_SESSION : {}),
+    );
     for (const locale of LOCALES) {
       setLocale(locale);
+      window.location.hash = '#/credentials';
       const user = userEvent.setup();
-      const onSelectNav = vi.fn();
-      const { unmount } = render(
-        <UserQuickOpenDialog
-          open
-          onOpenChange={vi.fn()}
-          buckets={[]}
-          shares={[]}
-          repos={[]}
-          onSelectNav={onSelectNav}
-          onSelectBucket={vi.fn()}
-          onSelectShare={vi.fn()}
-          onSelectRepo={vi.fn()}
-        />,
-      );
+      const { unmount } = render(<UserApp />);
+      await screen.findByRole('navigation');
+      await user.keyboard('{Control>}k{/Control}');
       const dialog = await screen.findByRole('dialog');
-      for (const page of USER_PAGES) {
-        expect(within(dialog).getByText(pageLabel(page, locale))).toBeInTheDocument();
-      }
+      expect(
+        within(dialog)
+          .getAllByRole('option')
+          .map((option) => option.textContent),
+      ).toEqual(USER_PAGES.map((page) => pageLabel(page, locale)));
       await user.type(within(dialog).getByRole('combobox'), 'pvc');
       const volumes = findPage(USER_PAGES, 'volumes')!;
       await user.click(within(dialog).getByText(pageLabel(volumes, locale)));
-      expect(onSelectNav).toHaveBeenCalledWith('volumes');
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      expect(window.location.hash).toBe('#/volumes');
       unmount();
     }
   });
