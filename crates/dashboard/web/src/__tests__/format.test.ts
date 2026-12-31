@@ -16,13 +16,12 @@ import {
   latency,
   number,
   percent,
-  statusLabel,
-  statusTone,
   timeLabel,
   utcTimestamp,
 } from '@/lib/format';
 import { ageText } from '@/components/shared/state/loadErrorText';
 import { DICT, setLocale, t } from '@/lib/i18n';
+import { statusOf } from '@/lib/statusCatalog';
 import { formatTableKey as reExportedVectorFormatTableKey } from '@/components/shared/vectorQuery';
 
 const USER_TABLE_KEY_FORMAT = { separator: ' / ', fallbackToJson: true };
@@ -166,11 +165,11 @@ describe('lib/format.ts SSOT formatters', () => {
       expect(compact(2_500)).toBe('2.5k');
       expect(duration(45)).toBe('45s');
       expect(duration(3_660)).toBe('1h 1m');
-      expect(statusLabel('ready')).toBe('Ready');
-      expect(statusTone('ready')).toBe('success');
-      expect(statusTone('fenced')).toBe('danger');
-      expect(statusTone('degraded')).toBe('warn');
-      expect(statusTone(null)).toBe('idle');
+      expect(statusOf('ready').en).toBe('Ready');
+      expect(statusOf('ready').tone).toBe('success');
+      expect(statusOf('fenced').tone).toBe('danger');
+      expect(statusOf('degraded').tone).toBe('warn');
+      expect(statusOf(null).tone).toBe('idle');
     });
 
     it('handles number() and latency() precision and non-finite edge cases', () => {
@@ -244,26 +243,26 @@ describe('lib/format.ts SSOT formatters', () => {
       expect(timeLabel(1_700_000_000_000)).toMatch(/^\d{2}:\d{2}$/);
     });
 
-    it('maps all statusLabel() and statusTone() categories including fallbacks', () => {
-      expect(statusLabel(null)).toBe('Unknown');
-      expect(statusLabel('')).toBe('Unknown');
-      expect(statusLabel('sub_quorum_fail_closed')).toBe('Sub-quorum fail-closed');
+    it('maps all statusOf() words and tones including fallbacks', () => {
+      expect(statusOf(null).en).toBe('Unknown');
+      expect(statusOf('').en).toBe('Unknown');
+      expect(statusOf('sub_quorum_fail_closed').en).toBe('Sub-quorum fail-closed');
 
       for (const state of ['failed', 'unreachable', 'pin_expired', 'tampered', 'error']) {
-        expect(statusTone(state)).toBe('danger');
+        expect(statusOf(state).tone).toBe('danger');
       }
       for (const state of ['draining', 'cordoned', 'maintenance', 'pin_warning', 'pending']) {
-        expect(statusTone(state)).toBe('warn');
+        expect(statusOf(state).tone).toBe('warn');
       }
       for (const state of ['unavailable', 'disabled', 'not_supported', 'manual', 'unknown']) {
-        expect(statusTone(state)).toBe('idle');
+        expect(statusOf(state).tone).toBe('idle');
       }
       for (const state of ['active', 'online', 'verified', 'ok']) {
-        expect(statusTone(state)).toBe('success');
+        expect(statusOf(state).tone).toBe('success');
       }
-      expect(statusTone('running')).toBe('neutral');
+      expect(statusOf('running').tone).toBe('neutral');
       for (const state of ['custom_phase', 'constructor', 'toString', '__proto__']) {
-        expect([statusLabel(state), statusTone(state)]).toEqual([state, 'neutral']);
+        expect(statusOf(state)).toMatchObject({ en: state, tone: 'neutral' });
       }
     });
   });

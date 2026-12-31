@@ -1,5 +1,3 @@
-import { type StatusTone, statusOf } from '@/lib/statusCatalog';
-
 export const MISSING_VALUE = '-';
 
 export function number(value: number | null | undefined, digits = 0): string {
@@ -222,13 +220,4 @@ export function formatUsageBytes(value: number | null | undefined, truncated = f
 export function formatUsageCount(value: number | null | undefined, truncated = false): string {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return MISSING_VALUE;
   return `${truncated ? '>= ' : ''}${number(value)}`;
-}
-
-/** English word of a lifecycle state. */
-export function statusLabel(state: string | null | undefined): string {
-  return statusOf(state).en;
-}
-
-export function statusTone(state: string | null | undefined): StatusTone {
-  return statusOf(state).tone;
 }
