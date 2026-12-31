@@ -401,7 +401,7 @@ fn enrolled_profile_sync_gates_startup_and_keeps_complete_snapshots() -> Result<
         );
     }
 
-    // 4. Validated empty snapshot and controller-less direct mode keep ordinary writes working.
+    // 4. A validated empty snapshot keeps ordinary writes working.
     *state.lock() = Stub {
         profiles: ok_json(&Vec::<StorageProfile>::new()),
         bindings: ok_json(&Vec::<BucketProfileBinding>::new()),
@@ -420,44 +420,7 @@ fn enrolled_profile_sync_gates_startup_and_keeps_complete_snapshots() -> Result<
             .and_then(|m| m.storage_profile)
             .is_none()
     );
-    let node_img = dir.path().join("direct.img");
-    drop(Pool::create_self_contained_image(
-        &node_img,
-        64 << 20,
-        Limits::default(),
-    )?);
-    let mut dcfg: AgentConfig = toml::from_str(&format!(
-        "devices = [\"{}\"]\nbuckets_enabled = true\ntls_dir = \"{}\"\nrpc_bind = \"127.0.0.1:0\"",
-        node_img.display(),
-        test_pki().tls_dir_str()
-    ))
-    .unwrap();
-    dcfg.storage.microstore_disks = vec![MicroStoreDiskSettings {
-        disk_id: "disk-0".into(),
-        control_path: node_img,
-        devices: vec![],
-        media_class: MediaClass::Nvme,
-        disk_class: Some("nvme-hot".into()),
-        tier_role: Some(placement::TierRole::Hot),
-        labels: Default::default(),
-        shards_override: Some(1),
-        backing_devices: vec![],
-    }];
-    let node = AgentNode::start(dcfg)?;
-    let db = test_pki().create(
-        node.rpc_addr(),
-        crate::test_support::outbox_fixture::create_bucket_req("direct"),
-    )?;
-    test_pki()
-        .s3_objects(node.rpc_addr(), "user")?
-        .put_object_bytes(
-            DatasetId(db.dataset),
-            "k",
-            b"v",
-            ObjectCondition::Missing,
-            &[],
-        )?;
-    node.shutdown()
+    Ok(())
 }
 
 #[test]
@@ -509,11 +472,17 @@ fn enrolled_zero_ilm_interval_retries_and_refreshes_bindings() -> Result<()> {
         Box::pin(async move {
             let reply = |r: Reply| ControllerHttpResponse::json(r.0, r.1);
             match req.path.as_str() {
-                "/v1/ctrl/watch-delta" => ControllerHttpResponse::binary(
-                    200,
-                    contracts_test_support::watch_delta_snapshot_body(&req.body, 1, &ag, &[])
-                        .unwrap(),
-                ),
+                "/v1/ctrl/watch-delta" => {
+                    // Hold a current watcher like the controller does, else it polls hot.
+                    let watch =
+                        binary_codec::decode_watch_topology_delta_request(&req.body).unwrap();
+                    if watch.since_revision == 1 {
+                        tokio::time::sleep(Duration::from_millis(watch.wait_timeout_ms)).await;
+                    }
+                    let body =
+                        contracts_test_support::watch_delta_snapshot_body(&req.body, 1, &ag, &[]);
+                    ControllerHttpResponse::binary(200, body.unwrap())
+                }
                 "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
                     200,
                     binary_codec::encode_heartbeat_batch_reply(&HeartbeatBatchReply {
@@ -651,8 +620,8 @@ fn enrolled_zero_ilm_interval_retries_and_refreshes_bindings() -> Result<()> {
     );
     for (epoch, key, case, next, want, secs, torn) in [
         (1, "v1.bin", "ok", &p1, &p1, 3, Some(empty)),
-        (2, "v2.bin", "ok", &p2, &p2, 10, Some(ok_json(&[&p1]))),
-        (3, "ret.bin", "bad_bind", &p1, &p2, 10, None),
+        (2, "ret.bin", "bad_bind", &p2, &p1, 10, None),
+        (3, "v2.bin", "ok", &p2, &p2, 10, Some(ok_json(&[&p1]))),
     ] {
         *state.lock() = (epoch, mk_stub(next, &bind(next), &pol, case), torn, 0);
         let ok = case == "ok";

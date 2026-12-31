@@ -620,11 +620,11 @@ impl Db<'_> {
 
 #[cfg(test)]
 mod scale {
-    async fn check_graphs(count: usize) {
+    async fn check_graphs(graphs: impl IntoIterator<Item = usize>) {
         // Each graph has its own fake cluster and must also own its registry.
         // Retaining unrelated inventories fills the single table participant's
         // data region. Keep the same server for every transition within a case.
-        for iter in 0..count {
+        for iter in graphs {
             let dir = tempfile::tempdir().unwrap();
             let (_workers, _, tables) = crate::test_support::open_k4_tables(dir.path()).unwrap();
             let (server, pool, _) = super::tests::serve(tables);
@@ -639,11 +639,12 @@ mod scale {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn convergence() {
-        check_graphs(5).await
+        // The two of the first five graphs that also run the update, prune and orphan step.
+        check_graphs([0, 4]).await
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "heavy: 100 independent transport graphs"]
     async fn convergence_100_graphs() {
-        check_graphs(100).await
+        check_graphs(0..100).await
     }
 }

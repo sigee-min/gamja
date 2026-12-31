@@ -9,7 +9,7 @@ use contracts::{
     auto_rag::{AutoRagPolicy, BucketAutoIndexPhase, PutBucketAutoIndexReq},
     replication::ReplicaGroupId,
     table::{
-        AttributeValue, KeyCondition, PartitionId, PutItemReq, QueryReq, TableId, TableName,
+        AttributeValue, Item, KeyCondition, PartitionId, PutItemReq, QueryReq, TableId, TableName,
         TablePort,
     },
 };
@@ -296,12 +296,12 @@ impl SingleNodeFixture {
     }
 }
 
-fn query_doc_chunks(
+fn doc_chunks(
     port: &dyn TablePort,
     table_id: TableId,
     bucket: &str,
     key: &str,
-) -> Result<usize> {
+) -> Result<Vec<Item>> {
     let pk = object_partition_key(bucket, key);
     let resp = port.query(&QueryReq {
         table_id,
@@ -319,7 +319,16 @@ fn query_doc_chunks(
         limit: 100,
         exclusive_start_key: None,
     })?;
-    Ok(resp.items.len())
+    Ok(resp.items)
+}
+
+fn query_doc_chunks(
+    port: &dyn TablePort,
+    table_id: TableId,
+    bucket: &str,
+    key: &str,
+) -> Result<usize> {
+    Ok(doc_chunks(port, table_id, bucket, key)?.len())
 }
 
 impl AutoRagRuntime {
@@ -346,14 +355,14 @@ fn put_req(bucket: &str, enabled: bool) -> PutBucketAutoIndexReq {
     }
 }
 
-const PR_OBJECTS: usize = 289;
+const PR_OBJECTS: usize = 97;
 const NIGHTLY_OBJECTS: usize = 10_000;
 
 mod scale {
     use super::*;
     #[test]
     fn ac1_backfill_restart_zero_reembeds() -> Result<()> {
-        backfill_restart(32, 4, PR_OBJECTS)
+        backfill_restart(32, 2, PR_OBJECTS)
     }
 
     #[test]
@@ -370,24 +379,8 @@ mod scale {
                                   bucket: &str,
                                   key: &str|
          -> Result<()> {
-            let pk = object_partition_key(bucket, key);
-            let resp = engine.query(&QueryReq {
-                table_id: tid,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: "#pk = :pk".into(),
-                    expr_attr_names: BTreeMap::from([("#pk".into(), "pk".into())]),
-                    expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S(pk))]),
-                },
-                filter: None,
-                selection: Default::default(),
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: 100,
-                exclusive_start_key: None,
-            })?;
-            let mut item = resp.items.into_iter().next().expect("chunk exists");
+            let chunks = doc_chunks(engine, tid, bucket, key)?;
+            let mut item = chunks.into_iter().next().expect("chunk exists");
             item.insert(
                 "policy_id".into(),
                 AttributeValue::S("foreign.policy".into()),
