@@ -410,6 +410,8 @@ impl PgTestClient<tokio_rustls::client::TlsStream<TcpStream>> {
         client_auth: Option<(&[u8], &[u8])>,
     ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let mut tcp = TcpStream::connect(addr).await?;
+        // Like libpq: small frames must not wait for the peer's delayed ACK.
+        tcp.set_nodelay(true)?;
         let mut req = BytesMut::with_capacity(8);
         req.put_i32(8);
         req.put_i32(80_877_103);
