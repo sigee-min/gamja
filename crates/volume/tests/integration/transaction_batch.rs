@@ -105,6 +105,18 @@ fn native_batch_overlay_packing_leases_minimal_pages_and_commit_fault_atomicity(
         );
         drop(retained);
         assert_eq!(store.budget_stats().used_bytes, baseline);
+        // A consumed scan keeps its lease until the iterator goes, read to the end or not.
+        store.transaction(|tx| (0..4u8).try_for_each(|n| tx.put(&[n], &[n; 1000])))?;
+        let baseline = store.budget_stats().used_bytes;
+        for read in [1, 4] {
+            let mut rows = store.scan(None, 4)?.into_entries();
+            assert!(
+                rows.by_ref().take(read).count() == read && (read < 4 || rows.next().is_none())
+            );
+            assert!(store.budget_stats().used_bytes > baseline);
+            drop(rows);
+            assert_eq!(store.budget_stats().used_bytes, baseline);
+        }
     }
     {
         let directory = tempfile::tempdir()?;

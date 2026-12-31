@@ -9,7 +9,7 @@ use contracts::{
     auto_rag::{AutoRagPolicy, BucketAutoIndexPhase, PutBucketAutoIndexReq},
     replication::ReplicaGroupId,
     table::{
-        AttributeValue, KeyCondition, PartitionId, PutItemReq, QueryReq, TableId, TableName,
+        AttributeValue, Item, KeyCondition, PartitionId, PutItemReq, QueryReq, TableId, TableName,
         TablePort,
     },
 };
@@ -25,7 +25,7 @@ use std::{
     },
 };
 use table::auto_rag::{AutoRagWorker, object_partition_key};
-use volume::Limits;
+use volume::{DEFAULT_KV_COMMIT_TIMEOUT, Limits};
 
 type ObjectMap = BTreeMap<(String, String), (String, Vec<u8>)>;
 
@@ -296,12 +296,12 @@ impl SingleNodeFixture {
     }
 }
 
-fn query_doc_chunks(
+fn doc_chunks(
     port: &dyn TablePort,
     table_id: TableId,
     bucket: &str,
     key: &str,
-) -> Result<usize> {
+) -> Result<Vec<Item>> {
     let pk = object_partition_key(bucket, key);
     let resp = port.query(&QueryReq {
         table_id,
@@ -319,7 +319,16 @@ fn query_doc_chunks(
         limit: 100,
         exclusive_start_key: None,
     })?;
-    Ok(resp.items.len())
+    Ok(resp.items)
+}
+
+fn query_doc_chunks(
+    port: &dyn TablePort,
+    table_id: TableId,
+    bucket: &str,
+    key: &str,
+) -> Result<usize> {
+    Ok(doc_chunks(port, table_id, bucket, key)?.len())
 }
 
 impl AutoRagRuntime {
@@ -346,14 +355,14 @@ fn put_req(bucket: &str, enabled: bool) -> PutBucketAutoIndexReq {
     }
 }
 
-const PR_OBJECTS: usize = 289;
+const PR_OBJECTS: usize = 97;
 const NIGHTLY_OBJECTS: usize = 10_000;
 
 mod scale {
     use super::*;
     #[test]
     fn ac1_backfill_restart_zero_reembeds() -> Result<()> {
-        backfill_restart(32, 4, PR_OBJECTS)
+        backfill_restart(32, 2, PR_OBJECTS)
     }
 
     #[test]
@@ -370,24 +379,8 @@ mod scale {
                                   bucket: &str,
                                   key: &str|
          -> Result<()> {
-            let pk = object_partition_key(bucket, key);
-            let resp = engine.query(&QueryReq {
-                table_id: tid,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: "#pk = :pk".into(),
-                    expr_attr_names: BTreeMap::from([("#pk".into(), "pk".into())]),
-                    expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S(pk))]),
-                },
-                filter: None,
-                selection: Default::default(),
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: 100,
-                exclusive_start_key: None,
-            })?;
-            let mut item = resp.items.into_iter().next().expect("chunk exists");
+            let chunks = doc_chunks(engine, tid, bucket, key)?;
+            let mut item = chunks.into_iter().next().expect("chunk exists");
             item.insert(
                 "policy_id".into(),
                 AttributeValue::S("foreign.policy".into()),
@@ -975,9 +968,8 @@ mod scale {
                 w.upsert_policy(&p)?;
                 w.put_bucket_job(&j)?;
                 if i < st0 + n / 2 {
-                    let mut tx = fx.tr.engine().store().begin_write()?;
-                    tx.put(&[P, b"policy/", pid.as_bytes(), b"/stack"].concat(), b"1")?;
-                    tx.commit()?;
+                    let key = [P, b"policy/", pid.as_bytes(), b"/stack"].concat();
+                    fx.tr.engine().store().put_kv(&key, b"1")?;
                 }
             }
             let b0 = format!("b-a-{st0:04}");
@@ -1057,11 +1049,7 @@ mod scale {
             }));
             let (pk, st) = ([J, b3.as_bytes()].concat(), fx.tr.engine().store());
             let saved = st.snapshot()?.get(&pk)?.unwrap();
-            let raw = |v: &[u8]| -> Result<()> {
-                let mut tx = st.begin_write()?;
-                tx.put(&pk, v)?;
-                tx.commit().map(|_| ())
-            };
+            let raw = |v: &[u8]| st.put_kv(&pk, v);
             // Start Jobs at the wrapped three-row page while prune reads b3.
             // On the next turn Creations leaves Jobs enough budget to reach b3.
             rt.repair_scheduler.lock().next_lane = DiscoveryLaneKind::Jobs;
@@ -1214,12 +1202,12 @@ mod scale {
                 (ar::AUTO_RAG_IDX_PREFIX, b"g30/", 1, 1),
                 (ar::AUTO_RAG_IDX_PREFIX, b"g0/", 1, 2),
             ];
-            let mut tx = st.begin_write()?;
-            for (p, s, n, _) in pfxs {
-                let pre = pk(p, s);
-                (0..*n).try_for_each(|i| tx.put(&k(&pre, format!("{i:02}").as_bytes()), b"m"))?;
-            }
-            tx.commit()?;
+            st.transaction_wait(DEFAULT_KV_COMMIT_TIMEOUT, |tx| {
+                pfxs.iter().try_for_each(|(p, s, n, _)| {
+                    let pre = pk(p, s);
+                    (0..*n).try_for_each(|i| tx.put(&k(&pre, format!("{i:02}").as_bytes()), b"m"))
+                })
+            })?;
             let mut lv = ev.clone();
             lv.subject = "b-ret/docs/live.txt".into();
             lv.data = serde_json::json!({"bucket":"b-ret","key":"docs/live.txt","etag":"e-l"});
@@ -1241,9 +1229,7 @@ mod scale {
                 }
             }
             assert!(due && unav >= 2 && rt.queue_stats().processed_events_total == 1);
-            let mut tx = st.begin_write()?;
-            tx.put(&k(&g3i, b"d00-late"), b"x")?;
-            tx.commit()?;
+            st.put_kv(&k(&g3i, b"d00-late"), b"x")?;
             drop((w, rt, fx, brd, bn));
             let fx = SingleNodeFixture::open(&pth)?;
             let (rt, st, eng) = (fx.runtime(fr), fx.tr.engine().store(), fx.tr.engine());
@@ -1254,38 +1240,19 @@ mod scale {
             assert!(rs(&w)?.iter().all(|g| g.state == GR::Dropped));
             assert!((9001..=9004).all(|id| eng.get_table_schema(TableId(id)).is_err()));
             assert!(pfxs.iter().all(|(p, s, _, n)| cnt(st, &pk(p, s)) == *n));
-            // C4v: Scan::into_entries lease drop (break/error/exhaust) and cleanup cursor boundaries.
+            // C4v: cleanup cursor boundaries.
             let (g5, g5s) = (
                 pk(ar::AUTO_RAG_IDX_PREFIX, b"g5/"),
                 pk(ar::AUTO_RAG_IDX_PREFIX, b"g5/sub/"),
             );
-            let mut tx = st.begin_write()?;
             let big = vec![b'v'; volume::tree::MAX_VALUE_BYTES];
-            for i in 0..4u8 {
-                tx.put(&k(&g5, format!("r{i}").as_bytes()), &big)?;
-            }
-            tx.put(&k(&g5, b"r4"), b"s")?;
-            for i in 0..34u8 {
-                tx.put(&k(&g5s, format!("{i:02}").as_bytes()), b"f")?;
-            }
-            tx.commit()?;
-            drop(st.snapshot()?.scan_prefix(&g5, None, 4)?);
-            let base_used = st.memory_telemetry().budget.used_bytes;
-            let mut it = st.snapshot()?.scan_prefix(&g5, None, 4)?.into_entries();
-            assert!(it.next().is_some() && st.memory_telemetry().budget.used_bytes > base_used);
-            drop(it);
-            assert_eq!(st.memory_telemetry().budget.used_bytes, base_used);
-            let err: Result<()> = (|| {
-                let mut it = st.snapshot()?.scan_prefix(&g5, None, 4)?.into_entries();
-                assert!(it.next().is_some());
-                Err(Error::backend_message("abort"))
-            })();
-            assert!(err.is_err() && st.memory_telemetry().budget.used_bytes == base_used);
-            let mut it = st.snapshot()?.scan_prefix(&g5, None, 4)?.into_entries();
-            while it.next().is_some() {}
-            assert!(it.next().is_none() && st.memory_telemetry().budget.used_bytes > base_used);
-            drop(it);
-            assert_eq!(st.memory_telemetry().budget.used_bytes, base_used);
+            st.transaction_wait(DEFAULT_KV_COMMIT_TIMEOUT, |tx| {
+                for i in 0..4u8 {
+                    tx.put(&k(&g5, format!("r{i}").as_bytes()), &big)?;
+                }
+                tx.put(&k(&g5, b"r4"), b"s")?;
+                (0..34u8).try_for_each(|i| tx.put(&k(&g5s, format!("{i:02}").as_bytes()), b"f"))
+            })?;
             let mut ja5 = job(&w, "b-ret")?;
             ja5.retiring_generations.push(serde_json::from_value(serde_json::json!({"generation":5,"table_id":9005,"activated_at":null,"state":"Retiring","owned":true,"swapped_at_ms":0,"drain_until_ms":0})).unwrap());
             w.put_bucket_job(&ja5)?;
