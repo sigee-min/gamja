@@ -1114,7 +1114,7 @@ pub(crate) fn boot_replicated_agents(
     addrs: [SocketAddr; 3],
     metrics: [SocketAddr; 3],
     logs: &Path,
-) -> (ReplClusterCfg, [ProcessGuard; 3]) {
+) -> (ReplClusterCfg, [ProcessGuard; 3], usize, AuthorityTerm) {
     let (mut cfgs, mut pkis) = (Vec::with_capacity(3), Vec::with_capacity(3));
     for i in 0..3usize {
         let (nid, ndir) = (
@@ -1145,22 +1145,23 @@ pub(crate) fn boot_replicated_agents(
         issue_token_rpc(cc, PeerRole::Agent, "agent-3"),
     ];
     // No member is ready before the group elects a leader: start them together.
-    let [a1, a2, a3] = thread::scope(|scope| {
+    let agents = thread::scope(|scope| {
         let (rcfg, toks) = (&rcfg, &toks);
         let start = |i: usize| {
             scope.spawn(move || spawn_repl_agent(i, rcfg, ctrl_o, Some(&toks[i]), metrics[i], logs))
         };
         [0, 1, 2].map(start).map(|agent| agent.join().unwrap())
     });
-    wait_until(15, "3 repl agents", || {
+    // Any member may win: the caller learns the leader and its term.
+    let (leader, term) = wait_until(15, "3 repl agents", || {
         let s = cc.cluster_snapshot().ok()?;
-        (s.agents.len() == 3
-            && s.replica_groups.len() == 1
-            && s.replica_groups[0].members.len() == 3
-            && s.replica_groups[0].leader_replica == rids[0])
-            .then_some(())
+        let [g] = s.replica_groups.as_slice() else {
+            return None;
+        };
+        let leader = rids.iter().position(|id| *id == g.leader_replica)?;
+        (s.agents.len() == 3 && g.members.len() == 3).then_some((leader, g.term))
     });
-    (rcfg, [a1, a2, a3])
+    (rcfg, agents, leader, term)
 }
 
 fn spawn_s3(tag: &str, a: SocketAddr, m: SocketAddr, auth: &str, logs: &Path) -> ProcessGuard {
@@ -1766,7 +1767,9 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         let (mut ctrl_p, co, pki) = init_single_controller(dir.path(), a[0], a[1], "msa-tier1", 61, &logs);
         let cc = ControllerClient::connect_mtls_files(vec![co.clone()], &pki).unwrap();
         let (grp, rids) = (id_group(61), [id_replica(11), id_replica(12), id_replica(13)]);
-        let (rcfg, [mut a1, mut a2, mut a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rids, ag_a, ag_m, &logs);
+        let (rcfg, mut agents, lead, lterm) = boot_replicated_agents(dir.path(), &co, &cc, grp, rids, ag_a, ag_m, &logs);
+        let followers = [(lead + 1) % 3, (lead + 2) % 3];
+        let (lnode, fnode) = (format!("agent-{}", lead + 1), format!("agent-{}", followers[0] + 1));
         let mut conp = spawn_console(SiblingBin::ConsoleAdmin, "t1", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-t1"), &dir.path().join("pki-con")), &logs);
         let mut s3p = spawn_s3("t1", a[8], a[9], &cauth(&co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-t1"), &dir.path().join("pki-s3")), &logs);
         let edge = EdgePeerClient::enroll(&cc, &co, "edge-1");
@@ -1776,19 +1779,19 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         let (s3_ak, s3_sk) = create_sa(&http, &con_o, &ck, &csrf, "tier1-s3", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#).await;
         let snap: Value = http.send(HttpRequest::get(format!("{con_o}/console/api/cluster/snapshot")).header("cookie", &ck).unwrap()).await.unwrap().json().unwrap();
         assert!(snap["mode"] == "cluster" && snap["agents"].as_array().unwrap().len() == 3 && snap["replica_groups"][0]["quorum_size"] == 2);
-        let a1t = snap["agents"].as_array().unwrap().iter().find(|x| x["node_id"] == "agent-1").unwrap();
-        assert!(matches!(a1t["disk"]["gc_adaptive_threshold_percent"].as_u64(), Some(50 | 70 | 85)) && a1t["replication"]["auto_seal"]["sealed_segments_total"].is_u64() && a1t["replication"]["left_behind_shards"].is_u64());
+        let lt = snap["agents"].as_array().unwrap().iter().find(|x| x["node_id"] == lnode.as_str()).unwrap();
+        assert!(matches!(lt["disk"]["gc_adaptive_threshold_percent"].as_u64(), Some(50 | 70 | 85)) && lt["replication"]["auto_seal"]["sealed_segments_total"].is_u64() && lt["replication"]["left_behind_shards"].is_u64());
         assert_eq!(http.send(HttpRequest::post(format!("{con_o}/console/api/admin/ops/preview")).header("origin", &con_o).unwrap().header("cookie", &ck).unwrap().header("x-csrf-token", "bad").unwrap().header("content-type", "application/json").unwrap().body(r#"{"op":{"action":"gc_trigger","target_node_id":"agent-1","dry_run":true}}"#)).await.unwrap().status, 401);
         for op in [
-            json!({"action":"gc_trigger","target_node_id":"agent-1","dry_run":true}),
-            json!({"action":"repl_reconcile","target_node_id":"agent-1"}),
-            json!({"action":"node_cordon","target_node_id":"agent-2","reason":"e2e"}),
-            json!({"action":"node_uncordon","target_node_id":"agent-2","reason":"e2e"}),
+            json!({"action":"gc_trigger","target_node_id":lnode,"dry_run":true}),
+            json!({"action":"repl_reconcile","target_node_id":lnode}),
+            json!({"action":"node_cordon","target_node_id":fnode,"reason":"e2e"}),
+            json!({"action":"node_uncordon","target_node_id":fnode,"reason":"e2e"}),
         ] {
             exec_2step(&http, &con_o, &ck, &csrf, op.clone()).await;
             if matches!(op["action"].as_str(), Some("node_cordon" | "node_uncordon")) {
-                let a2 = cc.cluster_snapshot().unwrap().agents.into_iter().find(|x| x.node_id == "agent-2").unwrap();
-                assert!(a2.node_state == if op["action"] == "node_cordon" { NodeState::Cordoned } else { NodeState::Active } && a2.disks.iter().all(|d| d.healthy), "{}", op["action"]);
+                let f = cc.cluster_snapshot().unwrap().agents.into_iter().find(|x| x.node_id == fnode).unwrap();
+                assert!(f.node_state == if op["action"] == "node_cordon" { NodeState::Cordoned } else { NodeState::Active } && f.disks.iter().all(|d| d.healthy), "{}", op["action"]);
             }
         }
         let issued = exec_2step(&http, &con_o, &ck, &csrf, json!({"action":"join_token_issue","role":"gateway_s3","node_hint":"tmp","ttl_secs":300,"max_uses":1})).await;
@@ -1800,14 +1803,14 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         for (p, b) in fix { assert_eq!(s3(&edge, a[8], &s3_ak, &s3_sk, "PUT", p, b).await.0, 200); }
         let (ca, cert, key) = read_pki_bundle(&pki);
         let ag_cli = |addr: SocketAddr| AgentClient::with_tls(ClientConfig::mtls(addr), &ca, &cert, &key).unwrap();
-        assert!(ag_cli(ag_a[1]).status().unwrap().applied_order.max(ag_cli(ag_a[2]).status().unwrap().applied_order) >= 3);
-        wait_until(5, "followers apply", || (ag_cli(ag_a[1]).status().unwrap().applied_order >= 3 && ag_cli(ag_a[2]).status().unwrap().applied_order >= 3).then_some(()));
+        assert!(followers.iter().any(|&i| ag_cli(ag_a[i]).status().unwrap().applied_order >= 3));
+        wait_until(5, "followers apply", || followers.iter().all(|&i| ag_cli(ag_a[i]).status().unwrap().applied_order >= 3).then_some(()));
 
-        a1.kill_and_wait();
+        agents[lead].kill_and_wait();
         let (nidx, pterm) = wait_until(15, "Tier 1 failover", || {
             let s = cc.cluster_snapshot().ok()?;
             let g = &s.replica_groups[0];
-            (g.term >= AuthorityTerm(2) && g.leader_replica != rids[0] && !g.sub_quorum_fail_closed
+            (g.term > lterm && g.leader_replica != rids[lead] && !g.sub_quorum_fail_closed
                 && s.agents.iter().any(|x| x.replica_id == g.leader_replica && x.role == ReplicaRole::Primary && x.node_state == NodeState::Active))
                 .then(|| (rids.iter().position(|id| *id == g.leader_replica).unwrap(), g.term))
         });
@@ -1836,19 +1839,20 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         // Include the acknowledged post-failover write. Background outbox
         // commits after catch-up cannot be compared to an earlier follower read.
         let committed_before_rejoin = ag_cli(ag_a[nidx]).status().unwrap().committed_order;
-        let mut a1_re = spawn_repl_agent(0, &rcfg, &co, None, ag_m[0], &logs);
-        let ost = ag_cli(ag_a[0]).status().unwrap();
+        agents[lead] = spawn_repl_agent(lead, &rcfg, &co, None, ag_m[lead], &logs);
+        let ost = ag_cli(ag_a[lead]).status().unwrap();
         assert_eq!(ost.role, ReplicaRole::Follower);
         assert!(ost.last_term >= pterm);
         assert!(ost.applied_order >= committed_before_rejoin, "follower at {}, committed before rejoin {committed_before_rejoin}", ost.applied_order);
-        let (_, node_cert, node_key) = read_pki_bundle(&rcfg.pkis[0]);
+        let (_, node_cert, node_key) = read_pki_bundle(&rcfg.pkis[lead]);
         let rc = ReplicationClient::with_tls(rids[nidx], ClientConfig::mtls(ag_a[nidx]), &ca, &node_cert, &node_key).unwrap();
-        assert_eq!(rc.read_fence(ReadFenceRequest { group: grp, term: AuthorityTerm(1), leader: rids[0], read_order: 0 }).unwrap(), ReadFenceReply::StaleTerm { current_term: pterm });
+        assert_eq!(rc.read_fence(ReadFenceRequest { group: grp, term: lterm, leader: rids[lead], read_order: 0 }).unwrap(), ReadFenceReply::StaleTerm { current_term: pterm });
         let (sca, scert, skey) = read_pki_bundle(&dir.path().join("pki-s3"));
-        assert!(ObjectClient::with_tls(ClientConfig::mtls(ag_a[0]), 1, &sca, &scert, &skey).unwrap().with_scope("user").unwrap().put_object_bytes(DatasetId(10), "stale", b"no", ObjectCondition::Any, &[]).is_err());
+        assert!(ObjectClient::with_tls(ClientConfig::mtls(ag_a[lead]), 1, &sca, &scert, &skey).unwrap().with_scope("user").unwrap().put_object_bytes(DatasetId(10), "stale", b"no", ObjectCondition::Any, &[]).is_err());
 
-        a1_re.kill_and_wait();
-        let sidx = if nidx == 1 { a2.kill_and_wait(); 2 } else { a3.kill_and_wait(); 1 };
+        agents[lead].kill_and_wait();
+        agents[nidx].kill_and_wait();
+        let sidx = 3 - lead - nidx;
         let tsub = wait_until(12, "subquorum", || { let s = cc.cluster_snapshot().ok()?; s.replica_groups[0].sub_quorum_fail_closed.then_some(s.replica_groups[0].term) });
         let adv0 = cc.list_audit(&AuditListRequest { after_seq: 0, limit: 128 }).unwrap().entries.iter().filter(|e| e.action == "cluster_epoch_advance").count();
         thread::sleep(Duration::from_millis(700));
@@ -1935,7 +1939,7 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
 
         conp.terminate_and_wait();
         s3p.terminate_and_wait();
-        if sidx == 1 { a2.terminate_and_wait(); } else { a3.terminate_and_wait(); }
+        agents[sidx].terminate_and_wait();
         ctrl_p.terminate_and_wait();
     });
 }
