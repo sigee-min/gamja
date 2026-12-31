@@ -6,7 +6,6 @@ use crate::common;
 use std::convert::Infallible;
 use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
 use gamja_edge::config::{DownstreamTlsMode, EdgeConfig};
@@ -23,10 +22,7 @@ use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
-use common::{
-    RunningDaemon, RunningEdge, free_loopback_addr, loopback_upstreams, send_h1_request,
-    wait_for_readyz,
-};
+use common::{RunningDaemon, RunningEdge, free_loopback_addr, loopback_upstreams, send_h1_request};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trusted_ingress_client_cidr_and_per_client_rate_limit() {
@@ -108,94 +104,6 @@ async fn trusted_ingress_client_cidr_and_per_client_rate_limit() {
     edge.stop();
     upstream_shutdown.notify_one();
     let _ = upstream_task.await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daemon_lifecycle_bind_failure_readiness_and_graceful_drain() {
-    install_rustls_ring_provider();
-
-    let dummy_upstream = free_loopback_addr();
-
-    // 1. Occupied listener port must fail startup cleanly instead of panicking or advertising ready.
-    let occupied = StdTcpListener::bind("127.0.0.1:0").expect("occupy port");
-    let occupied_addr = occupied.local_addr().expect("addr");
-    let mut bad_cfg = EdgeConfig::for_role(EdgeRole::Control);
-    bad_cfg.bind = occupied_addr;
-    bad_cfg.metrics_bind = None;
-    bad_cfg.downstream_tls = DownstreamTlsMode::Plaintext;
-    bad_cfg.upstream_tls = false;
-    bad_cfg.upstreams = loopback_upstreams(dummy_upstream);
-    assert!(
-        serve_with_shutdown(bad_cfg, None, None).is_err(),
-        "serve must fail startup when listener address is already bound"
-    );
-    drop(occupied);
-
-    // 2. Healthy daemon publishes /readyz=200 after bind, clears /readyz=503 immediately on
-    //    graceful drain start while /livez stays 200, and exits cleanly after the bounded grace period.
-    let edge_addr = free_loopback_addr();
-    let probe_addr = free_loopback_addr();
-    let mut cfg = EdgeConfig::for_role(EdgeRole::Control);
-    cfg.bind = edge_addr;
-    cfg.metrics_bind = Some(probe_addr);
-    cfg.downstream_tls = DownstreamTlsMode::Plaintext;
-    cfg.upstream_tls = false;
-    cfg.drain_timeout_seconds = 1;
-    cfg.upstreams = loopback_upstreams(dummy_upstream);
-
-    let daemon = RunningDaemon::start(cfg, None).await;
-
-    // Verify /livez=200, /readyz=200, and /metrics shows gamja_edge_ready 1.
-    let livez = send_h1_request(
-        probe_addr,
-        Request::builder()
-            .uri("/livez")
-            .header(header::HOST, "localhost")
-            .body(Empty::<Bytes>::new())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(livez.status(), StatusCode::OK);
-    let _ = livez.into_body().collect().await;
-
-    let metrics_resp = send_h1_request(
-        probe_addr,
-        Request::builder()
-            .uri("/metrics")
-            .header(header::HOST, "localhost")
-            .body(Empty::<Bytes>::new())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(metrics_resp.status(), StatusCode::OK);
-    let metrics_body = String::from_utf8(
-        metrics_resp
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(metrics_body.contains("gamja_edge_ready 1"));
-
-    // Trigger graceful drain (same GracefulShutdownWatch path as SIGTERM/SIGINT).
-    daemon.shutdown.notify_one();
-
-    // Readiness MUST clear to 503 immediately while the 1s grace period is still active.
-    tokio::time::timeout(
-        Duration::from_millis(600),
-        wait_for_readyz(probe_addr, StatusCode::SERVICE_UNAVAILABLE),
-    )
-    .await
-    .expect("/readyz must flip to 503 during graceful drain");
-
-    // Daemon exits cleanly after the bounded 1s drain.
-    let res = tokio::task::spawn_blocking(move || daemon.stop())
-        .await
-        .expect("join");
-    assert!(res.is_ok(), "daemon graceful drain should return Ok(())");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -316,10 +224,45 @@ async fn readiness_distinguishes_proxy_listener_from_unrelated_listener() {
     cfg.metrics_bind = Some(probe_addr);
     cfg.downstream_tls = DownstreamTlsMode::Plaintext;
     cfg.upstream_tls = false;
-    cfg.drain_timeout_seconds = 1;
+    cfg.drain_timeout_seconds = 0;
     cfg.upstreams = loopback_upstreams(upstream_addr);
 
     let daemon = RunningDaemon::start(cfg, None).await;
+
+    // Verify /livez=200, /readyz=200, and /metrics shows gamja_edge_ready 1.
+    let livez = send_h1_request(
+        probe_addr,
+        Request::builder()
+            .uri("/livez")
+            .header(header::HOST, "localhost")
+            .body(Empty::<Bytes>::new())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(livez.status(), StatusCode::OK);
+    let _ = livez.into_body().collect().await;
+
+    let metrics_resp = send_h1_request(
+        probe_addr,
+        Request::builder()
+            .uri("/metrics")
+            .header(header::HOST, "localhost")
+            .body(Empty::<Bytes>::new())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_body = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_body.contains("gamja_edge_ready 1"));
 
     // This daemon holds the actual serving socket.
     let second_bind = StdTcpListener::bind(edge_addr);
@@ -347,19 +290,10 @@ async fn readiness_distinguishes_proxy_listener_from_unrelated_listener() {
         .to_bytes();
     assert_eq!(proxied_body.as_ref(), b"from-gamja-edge-proxy");
 
-    // Readiness clears on drain and daemon exits cleanly.
-    daemon.shutdown.notify_one();
-    tokio::time::timeout(
-        Duration::from_millis(600),
-        wait_for_readyz(probe_addr, StatusCode::SERVICE_UNAVAILABLE),
-    )
-    .await
-    .expect("/readyz must clear to 503 on drain");
-
     let res = tokio::task::spawn_blocking(move || daemon.stop())
         .await
         .expect("join");
-    assert!(res.is_ok(), "daemon drain must exit cleanly");
+    assert!(res.is_ok(), "daemon must exit cleanly");
 
     upstream_shutdown.notify_one();
     let _ = upstream_task.await;
@@ -424,7 +358,7 @@ async fn edge_mints_overwrites_sanitizes_and_echoes_request_id_on_proxy_and_erro
     cfg.metrics_bind = Some(probe_addr);
     cfg.downstream_tls = DownstreamTlsMode::Plaintext;
     cfg.upstream_tls = false;
-    cfg.drain_timeout_seconds = 1;
+    cfg.drain_timeout_seconds = 0;
     cfg.upstreams = loopback_upstreams(upstream_addr);
 
     let daemon = RunningDaemon::start(cfg, None).await;

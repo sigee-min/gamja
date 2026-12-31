@@ -193,6 +193,7 @@ async fn spawn_mtls_upstream(
                 let _ = tls.flush().await;
                 if let Some(gate) = hold {
                     gate.notified().await;
+                    let _ = tls.write_all(b"END").await;
                 }
             });
         }
@@ -621,7 +622,7 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
         per_ip: Arc::clone(&per_ip_b),
         preauth_timeout: Duration::from_secs(2),
         connect_timeout: Duration::from_secs(2),
-        drain_timeout: Duration::from_secs(2),
+        drain_timeout: Duration::from_millis(100),
         metrics: EdgeMetrics::new(true, Some(upstream_tls)),
     });
     let server_task_b = tokio::spawn(serve_tcp_listener(listener_b, shared_b, shutdown_rx_b));
@@ -666,14 +667,14 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
     g3.read_exact(&mut rg3).await.expect("rg3");
     assert_eq!(&rg3, b"OK:6");
 
-    drop(g2);
-    drop(g3);
-    hold.notify_waiters();
-    wait_permits(&sem_b, 2).await;
+    // The drain ends at its limit although g2 and g3 stay open, and releases their slots.
+    let _ = shutdown_tx_b.send(true);
+    tokio::time::timeout(Duration::from_secs(2), server_task_b)
+        .await
+        .expect("drain must end at its limit")
+        .expect("shutdown b");
     assert_eq!(per_ip_b.tracked_ips(), 0);
     assert_eq!(sem_b.available_permits(), 2);
-    let _ = shutdown_tx_b.send(true);
-    server_task_b.await.expect("shutdown b");
 }
 
 #[test]
@@ -761,7 +762,7 @@ async fn data_role_full_lifecycle_readyz_and_graceful_drain() {
         auto_cert_dir: dir.path().join("auto"),
     };
     cfg.upstream_tls = true;
-    cfg.drain_timeout_seconds = 3;
+    cfg.drain_timeout_seconds = 1;
     cfg.tcp.pgwire = Some(TcpListenerConfig::new(
         pg_addr,
         UpstreamTarget::new(up_pg.to_string(), "gamja-gw-rdb"),
@@ -794,12 +795,19 @@ async fn data_role_full_lifecycle_readyz_and_graceful_drain() {
     shutdown.notify_one();
     common::wait_for_readyz(probe_addr, StatusCode::SERVICE_UNAVAILABLE).await;
 
-    // Release in-flight connection so graceful drain finishes cleanly
-    drop(tls);
-    hold.notify_waiters();
-
-    let res = tokio::task::spawn_blocking(move || server_thread.join().expect("join"))
+    // The open session still carries its last bytes 0.2 s into the 1 s drain.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    hold.notify_one();
+    let mut last = [0u8; 3];
+    tls.read_exact(&mut last)
         .await
+        .expect("drain must not cut an open session");
+    assert_eq!(&last, b"END");
+
+    let join = tokio::task::spawn_blocking(move || server_thread.join().expect("join"));
+    let res = tokio::time::timeout(Duration::from_secs(5), join)
+        .await
+        .expect("drain must end by itself")
         .expect("blocking join");
     assert!(res.is_ok(), "graceful drain must exit cleanly: {res:?}");
 }
