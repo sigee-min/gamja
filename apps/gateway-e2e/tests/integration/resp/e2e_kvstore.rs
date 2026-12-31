@@ -627,7 +627,7 @@ async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
         gamja_gateway::kvstore::PREAUTH_MIN_CONN_CHARGE
     );
     assert_eq!(c1.cmd(&["SET", "after-auth", "1"]).await, RespValue::ok());
-    let (mut closed, mut last_pong) = (false, opened);
+    let mut closed = None;
     for _ in 0..40 {
         c2.write_cmd(&["PING"]).await;
         if c2
@@ -635,14 +635,13 @@ async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
             .await
             .is_none()
         {
-            closed = true;
+            closed = Some(opened.elapsed());
             break;
         }
-        last_pong = std::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(closed, "pre-auth session must close at auth deadline");
-    assert!(last_pong - opened >= Duration::from_millis(1_500));
+    let closed = closed.expect("pre-auth session must close at auth deadline");
+    assert!(closed >= Duration::from_millis(1_500), "closed too early");
     crate::stack_support::wait_until(
         Duration::from_secs(10),
         Duration::from_millis(20),
