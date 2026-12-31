@@ -20,7 +20,7 @@ def run(plan):
             env = dict(os.environ, TMPDIR=tmp, GAMJA_TEST_FAST_SYNC="0")
             data = json.loads(subprocess.check_output(
                 ["cargo", "nextest", "list", *args, "--message-format", "json"], env=env))
-            selected = {key for key, case in tiers.cases(data) if case["filter-match"]["status"] == "matches"}
+            selected = {key for key, case in tiers.cases(data) if tiers.matches(case)}
             if profile == "heavy":
                 inventory = json.loads(subprocess.check_output([
                     "cargo", "nextest", "list", "--config-file", str(tiers.CONFIG), "--locked",
