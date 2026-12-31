@@ -248,7 +248,6 @@ describe('lib/format.ts SSOT formatters', () => {
       expect(statusLabel(null)).toBe('Unknown');
       expect(statusLabel('')).toBe('Unknown');
       expect(statusLabel('sub_quorum_fail_closed')).toBe('Sub-quorum fail-closed');
-      expect(statusLabel('custom_phase')).toBe('custom_phase');
 
       for (const state of ['failed', 'unreachable', 'pin_expired', 'tampered', 'error']) {
         expect(statusTone(state)).toBe('danger');
@@ -263,7 +262,9 @@ describe('lib/format.ts SSOT formatters', () => {
         expect(statusTone(state)).toBe('success');
       }
       expect(statusTone('running')).toBe('neutral');
-      expect(statusTone('custom_phase')).toBe('neutral');
+      for (const state of ['custom_phase', 'constructor', 'toString', '__proto__']) {
+        expect([statusLabel(state), statusTone(state)]).toEqual([state, 'neutral']);
+      }
     });
   });
 });

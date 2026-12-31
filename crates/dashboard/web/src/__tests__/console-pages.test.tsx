@@ -14,6 +14,7 @@ import {
   USER_PAGES,
 } from '@/components/layout/consoleNav';
 import { DiagnosticsModals } from '@/components/modals/DiagnosticsModals';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { formatAdminHashRoute, parseAdminHashRoute } from '@/lib/adminRouting';
 import { DICT, setLocale } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
@@ -208,4 +209,21 @@ describe('header, sidebar and Quick Open render the same localized label', () =>
       unmount();
     }
   });
+});
+
+it.each([
+  [{ state: 'fenced' }, 'Fenced', '격리됨', 'text-bad', 'fill-bad'],
+  [{ state: 'applied' }, 'applied', '적용됨', 'text-ink', 'fill-ink3'],
+  [{ state: 'provisioning' }, 'provisioning', 'provisioning', 'text-warn', 'fill-warn'],
+  [{ state: null }, 'Unknown', '알 수 없음', 'text-ink3', 'fill-ink3'],
+  [{ state: 'ready', label: '' }, '', '', 'text-ink', 'fill-ok'],
+  [{ state: 'ready', textOnly: true }, 'Ready', '준비됨', 'text-ink', undefined],
+])('renders the status %o in the locale of each render', (props, en, ko, text, mark) => {
+  const { container, rerender } = render(<StatusLabel {...props} />);
+  expect(container.textContent).toBe(en);
+  expect(container.firstElementChild).toHaveClass(text);
+  expect(container.querySelector('svg')?.getAttribute('class')?.split(' ').pop()).toBe(mark);
+  setLocale('ko');
+  rerender(<StatusLabel {...props} />);
+  expect(container.textContent).toBe(ko);
 });
