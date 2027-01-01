@@ -217,6 +217,19 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                         );
                     }
                 };
+                // The same write with no collection beside it.
+                let mut idle = Duration::ZERO;
+                for n in 0..16 {
+                    let write = Instant::now();
+                    shards[1].runtime().user_objects().put_object_bytes(
+                        DatasetId(200),
+                        &format!("idle-{n}"),
+                        b"x",
+                        ObjectCondition::Any,
+                        &[],
+                    )?;
+                    idle = idle.max(write.elapsed());
+                }
                 let healthy = collect(&[1, 2])?;
                 // The short budget really is shorter than one mark.
                 assert!(rate.is_none() || healthy.0 > 3);
@@ -228,7 +241,7 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                 let repaired = collect(&[0])?;
                 let snapshot = housekeeping.online_gc_snapshot();
                 eprintln!(
-                    "budget_ms={mark_timeout_ms} healthy={healthy:?} repaired={repaired:?} \
+                    "budget_ms={mark_timeout_ms} idle={idle:?} healthy={healthy:?} repaired={repaired:?} \
                      oldest_pin_secs={} reclaimed={} last={:?}",
                     snapshot.oldest_pinned_snapshot_age_secs,
                     snapshot.reclaimed_bytes_total,
