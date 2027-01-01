@@ -11,7 +11,7 @@
 //! Run with `UPDATE_TS_CONTRACTS=1` to intentionally regenerate the fixture after
 //! deliberate contract updates.
 
-use super::common::{DirectHarness, Session};
+use super::common::{DirectHarness, Session, TlsClusterHarness, seeded_docs_vec_table};
 use bytes::Bytes;
 use contracts::{
     agent::{CapacityAnalysisDto, DeviceTelemetry, DiskGcStats, ElasticMemoryStats, NodeState},
@@ -46,8 +46,9 @@ use contracts::{
     table::{
         AttributeType, AttributeValue, DistanceMetric, ExecutionPath, HybridQueryResp,
         HybridScoredItem, KeyAttribute, KeyScalar, MultiVectorIndexSpec, MultiVectorQueryResp,
-        PayloadFieldType, PayloadIndexSpec, QuantizationKind, QueryPlanInfo, ScoredTableItem,
-        TableId, TableKey, TableMetricsSnapshot, TableTelemetrySummary, VectorIndexSpec,
+        PartitionDirectoryPort, PayloadFieldType, PayloadIndexSpec, QuantizationKind,
+        QueryPlanInfo, ScoredTableItem, TableId, TableKey, TableMetricsSnapshot,
+        TableTelemetrySummary, VectorIndexSpec,
     },
     unified_view::{
         ProjectionId, ProjectionMode, ProjectionRbacScope, ProjectionRef, ProjectionSource,
@@ -68,6 +69,7 @@ use gamja_console::wire::{
 };
 use model::{Error, Result};
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -92,6 +94,7 @@ struct WireContractsFixture {
     table_overview_view: TableOverviewView,
     table_overview_view_null_metrics: TableOverviewView,
     table_telemetry_summary: TableTelemetrySummary,
+    hybrid_search_request: serde_json::Value,
     hybrid_search_response: HybridSearchResp,
     multivec_search_response: MultiVecSearchResp,
     cluster_telemetry_summary: ClusterTelemetrySummary,
@@ -1158,6 +1161,16 @@ fn sample_vector_search_responses() -> (HybridSearchResp, MultiVecSearchResp) {
     (hybrid, multivec)
 }
 
+/// What the vector workbench sends for an exact match on the typed text ` 007 `.
+fn sample_hybrid_search_request() -> Value {
+    json!({
+        "dense_index": "vec_idx", "dense_vector": [0.1, 0.2, 0.3, 0.4],
+        "sparse_index": null, "text_query": null, "fusion": null,
+        "payload_filter": {"Eq": {"attribute": "tenant", "value": {"Keyword": " 007 "}}},
+        "top_k": 10, "include_item": true, "explain": true
+    })
+}
+
 async fn build_fixture() -> Result<WireContractsFixture> {
     let (hybrid_search_response, multivec_search_response) = sample_vector_search_responses();
     let (auto_rag_policy, auto_rag_status_reply, auto_rag_replay_reply) = sample_auto_rag()?;
@@ -1180,6 +1193,7 @@ async fn build_fixture() -> Result<WireContractsFixture> {
         table_overview_view: sample_table_overview(true)?,
         table_overview_view_null_metrics: sample_table_overview(false)?,
         table_telemetry_summary: sample_table_telemetry(),
+        hybrid_search_request: sample_hybrid_search_request(),
         hybrid_search_response,
         multivec_search_response,
         cluster_telemetry_summary: sample_cluster_telemetry()?,
@@ -1239,4 +1253,66 @@ async fn console_wire_contracts_match_committed_ts_fixture() -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn every_vector_route_reads_only_the_contract_forms() -> Result<()> {
+    let h = TlsClusterHarness::start("pw-vector-123", None, true).await?;
+    let mut schema = seeded_docs_vec_table().get_table_schema(TableId(7))?;
+    schema.id = TableId(77);
+    h.tables.create_table(&schema)?;
+    let admin = Session::login_local(&h.origin, "pw-vector-123").await;
+
+    let eq = |value: Value| json!({"Eq":{"attribute":"price","value":value}});
+    let nested = |n| (0..n).fold(eq(json!({"Int":1})), |p, _| json!({"Or":[p]}));
+    let numbers = r#"[{"Int":-3},{"Float":0.5},{"Float":1e21},{"Int":9007199254740992},{"Float":9223372036854775808}]"#;
+    let numbers: Vec<Value> = serde_json::from_str(numbers).unwrap();
+    let good = numbers
+        .into_iter()
+        .map(eq)
+        .chain([nested(15), Value::Null])
+        .map(|f| (f, true));
+    let loose = r#"[{"eq":{"attribute":"a","value":{"Int":1}}},{"and":[{"BoolEq":{"attribute":"a","value":true}}]},{"Or":[]},
+        {"In":{"attribute":"a","values":["x"]}},{"Range":{"attribute":"a","min":"1"}},{"Range":{"attribute":"a"}},
+        {"bool_eq":{"attribute":"a","value":true}},{"tag_contains_any":{"attribute":"a","tags":["x"]}}]"#;
+    let mut bad: Vec<Value> = serde_json::from_str(loose).unwrap();
+    bad.extend([json!("x"), json!(5), json!(0.5), json!(true)].map(eq));
+    bad.extend([json!({"Or":[eq(json!(5))]}), nested(16)]);
+    let filters = good.chain(bad.into_iter().map(|f| (f, false)));
+    let mut cases: Vec<_> = filters
+        .map(|(f, ok)| (json!({"payload_filter":f}), ok))
+        .collect();
+    cases.extend([(json!({}), true), (json!({"explain":false}), true)]);
+    let multi = json!({"index_name":"mv_colbert","query_vectors":[[0.5]]});
+    let text = json!({"dense_index":" ","sparse_index":"bm25_body","text_query":"nvme"});
+    let fusions = r#"["rrf",{"Rrf":{}},{"rrf":{"k":60}},{"type":"rrf"},{"Rrf":{"k":0}},{"strategy":"linear","dense_weight":1,"sparse_weight":1},
+        {"WeightedLinear":{"dense_weight":-1,"sparse_weight":2}},{"WeightedLinear":{"dense_weight":0,"sparse_weight":0}}]"#;
+    let fusions: Vec<Value> = serde_json::from_str(fusions).unwrap();
+    // The bootstrap admin may not sign a search, so a decoded user hybrid request ends with 401.
+    for (route, base, accepted) in [
+        ("tables/docs-vec/multivec-search", &multi, 200),
+        ("user/tables/docs-vec/multivec-search", &multi, 200),
+        ("tables/docs-vec/hybrid-search", &text, 200),
+        ("user/tables/docs-vec/hybrid-search", &text, 401),
+    ] {
+        if base == &text && accepted == 200 {
+            cases.push((sample_hybrid_search_request(), true));
+            cases.extend(fusions.iter().map(|f| (json!({"fusion":f}), false)));
+        }
+        for (case, ok) in &cases {
+            let mut body = base.clone();
+            let fields = body.as_object_mut().unwrap();
+            fields.extend(case.as_object().unwrap().clone());
+            let reply = admin
+                .post(&format!("/console/api/{route}"), &body.to_string())
+                .await;
+            let status = if *ok { accepted } else { 400 };
+            assert_eq!(reply.status, status, "{route} {case}: {:?}", reply.text());
+            if status == 200 {
+                let plan = &reply.json::<Value>().unwrap()["plan"];
+                assert_eq!(plan.is_object(), case["explain"] != false, "{route} {case}");
+            }
+        }
+    }
+    h.shutdown().await
 }

@@ -172,10 +172,12 @@ export function buildPayloadFilter(
   if (!fieldType) throw new Error(t('vector.err_no_attribute'));
 
   if (op === 'eq') {
-    if (fieldType === 'Keyword') return { Eq: { attribute: attr, value: val } };
+    if (fieldType === 'Keyword') return { Eq: { attribute: attr, value: { Keyword: val } } };
     if (fieldType === 'Numeric') {
-      const value = parseFiniteNumber(val, t('vector.name_payload_value'));
-      return { Eq: { attribute: attr, value } };
+      const number = parseFiniteNumber(val, t('vector.name_payload_value'));
+      // The service reads Int as i64; every other number is a Float.
+      const isInt = Number.isInteger(number) && Math.abs(number) < 2 ** 63;
+      return { Eq: { attribute: attr, value: isInt ? { Int: number } : { Float: number } } };
     }
     throw new Error(t('vector.err_eq_type'));
   }

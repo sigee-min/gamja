@@ -112,8 +112,10 @@ export interface TableClusterTelemetry {
   vector_rabitq4_fastscan_queries_total: number | null;
 }
 
+type PayloadValue = { Keyword: string } | { Int: number } | { Float: number };
+
 export type PayloadFilter =
-  | { Eq: { attribute: string; value: string | number } }
+  | { Eq: { attribute: string; value: PayloadValue } }
   | { BoolEq: { attribute: string; value: boolean } }
   | { Range: { attribute: string; min: number | null; max: number | null } }
   | { TagContainsAny: { attribute: string; tags: string[] } };

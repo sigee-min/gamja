@@ -15,6 +15,7 @@ import * as api from '@/lib/api';
 import { setLocale } from '@/lib/i18n';
 import type { HybridScoredItem, HybridSearchResponse, TableOverviewView } from '@/lib/types';
 import { SAMPLE_TABLE } from './fixtures';
+import wire from './rust_wire_contracts.json';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -188,18 +189,19 @@ describe('components/shared/vectorQuery helpers', () => {
       'Select an indexed payload attribute',
     );
     expect(buildPayloadFilter('unknown', 'none', 'bad', '', PAYLOAD_INDEXES)).toBeNull();
-    expect(buildPayloadFilter('tenant', 'eq', '0042', '', PAYLOAD_INDEXES)).toEqual({
-      Eq: { attribute: 'tenant', value: '0042' },
-    });
-    expect(buildPayloadFilter('tenant', 'eq', ' true ', '', PAYLOAD_INDEXES)).toEqual({
-      Eq: { attribute: 'tenant', value: ' true ' },
-    });
-    expect(buildPayloadFilter('tenant', 'eq', '', '', PAYLOAD_INDEXES)).toEqual({
-      Eq: { attribute: 'tenant', value: '' },
-    });
-    expect(buildPayloadFilter('price', 'eq', '4.2e1', '', PAYLOAD_INDEXES)).toEqual({
-      Eq: { attribute: 'price', value: 42 },
-    });
+    for (const text of ['0042', ' acme ', 'true', '5', '']) {
+      expect(buildPayloadFilter('tenant', 'eq', text, '', PAYLOAD_INDEXES)).toEqual({
+        Eq: { attribute: 'tenant', value: { Keyword: text } },
+      });
+    }
+    for (const [text, value] of Object.entries({
+      '5': { Int: 5 }, '5.0': { Int: 5 }, '-3': { Int: -3 }, '007': { Int: 7 }, '4.2e1': { Int: 42 }, '0.5': { Float: 0.5 },
+      '1e21': { Float: 1e21 }, '9007199254740993': { Int: 2 ** 53 }, '9223372036854775808': { Float: 2 ** 63 },
+    })) {
+      expect(buildPayloadFilter('price', 'eq', text, '', PAYLOAD_INDEXES)).toEqual({
+        Eq: { attribute: 'price', value },
+      });
+    }
     expect(buildPayloadFilter('active', 'booleq', ' TRUE ', '', PAYLOAD_INDEXES)).toEqual({
       BoolEq: { attribute: 'active', value: true },
     });
@@ -531,15 +533,13 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
 
     const filterInput = screen.getByPlaceholderText('acme / 100 / true');
     await waitFor(() => expect(filterInput).toBeEnabled());
-    await user.type(filterInput, 'acme');
+    await user.type(filterInput, ' 007 ');
     await user.click(screen.getByRole('button', { name: 'Search' }));
 
     await waitFor(() =>
       expect(api.hybridSearchTable).toHaveBeenLastCalledWith(
         'docs_rag',
-        expect.objectContaining({
-          payload_filter: { Eq: { attribute: 'tenant', value: 'acme' } },
-        }),
+        wire.hybrid_search_request,
         'csrf-admin',
         { signal: expect.any(AbortSignal) },
       ),
@@ -610,7 +610,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
       await user.click(run);
       expect(search).toHaveBeenLastCalledWith(
         tableWithPayloads.name,
-        expect.objectContaining({ payload_filter: { Eq: { attribute: 'tenant', value: 'acme' } } }),
+        expect.objectContaining({ payload_filter: { Eq: { attribute: 'tenant', value: { Keyword: 'acme' } } } }),
         'csrf-admin',
         { signal: expect.any(AbortSignal) },
       );
@@ -623,7 +623,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
       await user.click(run);
       expect(search).toHaveBeenLastCalledWith(
         tableWithPayloads.name,
-        expect.objectContaining({ payload_filter: { Eq: { attribute: 'category', value: 'acme' } } }),
+        expect.objectContaining({ payload_filter: { Eq: { attribute: 'category', value: { Keyword: 'acme' } } } }),
         'csrf-admin',
         { signal: expect.any(AbortSignal) },
       );
@@ -1263,7 +1263,7 @@ describe('admin workbench rejects malformed queries before requests', () => {
     await user.click(run);
     expect(hybridSearch).toHaveBeenCalledTimes(3);
     expect(vi.mocked(hybridSearch).mock.calls[2][1]).toMatchObject({
-      payload_filter: { Eq: { attribute: 'tenant', value: '0042' } },
+      payload_filter: { Eq: { attribute: 'tenant', value: { Keyword: '0042' } } },
     });
   });
 });
