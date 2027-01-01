@@ -548,10 +548,6 @@ impl PreviewHarness {
         })
     }
 
-    async fn start_with_main(namespaces: &[&str]) -> Result<(Self, Arc<ManualClock>, String)> {
-        Self::start_on(base_stack_spec_json(false), namespaces).await
-    }
-
     async fn start_on(main: Value, ns: &[&str]) -> Result<(Self, Arc<ManualClock>, String)> {
         let h = Self::start(ns).await?;
         deploy_main_stack(&h, main).await?;
@@ -1158,8 +1154,8 @@ async fn deploy_main_stack(h: &PreviewHarness, spec: Value) -> Result<()> {
     Ok(())
 }
 
-/// Snapshot main's deployment record, IAM app role trust, and orders table baseline item as canonical JSON + SHA-256.
-async fn snapshot_main(h: &PreviewHarness) -> Result<(String, Value)> {
+/// Snapshot main's deployment record, IAM app role trust, and orders table baseline item.
+async fn snapshot_main(h: &PreviewHarness) -> Result<Value> {
     let registry = StackRegistryClient::public(h.cli_client.clone(), vec![]);
     let main_target = StackTarget::new(ACCOUNT, "shop", "main");
     let (summary, record, _) = registry.get(&main_target).await.expect("main record");
@@ -1184,23 +1180,21 @@ async fn snapshot_main(h: &PreviewHarness) -> Result<(String, Value)> {
         projection_expr: None,
         expr_attr_names: Default::default(),
     })?;
-    let mut snapshot = json!({
+    Ok(json!({
         "summary": summary,
         "inventory": inventory,
         "queue": h.queue_exists("work").await?,
         "appRoleTrust": app_role.map(|role| role.trust_policy_json),
         "mainItem": main_item.item,
         "leakedItem": leaked_item.item,
-    });
-    snapshot.sort_all_objects();
-    let digest = model::hex::encode(&model::crypto::sha256(snapshot.to_string().as_bytes()));
-    Ok((digest, snapshot))
+    }))
 }
 
 #[tokio::test]
 async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Result<()> {
-    let (h, clock, created_ts) = PreviewHarness::start_with_main(&["shop", "preview-42"]).await?;
-    let (_, main_before) = snapshot_main(&h).await?;
+    let (h, clock, created_ts) =
+        PreviewHarness::start_on(base_stack_spec_json(false), &["shop", "preview-42"]).await?;
+    let main_before = snapshot_main(&h).await?;
     let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
     h.insert_preview(
         "preview-42",
@@ -1437,14 +1431,15 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
     assert!(branch_summary.manager.is_none() && branch_record.inventory().is_empty());
 
     // 7. main's deployment and data are identical!
-    assert_eq!(snapshot_main(&h).await?.1, main_before);
+    assert_eq!(snapshot_main(&h).await?, main_before);
 
     h.shutdown().await
 }
 
 #[tokio::test]
 async fn preview_branch_policy_refusal_fails_degraded_with_zero_partial_deploy() -> Result<()> {
-    let (h, _, _) = PreviewHarness::start_with_main(&["shop", "preview-bad"]).await?;
+    let (h, _, _) =
+        PreviewHarness::start_on(data_stack_spec_json(false), &["shop", "preview-bad"]).await?;
 
     let controller = PreviewController::new(CLUSTER_UID);
     let mut bad_spec = base_stack_spec_json(false);
@@ -1528,7 +1523,7 @@ async fn preview_branch_policy_refusal_fails_degraded_with_zero_partial_deploy()
 async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys() -> Result<()> {
     let (h, clock, created_ts) =
         PreviewHarness::start_on(data_stack_spec_json(false), &["shop", "preview-ttl"]).await?;
-    let (main_digest_before, _) = snapshot_main(&h).await?;
+    let main_before = snapshot_main(&h).await?;
     let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
 
     h.insert_preview(
@@ -1592,7 +1587,7 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
     assert!(!h.cluster.lock().configmaps.contains_key(&cm_key));
 
     h.assert_preview_expired("preview-ttl", "pr-ttl").await?;
-    assert_eq!(snapshot_main(&h).await?.0, main_digest_before);
+    assert_eq!(snapshot_main(&h).await?, main_before);
 
     // Raise spec.ttl (new generation) -> preview redeploys to Ready=True!
     {
@@ -1629,9 +1624,12 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
 #[tokio::test]
 async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_and_cli() -> Result<()>
 {
-    let (h, clock, _) =
-        PreviewHarness::start_with_main(&["shop", "preview-orphan", "preview-peer"]).await?;
-    let (main_digest_before, _) = snapshot_main(&h).await?;
+    let (h, clock, _) = PreviewHarness::start_on(
+        data_stack_spec_json(false),
+        &["shop", "preview-orphan", "preview-peer"],
+    )
+    .await?;
+    let main_before = snapshot_main(&h).await?;
     let mut controller = PreviewController::new(CLUSTER_UID)
         .with_clock(clock.clone())
         .with_sweep_config(Duration::from_secs(600), Duration::from_secs(3600))
@@ -1895,7 +1893,7 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
         let (s, r, _) = reg.get(&t).await.unwrap();
         assert!(s.manager.as_deref() == Some(m) && !r.inventory().is_empty());
     }
-    assert_eq!(snapshot_main(&h).await?.0, main_digest_before);
+    assert_eq!(snapshot_main(&h).await?, main_before);
 
     h.shutdown().await
 }
@@ -1917,7 +1915,7 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
         1,
         "shared-shard test requires branched user tables and platform tables on the same shard"
     );
-    let (_, main_before) = snapshot_main(&h).await?;
+    let main_before = snapshot_main(&h).await?;
     let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
 
     let insert_preview = |ns: &str, name: &str, uid: &str, ttl: &str| {
@@ -2024,7 +2022,7 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
         peer_before
     );
     assert!(h.queue_exists("work--pr-peer").await?);
-    assert_eq!(snapshot_main(&h).await?.1, main_before);
+    assert_eq!(snapshot_main(&h).await?, main_before);
 
     h.shutdown().await
 }
