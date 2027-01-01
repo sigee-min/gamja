@@ -6,6 +6,7 @@ import type { IlmPolicy, IlmRule } from '@/components/admin/types';
 import { Name } from '@/components/shared/Name';
 import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { FormField } from '@/components/shared/FormField';
+import { FormSheet } from '@/components/shared/FormSheet';
 import { TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -17,15 +18,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import {
-  Sheet,
-  SheetBody,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
 import {
   Table,
   TableBody,
@@ -181,113 +173,104 @@ export function IlmPolicyCard({
         <PaginationBar {...pagedIlm.barProps} ariaLabel={t('adminDataView.ilm.pages')} />
       </Card>
 
-      <Sheet open={ilmSheetOpen} onOpenChange={setIlmSheetOpen}>
-        <SheetContent side="right" size="master-detail">
-          <SheetHeader>
-            <SheetTitle>{t('adminDataView.ilm.add')}</SheetTitle>
-            <SheetDescription>{t('adminDataView.ilm.form_desc')}</SheetDescription>
-          </SheetHeader>
-          <form onSubmit={handleSaveIlm} className="flex flex-1 flex-col overflow-hidden">
-            <SheetBody className="space-y-4">
-              <FormField label={t('adminDataView.ilm.policy_id')}>
-                {({ id }) => (
-                  <Input
-                    id={id}
-                    required
-                    value={ilmPolicyId}
-                    onChange={(e) => setIlmPolicyId(e.target.value)}
-                    placeholder="logs-cold-tier"
-                    className="font-code"
-                  />
-                )}
-              </FormField>
-              <FormField label={t('adminDataView.ilm.dataset')}>
-                {({ id }) => (
-                  <Input
-                    id={id}
-                    required
-                    value={ilmDataset}
-                    onChange={(e) => setIlmDataset(e.target.value)}
-                    placeholder="telemetry-bucket"
-                    className="font-code"
-                  />
-                )}
-              </FormField>
-              <FormField label={t('adminDataView.ilm.prefix')}>
-                {({ id }) => (
-                  <Input
-                    id={id}
-                    value={ilmPrefix}
-                    onChange={(e) => setIlmPrefix(e.target.value)}
-                    placeholder="logs/"
-                    className="font-code"
-                  />
-                )}
-              </FormField>
-              <div className="grid grid-cols-2 gap-3">
-                <FormField label={t('adminDataView.ilm.action')}>
-                  {(control) => (
-                    <Select
-                      value={ilmAction}
-                      onValueChange={(v) => setIlmAction(v as 'transition_cold' | 'expire')}
-                    >
-                      <SelectTrigger {...control}>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="transition_cold">
-                          {t('adminDataView.ilm.move')}
-                        </SelectItem>
-                        <SelectItem value="expire">{t('adminDataView.ilm.delete')}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  )}
-                </FormField>
-                <FormField label={t('adminDataView.ilm.days')}>
-                  {({ id }) => (
-                    <Input
-                      id={id}
-                      type="number"
-                      min={1}
-                      value={ilmDays}
-                      onChange={(e) => setIlmDays(e.target.value)}
-                      className="font-code tabular-nums"
-                    />
-                  )}
-                </FormField>
-              </div>
-              <p
-                role="status"
-                className={cn(
-                  'rounded-lg border px-3 py-2 text-sm',
-                  deletes ? 'border-bad bg-bad-soft text-ink' : 'bg-sunk text-ink2',
-                )}
+      <FormSheet
+        open={ilmSheetOpen}
+        onOpenChange={setIlmSheetOpen}
+        title={t('adminDataView.ilm.add')}
+        description={t('adminDataView.ilm.form_desc')}
+        onSubmit={handleSaveIlm}
+        submitLabel={t('adminDataView.ilm.save')}
+        submitVariant={deletes ? 'danger' : 'primary'}
+        busy={ilmBusy}
+      >
+        <FormField label={t('adminDataView.ilm.policy_id')}>
+          {({ id }) => (
+            <Input
+              id={id}
+              required
+              value={ilmPolicyId}
+              onChange={(e) => setIlmPolicyId(e.target.value)}
+              placeholder="logs-cold-tier"
+              className="font-code"
+            />
+          )}
+        </FormField>
+        <FormField label={t('adminDataView.ilm.dataset')}>
+          {({ id }) => (
+            <Input
+              id={id}
+              required
+              value={ilmDataset}
+              onChange={(e) => setIlmDataset(e.target.value)}
+              placeholder="telemetry-bucket"
+              className="font-code"
+            />
+          )}
+        </FormField>
+        <FormField label={t('adminDataView.ilm.prefix')}>
+          {({ id }) => (
+            <Input
+              id={id}
+              value={ilmPrefix}
+              onChange={(e) => setIlmPrefix(e.target.value)}
+              placeholder="logs/"
+              className="font-code"
+            />
+          )}
+        </FormField>
+        <div className="grid grid-cols-2 gap-3">
+          <FormField label={t('adminDataView.ilm.action')}>
+            {(control) => (
+              <Select
+                value={ilmAction}
+                onValueChange={(v) => setIlmAction(v as 'transition_cold' | 'expire')}
               >
-                {t(`adminDataView.ilm.preview_${ilmAction}`, {
-                  where: objectsText(ilmDataset.trim() || '…', ilmPrefix.trim()),
-                  days: Math.max(1, Number(ilmDays) || 30),
-                })}
-              </p>
-              {existing && (
-                <p role="status" className="text-sm font-semibold text-warn">
-                  {t('adminDataView.ilm.replaces', {
-                    id: existing.policy_id,
-                    n: existing.rules.length,
-                  })}
-                </p>
-              )}
-            </SheetBody>
-            <SheetFooter>
-              <Button type="button" variant="ghost" onClick={() => setIlmSheetOpen(false)}>
-                {t('op.cancel')}
-              </Button>
-              <Button type="submit" variant={deletes ? 'danger' : 'primary'} loading={ilmBusy}>
-                {t('adminDataView.ilm.save')}
-              </Button>
-            </SheetFooter>
-          </form>
-        </SheetContent>
-      </Sheet>
+                <SelectTrigger {...control}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="transition_cold">
+                    {t('adminDataView.ilm.move')}
+                  </SelectItem>
+                  <SelectItem value="expire">{t('adminDataView.ilm.delete')}</SelectItem>
+                </SelectContent>
+              </Select>
+            )}
+          </FormField>
+          <FormField label={t('adminDataView.ilm.days')}>
+            {({ id }) => (
+              <Input
+                id={id}
+                type="number"
+                min={1}
+                value={ilmDays}
+                onChange={(e) => setIlmDays(e.target.value)}
+                className="font-code tabular-nums"
+              />
+            )}
+          </FormField>
+        </div>
+        <p
+          role="status"
+          className={cn(
+            'rounded-lg border px-3 py-2 text-sm',
+            deletes ? 'border-bad bg-bad-soft text-ink' : 'bg-sunk text-ink2',
+          )}
+        >
+          {t(`adminDataView.ilm.preview_${ilmAction}`, {
+            where: objectsText(ilmDataset.trim() || '…', ilmPrefix.trim()),
+            days: Math.max(1, Number(ilmDays) || 30),
+          })}
+        </p>
+        {existing && (
+          <p role="status" className="text-sm font-semibold text-warn">
+            {t('adminDataView.ilm.replaces', {
+              id: existing.policy_id,
+              n: existing.rules.length,
+            })}
+          </p>
+        )}
+      </FormSheet>
     </>
   );
 }

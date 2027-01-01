@@ -1,9 +1,8 @@
 import * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
+import { FormSheet } from '@/components/shared/FormSheet';
 import type { HookFormInput } from '@/components/shared/useHookActions';
-import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 
@@ -69,20 +68,18 @@ export function HookCreateSheet({
   }
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" size="master-detail">
-        <SheetHeader>
-          <SheetTitle>{t(textKeys.title, undefined, locale)}</SheetTitle>
-          <SheetDescription>{t(textKeys.description, undefined, locale)}</SheetDescription>
-        </SheetHeader>
-        <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
-          <SheetBody className="space-y-4">{children({ draft, patch, input })}</SheetBody>
-          <SheetFooter>
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)} disabled={locksCancel && saving}>{t('op.cancel', undefined, locale)}</Button>
-            <Button type="submit" variant="primary" loading={saving}>{t(textKeys.submit, undefined, locale)}</Button>
-          </SheetFooter>
-        </form>
-      </SheetContent>
-    </Sheet>
+    <FormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title={t(textKeys.title, undefined, locale)}
+      description={t(textKeys.description, undefined, locale)}
+      onSubmit={handleSubmit}
+      submitLabel={t(textKeys.submit, undefined, locale)}
+      busy={saving}
+      cancelDisabled={locksCancel && saving}
+      locale={locale}
+    >
+      {children({ draft, patch, input })}
+    </FormSheet>
   );
 }
