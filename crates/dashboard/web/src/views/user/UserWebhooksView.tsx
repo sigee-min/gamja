@@ -89,14 +89,11 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
     dlqResource,
     cursor,
     setCursor,
-    busyHookId,
     busyDlqId,
     replayingAll,
     loadAll,
     saveHook,
-    toggleHook,
-    testHook,
-    deleteHook,
+    rowActions,
     replayOne,
     replayAll,
   } = useUserWebhooks(csrfToken);
@@ -114,13 +111,10 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
       <TabsContent value="hooks" className="space-y-4">
         <TableCard
           hooks={hooksResource}
-          busyHookId={busyHookId}
+          rowActions={rowActions}
           locale={locale}
           onAddClick={() => setSheetOpen(true)}
           onRefresh={() => void loadAll()}
-          onToggle={(h, checked) => void toggleHook(h, checked)}
-          onTest={(h) => void testHook(h)}
-          onDelete={(h) => void deleteHook(h)}
         />
       </TabsContent>
 

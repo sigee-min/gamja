@@ -1,12 +1,10 @@
-import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
+import { hookRowControls, type HookRowActions } from '@/components/shared/hookRowControls';
 import { Name } from '@/components/shared/Name';
-import { RowActions } from '@/components/shared/RowActions';
-import { Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Plus, RefreshCw } from 'lucide-react';
 import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
-import { Switch } from '@/components/ui/switch';
 import {
   Table,
   TableBody,
@@ -21,24 +19,18 @@ import type { HookConfig, Locale } from '@/lib/types';
 
 export interface TableCardProps {
   hooks: Resource<HookConfig[]>;
-  busyHookId: string | null;
+  rowActions: HookRowActions;
   locale: Locale;
   onAddClick: () => void;
   onRefresh: () => void;
-  onToggle: (hook: HookConfig, nextEnabled: boolean) => void;
-  onTest: (hook: HookConfig) => void;
-  onDelete: (hook: HookConfig) => void;
 }
 
 export function TableCard({
   hooks,
-  busyHookId,
+  rowActions,
   locale,
   onAddClick,
   onRefresh,
-  onToggle,
-  onTest,
-  onDelete,
 }: TableCardProps) {
   const hasData = hooks.data !== undefined;
   const hookList = hooks.data ?? [];
@@ -88,73 +80,38 @@ export function TableCard({
                 onRetry={() => void hooks.reload()}
               />
             ) : (
-              pagedHooks.rows.map((h) => (
-                <TableRow key={h.id}>
-                  <TableCell>
-                    <div className="font-semibold wrap-anywhere">{h.name}</div>
-                    <div className="font-code text-xs text-ink3 wrap-anywhere">{h.id}</div>
-                  </TableCell>
-                  <TableCell>
-                    <Switch
-                      checked={h.enabled}
-                      disabled={busyHookId === h.id}
-                      onCheckedChange={(checked) => onToggle(h, checked)}
-                      aria-label={t('webhooks.toggle_aria', { name: h.name }, locale)}
-                    />
-                  </TableCell>
-                  <TableCell>
-                    {h.filter?.event_types?.length ? (
-                      <ul className="flex flex-wrap gap-x-3">
-                        {h.filter.event_types.map((event) => (
-                          <li key={event}>
-                            <Name>{event}</Name>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      t('userView.all_events', undefined, locale)
-                    )}
-                  </TableCell>
-                  <TableCell className="*:wrap-anywhere! max-md:basis-full!">
-                    <Name>{h.url}</Name>
-                    <div className="text-xs text-ink3 capitalize">
-                      {h.preset === 'webhook' ? t('webhooks.preset_webhook', undefined, locale) : h.preset}
-                    </div>
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <ActionConfirmation
-                      action="webhook"
-                      params={{ name: h.name, id: h.id }}
-                      disabled={busyHookId === h.id}
-                      onConfirm={() => onDelete(h)}
-                    >
-                      {(ask) => (
-                        <RowActions
-                          rowLabel={h.name}
-                          inline={[
-                            {
-                              label: t('op.test', undefined, locale),
-                              icon: Play,
-                              disabled: busyHookId === h.id,
-                              onClick: () => onTest(h),
-                            },
-                          ]}
-                          menu={[
-                            {
-                              label: t('user.delete', undefined, locale),
-                              ariaLabel: t('webhooks.delete_aria', { name: h.name }, locale),
-                              icon: Trash2,
-                              danger: true,
-                              disabled: busyHookId === h.id,
-                              onClick: ask,
-                            },
-                          ]}
-                        />
+              pagedHooks.rows.map((h) => {
+                const controls = hookRowControls('webhook', h, rowActions, locale);
+                return (
+                  <TableRow key={h.id}>
+                    <TableCell>
+                      <div className="font-semibold wrap-anywhere">{h.name}</div>
+                      <div className="font-code text-xs text-ink3 wrap-anywhere">{h.id}</div>
+                    </TableCell>
+                    <TableCell>{controls.toggle}</TableCell>
+                    <TableCell>
+                      {h.filter?.event_types?.length ? (
+                        <ul className="flex flex-wrap gap-x-3">
+                          {h.filter.event_types.map((event) => (
+                            <li key={event}>
+                              <Name>{event}</Name>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        t('userView.all_events', undefined, locale)
                       )}
-                    </ActionConfirmation>
-                  </TableCell>
-                </TableRow>
-              ))
+                    </TableCell>
+                    <TableCell className="*:wrap-anywhere! max-md:basis-full!">
+                      <Name>{h.url}</Name>
+                      <div className="text-xs text-ink3 capitalize">
+                        {h.preset === 'webhook' ? t('webhooks.preset_webhook', undefined, locale) : h.preset}
+                      </div>
+                    </TableCell>
+                    <TableCell className="text-right">{controls.actions}</TableCell>
+                  </TableRow>
+                );
+              })
             )}
           </TableBody>
         </Table>

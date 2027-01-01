@@ -26,7 +26,6 @@ export const automation = {
   'webhooks.col_events': ['Events', '이벤트'],
   'webhooks.empty': ['No resource webhooks configured.', '구성된 리소스 웹훅이 없습니다.'],
   'webhooks.toggle_aria': ['Toggle {name}', '{name} 전환'],
-  'webhooks.delete_aria': ['Delete {name}', '{name} 삭제'],
   'webhooks.pagination': ['User webhooks pagination', '웹훅 페이지 이동'],
   'webhooks.replay_finished': ['Replay finished: {ok} succeeded, {failed} failed.', '재전송 완료: 성공 {ok}건, 실패 {failed}건.'],
 } as const satisfies Record<string, readonly [string, string]>;

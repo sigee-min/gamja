@@ -30,7 +30,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
     rejectAutopilotCard: vi.fn(),
     getHooks: vi.fn(),
     upsertHook: vi.fn(),
-    testHook: vi.fn(),
     deleteHook: vi.fn(),
     getHookDlq: vi.fn(),
     replayHookDlq: vi.fn(),
@@ -444,12 +443,11 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
       dedup_window_secs: 60,
       filter: { event_types: [], min_severity: 'warning', subjects: [] },
     });
-    vi.mocked(api.testHook).mockResolvedValue({ ok: true });
     vi.mocked(api.deleteHook).mockResolvedValue({ deleted: true });
     vi.mocked(api.replayHookDlq).mockResolvedValue({ ok: true });
   });
 
-  it('supports Hook switch toggle, test, delete, and DLQ replay with zero Autopilot UI', async () => {
+  it('supports Hook switch toggle, delete, and DLQ replay with zero Autopilot UI', async () => {
     const user = userEvent.setup();
     const view = (page: 'automation' | 'automation/dlq') => (
       <TooltipProvider>
@@ -473,7 +471,7 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
     expect(await screen.findByText('Ops Slack')).toBeInTheDocument();
     expect(screen.queryByText(/Autopilot|Ask Pilot|Approval Card/i)).toBeNull();
 
-    // Toggle switch, test, delete
+    // Toggle switch, delete
     await user.click(screen.getByRole('switch', { name: 'Send events to Ops Slack' }));
     await waitFor(() =>
       expect(api.upsertHook).toHaveBeenCalledWith(
@@ -481,9 +479,6 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
         'csrf-admin',
       ),
     );
-
-    await user.click(screen.getByRole('button', { name: 'Test Ops Slack' }));
-    await waitFor(() => expect(api.testHook).toHaveBeenCalledWith('hook-ops', 'csrf-admin'));
 
     await user.click(await screen.findByRole('button', { name: 'More actions: Ops Slack' }));
     await user.click(await screen.findByRole('menuitem', { name: 'Delete Ops Slack' }));

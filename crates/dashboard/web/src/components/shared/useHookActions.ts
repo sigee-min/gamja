@@ -35,22 +35,27 @@ export interface UseHookActionsOptions {
 
 export function useHookActions(options: UseHookActionsOptions) {
   const { run: runSave, done, failed } = useNotifiedAction();
-  const [busyHookId, setBusyHookId] = React.useState<string | null>(null);
+  // Admission and the disabled controls read this one set; `render` only shows that it changed.
+  const [pendingIds] = React.useState(() => new Set<string>());
+  const [, render] = React.useReducer((count: number) => count + 1, 0);
   const optionsRef = React.useRef(options);
   optionsRef.current = options;
 
   const runForHook = React.useCallback(
     async (hookId: string, operation: Operation, work: () => Promise<void>) => {
-      setBusyHookId(hookId);
+      if (pendingIds.has(hookId)) return;
+      pendingIds.add(hookId);
+      render();
       try {
         await work();
       } catch (err) {
         failed(operation, err);
       } finally {
-        setBusyHookId(null);
+        pendingIds.delete(hookId);
+        render();
       }
     },
-    [failed],
+    [failed, pendingIds],
   );
 
   const saveHook = React.useCallback(
@@ -143,5 +148,5 @@ export function useHookActions(options: UseHookActionsOptions) {
     [done, runForHook],
   );
 
-  return { busyHookId, saveHook, toggleHook, testHook, deleteHook };
+  return { pendingIds, saveHook, toggleHook, testHook, deleteHook };
 }

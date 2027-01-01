@@ -1,13 +1,12 @@
 import * as React from 'react';
-import { Play, Plus, Trash2 } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { HookCreateSheet, type HookFields } from '@/components/shared/HookCreateSheet';
+import { hookRowControls } from '@/components/shared/hookRowControls';
 import { useHookActions, type HookActionApi } from '@/components/shared/useHookActions';
 import { agoText } from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/shared/StatusLabel';
-import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { hookFailureReason } from '@/components/shared/HookDlqTable';
 import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
-import { RowActions } from '@/components/shared/RowActions';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -165,7 +164,7 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
   const [hookSheetOpen, setHookSheetOpen] = React.useState(false);
   const [tests, setTests] = React.useState<Record<string, TestResult>>({});
 
-  const { busyHookId, saveHook, toggleHook, testHook: runTestHook, deleteHook: runDeleteHook } = useHookActions({
+  const { saveHook, ...rowActions } = useHookActions({
     api: ADMIN_HOOK_API,
     csrfToken,
     saveActionLabel: t('deliverySecurity.save_hook'),
@@ -230,68 +229,32 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
             {paged.rows.length === 0 ? (
               <TableEmptyRow colSpan={5} message={t('deliverySecurity.hooks_none')} />
             ) : (
-              paged.rows.map((h) => (
-                <TableRow key={h.id}>
-                  <TableCell className="max-w-56 *:wrap-anywhere">
-                    <div className="font-medium">{h.name}</div>
-                    <div className="font-code text-xs text-ink3">{h.id}</div>
-                  </TableCell>
-                  <TableCell className="max-w-44 xl:max-w-56">
-                    <div>{PRESET_NAMES[h.preset] ?? h.preset}</div>
-                    <div className="truncate font-code text-xs text-ink3">{h.url}</div>
-                    <div className="text-xs wrap-anywhere text-ink2">{eventsText(h.filter)}</div>
-                  </TableCell>
-                  <TableCell className="max-w-64 xl:max-w-72">
-                    <DeliveryState
-                      enabled={h.enabled}
-                      failures={failures.get(h.id)}
-                      failed={failed}
-                      test={tests[h.id]}
-                    />
-                  </TableCell>
-                  <TableCell>
-                    <Switch
-                      checked={h.enabled}
-                      disabled={busyHookId === h.id}
-                      onCheckedChange={(checked) => void toggleHook(h, checked)}
-                      aria-label={t('deliverySecurity.switch_label', { name: h.name })}
-                    />
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <ActionConfirmation
-                      action="hook"
-                      params={{ name: h.name, id: h.id }}
-                      disabled={busyHookId === h.id}
-                      onConfirm={() => void runDeleteHook(h)}
-                    >
-                      {(ask) => (
-                        <RowActions
-                          rowLabel={h.name}
-                          inline={[
-                            {
-                              label: t('deliverySecurity.send_test'),
-                              ariaLabel: t('deliverySecurity.test_label', { name: h.name }),
-                              icon: Play,
-                              disabled: busyHookId === h.id,
-                              onClick: () => void runTestHook(h),
-                            },
-                          ]}
-                          menu={[
-                            {
-                              label: t('user.delete'),
-                              ariaLabel: t('hooks.delete_label', { name: h.name }),
-                              icon: Trash2,
-                              danger: true,
-                              disabled: busyHookId === h.id,
-                              onClick: ask,
-                            },
-                          ]}
-                        />
-                      )}
-                    </ActionConfirmation>
-                  </TableCell>
-                </TableRow>
-              ))
+              paged.rows.map((h) => {
+                const controls = hookRowControls('hook', h, rowActions);
+                return (
+                  <TableRow key={h.id}>
+                    <TableCell className="max-w-56 *:wrap-anywhere">
+                      <div className="font-medium">{h.name}</div>
+                      <div className="font-code text-xs text-ink3">{h.id}</div>
+                    </TableCell>
+                    <TableCell className="max-w-44 xl:max-w-56">
+                      <div>{PRESET_NAMES[h.preset] ?? h.preset}</div>
+                      <div className="truncate font-code text-xs text-ink3">{h.url}</div>
+                      <div className="text-xs wrap-anywhere text-ink2">{eventsText(h.filter)}</div>
+                    </TableCell>
+                    <TableCell className="max-w-64 xl:max-w-72">
+                      <DeliveryState
+                        enabled={h.enabled}
+                        failures={failures.get(h.id)}
+                        failed={failed}
+                        test={tests[h.id]}
+                      />
+                    </TableCell>
+                    <TableCell>{controls.toggle}</TableCell>
+                    <TableCell className="text-right">{controls.actions}</TableCell>
+                  </TableRow>
+                );
+              })
             )}
           </TableBody>
         </Table>
