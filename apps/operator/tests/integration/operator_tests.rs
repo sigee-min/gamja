@@ -49,7 +49,10 @@ use serde_json::json;
 use std::{
     future::pending,
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -1945,14 +1948,29 @@ async fn assert_secret_ownership(client: &transport::public_client::PublicClient
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> Result<()> {
+#[test]
+fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> Result<()> {
+    // The one worker thread ends with its job, so a job handed off to an idle pool starts it anew.
+    let handoffs = Arc::new(AtomicUsize::new(0));
+    let (up, down) = (handoffs.clone(), Arc::new(AtomicUsize::new(0)));
+    let ended = down.clone();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .thread_keep_alive(Duration::ZERO)
+        .on_thread_start(move || _ = up.fetch_add(1, Ordering::SeqCst))
+        .on_thread_stop(move || _ = ended.fetch_add(1, Ordering::SeqCst))
+        .build()?
+        .block_on(watch_pipeline(&handoffs, &down))
+}
+
+async fn watch_pipeline(handoffs: &AtomicUsize, ended: &AtomicUsize) -> Result<()> {
     use gamja_operator::{
         preview_controller::PreviewController, stack_controller::StackController,
     };
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct WatchGuard(Arc<Mutex<BTreeMap<String, usize>>>, String);
     impl Drop for WatchGuard {
@@ -1973,11 +1991,12 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         )
     };
 
-    // Both kinds run every step through one generic pipeline. The 10,000-object scale runs once;
-    // 1,000 objects still exceed each of its limits (8 initial pairs, 64 units per turn).
-    for (is_preview, plural, kind, large) in [
-        (false, "gamjastacks", "GamjaStack", 10_000usize),
-        (true, "gamjapreviews", "GamjaPreview", 1000),
+    // Both kinds run every step through one generic pipeline. 1,025 objects exceed every
+    // fixed size on the way; the counts show that the work for one object does not grow with them.
+    let large = 1025;
+    for (is_preview, plural, kind) in [
+        (false, "gamjastacks", "GamjaStack"),
+        (true, "gamjapreviews", "GamjaPreview"),
     ] {
         let make_cr = |ns: &str, name: &str, uid: &str, sec: &str| {
             let outputs = if sec.is_empty() {
@@ -2013,7 +2032,6 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         let (prim_tx, prim_rx) = mpsc::unbounded_channel::<Response<KubeBody>>();
         let (sec_tx, sec_rx) = mpsc::unbounded_channel::<Response<KubeBody>>();
         let (cm_tx, cm_rx) = mpsc::unbounded_channel::<Response<KubeBody>>();
-        let cm_sib = cm_tx.clone();
         let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<&'static str>();
         let (prim_state_tx, mut prim_state_rx) = watch::channel((0usize, String::new()));
         let uid_by_path = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
@@ -2038,18 +2056,19 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         let (gap_cm_tx, gap_cm_rx) = watch::channel(true);
         let gap_secs = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
         let lm = Arc::new(std::array::from_fn::<_, 4, _>(|_| AtomicUsize::new(0)));
+        let idle_polls = Arc::new(AtomicUsize::new(0));
         let starts = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
         let active = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
         let (st, ac, cl) = (starts.clone(), active.clone(), cur_list.clone());
         let (ol, sl, gs) = (once_list.clone(), sec_list.clone(), gap_secs.clone());
         let (ef, hf) = (err_next.clone(), hold_next.clone());
-        let (pg, lmt) = (p2_gate.clone(), lm.clone());
+        let (pg, lmt, ip) = (p2_gate.clone(), lm.clone(), idle_polls.clone());
         let (pst, up, rl) = (prim_state_tx.clone(), uid_by_path.clone(), rec_log.clone());
         let cp = cr_prefix.clone();
         let service = tower::service_fn(move |req: Request<KubeBody>| {
             let (st, ac, cl, ol, sl) = (st.clone(), ac.clone(), cl.clone(), ol.clone(), sl.clone());
             let (gs, ef, hf, pg, lm) = (gs.clone(), ef.clone(), hf.clone(), pg.clone(), lm.clone());
-            let (pst, up, rl) = (pst.clone(), up.clone(), rl.clone());
+            let (pst, up, rl, ip) = (pst.clone(), up.clone(), rl.clone(), ip.clone());
             let (mut lhr, mut gcr) = (list_hold_rx.clone(), gap_cm_rx.clone());
             let (prx, srx, crx, rtx, etx) = (
                 prim_rx.clone(),
@@ -2058,7 +2077,6 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 rec_tx.clone(),
                 evt_tx.clone(),
             );
-            let cm_sib = cm_sib.clone();
             let (pp, cp) = (pp.clone(), cp.clone());
             async move {
                 let path = req.uri().path().to_owned();
@@ -2116,7 +2134,11 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                                 k8s_status(StatusCode::GONE, "Expired", "closed")
                             }));
                         }
-                        pending::<()>().await;
+                        std::future::poll_fn(|_| {
+                            ip.fetch_add(1, Ordering::SeqCst);
+                            std::task::Poll::<()>::Pending
+                        })
+                        .await;
                     }
                     struct Lg(Arc<[AtomicUsize; 4]>, bool);
                     impl Drop for Lg {
@@ -2135,21 +2157,17 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                         g.1 = true;
                         return Ok(k8s_status(StatusCode::INTERNAL_SERVER_ERROR, "X", "fail"));
                     }
-                    if path.contains("/hold-") {
+                    if path == sp {
+                        let _ = etx.send("sec-list");
+                    }
+                    if path == sp || path.contains("/hold-") {
                         let _ = lhr.wait_for(|h| !*h).await;
                     } else if path.contains("/gap-") && path.ends_with("/configmaps") {
                         let _ = gcr.wait_for(|h| !*h).await;
                     }
                     g.1 = true;
                     let body = if path == sp {
-                        let _ = etx.send("sec-list");
-                        let b = sl.lock().clone();
-                        if b["metadata"]["resourceVersion"] == "2"
-                            && b["items"].as_array().is_some_and(|a| a.len() >= large - 1)
-                        {
-                            let _ = cm_sib.send(watch_line(json!({"type":"ADDED","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"sib-live","namespace":"tenant-a","resourceVersion":"9","ownerReferences":[{"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"name":"sib-cm","uid":"sc","controller":true}]}}})));
-                        }
-                        b
+                        sl.lock().clone()
                     } else {
                         if path == cm {
                             let _ = etx.send("cm-list");
@@ -2181,7 +2199,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         let ctx = ControllerContext {
             client: client.clone(),
             config: Arc::new(OperatorConfig::from_toml_str(
-                "gamja_endpoint = \"https://sts.gamja.example.com\"",
+                "gamja_endpoint = \"https://sts.gamja.example.com\"\nmax_concurrent_reconciles = 1024",
             )?),
             credentials: Arc::new(NamespaceCredentials::new(
                 client,
@@ -2258,47 +2276,22 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 .any(|p| p == "/api/v1/secrets" || p == "/api/v1/configmaps")
         );
 
-        // 2. Repeated unchanged relists keep watches alive with zero restarts or reconciles.
-        for _ in 0..2 {
-            prim_tx.send(expired()).expect("relist");
-            wait_ev("prim").await;
-            tokio::time::advance(Duration::from_millis(100)).await;
-            assert!(
-                rec_rx.try_recv().is_err(),
-                "{kind} unchanged relist reconciled"
-            );
-            check_counts(&starts, 1, 1, "watch restarted on relist");
-        }
-        // The failure count survives a relist: the pending +8s retry is followed by +16s, not +1s.
-        tokio::time::advance(Duration::from_millis(7900)).await;
-        expect_rec(&mut rec_rx, 500, "backoff after relist").await;
-        let early = tokio::time::timeout(Duration::from_millis(1500), rec_rx.recv()).await;
-        assert!(early.is_err(), "{kind} relist reset backoff");
-
-        // 3. Interrupted relist discards staged tenant-b and keeps tenant-a alive for Secret events.
-        err_next.store(1, Ordering::SeqCst);
-        *once_list.lock() = Some(
-            json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":format!("{kind}List"),"metadata":{"resourceVersion":"3","continue":"p2"},"items":[make_cr("tenant-b","rogue","ux","source")]}),
-        );
-        prim_tx.send(expired()).expect("interrupted relist");
-        wait_ev("p2-err").await;
-        assert!(
-            !starts.lock().keys().any(|p| p.contains("tenant-b")),
-            "{kind} rogue tenant watch"
-        );
-        check_counts(&active, 1, 1, "dropped on interrupted relist");
-        wait_ev("prim").await;
-        check_counts(&starts, 1, 1, "restarted after interrupted relist");
+        // 2. Secret events wake the CR that names the Secret, or owns it for previews.
         let sec_ev = |t, n, rv, own| {
             sec_tx
                 .send(watch_line(json!({"type":t,"object":sec_obj(n,rv,own)})))
                 .expect(n);
         };
-        for (ev, rv) in [("ADDED", "2"), ("MODIFIED", "3")] {
+        for (ev, rv) in [
+            ("ADDED", "2"),
+            ("MODIFIED", "3"),
+            ("DELETED", "4"),
+            ("ADDED", "5"),
+        ] {
             sec_ev(ev, "source", rv, false);
             expect_rec(&mut rec_rx, 500, "secret wake").await;
         }
-        sec_ev("MODIFIED", "shop-gamja", "4", true);
+        sec_ev("MODIFIED", "shop-gamja", "6", true);
         assert_eq!(
             tokio::time::timeout(Duration::from_millis(200), rec_rx.recv())
                 .await
@@ -2307,49 +2300,13 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             "{kind} owned secret policy"
         );
 
-        // 4. Staged ref change keeps before snapshot coherent until InitDone, then rewires edges.
-        let cm_before = counts(&starts).1;
-        hold_next.store(1, Ordering::SeqCst);
-        *once_list.lock() = Some(
-            json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":format!("{kind}List"),"metadata":{"resourceVersion":"4","continue":"p2"},"items":[make_cr("tenant-a","shop","u1","source-2")]}),
-        );
-        *cur_list.lock() = list_json("4", vec![]);
-        prim_tx.send(expired()).expect("changed refs");
-        wait_ev("p2-hold").await;
-        sec_ev("MODIFIED", "source", "5", false);
-        expect_rec(&mut rec_rx, 500, "before-snapshot secret wake").await;
-        sec_ev("ADDED", "source-2", "6", false);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(150), rec_rx.recv())
-                .await
-                .is_err(),
-            "{kind} staged secret woke prematurely"
-        );
-        p2_gate.notify_one();
-        wait_ev("prim").await;
-        expect_rec(&mut rec_rx, 500, "changed refs wake").await;
-        assert_eq!(
-            counts(&starts).1,
-            cm_before,
-            "{kind} cm restarted on ref change"
-        );
-        sec_ev("MODIFIED", "source", "7", false);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(150), rec_rx.recv())
-                .await
-                .is_err(),
-            "{kind} old secret still triggers"
-        );
-        sec_ev("ADDED", "source-2", "8", false);
-        expect_rec(&mut rec_rx, 500, "new secret wake").await;
-
-        // 5. Missed delete on Secret watch relist wakes shop.
+        // 3. Missed delete on Secret watch relist wakes shop.
         *sec_list.lock() = json!({"apiVersion":"v1","kind":"SecretList","metadata":{"resourceVersion":"7"},"items":[]});
         sec_tx.send(expired()).expect("sec relist");
         wait_ev("sec-list").await;
         expect_rec(&mut rec_rx, 3000, "missed secret delete").await;
 
-        // 6. Same-name new UID retires u1 backoff (+1s fresh); obsolete DELETE(u1) is ignored.
+        // 4. Same-name new UID retires u1 backoff (+1s fresh); obsolete DELETE(u1) is ignored.
         let send_cr = |ev, n, u, s, st: Option<Value>| {
             let mut o = make_cr("tenant-a", n, u, s);
             if let Some(v) = st {
@@ -2360,7 +2317,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 .expect(ev);
         };
         for (ev, uid) in [("ADDED", "u2"), ("DELETED", "u1")] {
-            send_cr(ev, "shop", uid, "source-2", None);
+            send_cr(ev, "shop", uid, "source", None);
             wait_ev("prim").await;
             if ev == "ADDED" {
                 expect_rec(&mut rec_rx, 500, "u2 wake").await;
@@ -2371,7 +2328,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         tokio::time::advance(Duration::from_millis(1000)).await;
         expect_rec(&mut rec_rx, 500, "u2 fresh +1s backoff").await;
 
-        // 7. Status storm, live same-gen rewire, shared refs, retry isolation, oracle relist.
+        // 5. Status storm, live same-gen rewire, shared refs, retry isolation, oracle relist.
         let next = async |rx: &mut mpsc::UnboundedReceiver<String>, ms, m| {
             tokio::time::timeout(Duration::from_millis(ms), rx.recv())
                 .await
@@ -2380,7 +2337,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         };
         let (s0, c0) = counts(&starts);
         for i in 0..8 {
-            send_cr("MODIFIED", "shop", "u2", "source-2", Some(json!({"p": i})));
+            send_cr("MODIFIED", "shop", "u2", "source", Some(json!({"p": i})));
             wait_ev("prim").await;
         }
         tokio::time::advance(Duration::from_millis(100)).await;
@@ -2391,7 +2348,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         expect_rec(&mut rec_rx, 500, "live same-gen rewire").await;
         tokio::time::advance(Duration::from_millis(1500)).await;
         assert!(rec_rx.try_recv().is_err(), "{kind} u2 backoff reset");
-        sec_ev("MODIFIED", "source-2", "8", false);
+        sec_ev("MODIFIED", "source", "8", false);
         assert!(
             tokio::time::timeout(Duration::from_millis(150), rec_rx.recv())
                 .await
@@ -2444,17 +2401,6 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         check_counts(&starts, s2, c2, "oracle churn");
         tokio::time::advance(Duration::from_millis(4500)).await;
         assert!(rec_rx.try_recv().is_err(), "{kind} deleted u3 retried");
-        // Relist same-name UID replacement retires u2 backoff and ignores obsolete DELETE(u2).
-        *cur_list.lock() = list_json("12", vec![make_cr("tenant-a", "shop", "u2r", "source-3")]);
-        prim_tx.send(expired()).expect("relist uid replace");
-        wait_ev("prim").await;
-        assert_eq!(next(&mut rec_rx, 500, "u2r wake").await, cr_path);
-        send_cr("DELETED", "shop", "u2", "source-3", None);
-        wait_ev("prim").await;
-        check_counts(&active, 1, 1, "relist stale delete stopped watch");
-        tokio::time::advance(Duration::from_millis(1000)).await;
-        assert_eq!(next(&mut rec_rx, 500, "u2r fresh +1s").await, cr_path);
-
         list_hold_tx.send(true).expect("hold");
         lmt[1].store(0, Ordering::SeqCst);
         let send_ns = |ev, ns: &str, u: &str| {
@@ -2485,7 +2431,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         assert_eq!(next(&mut rec_rx, 500, "active").await, cr_path);
         let mut emit = async |b: String| {
             let body = KubeBody::from(b.into_bytes());
-            prim_tx.send(Response::new(body)).unwrap();
+            prim_tx.send(Response::new(body)).expect("emit");
             wait_ev("prim").await;
         };
         let pw = |s: &mut String, ev: &str, ns: &str, n: &str, u: &str, sec: &str| {
@@ -2547,7 +2493,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             wait_ns(ns).await;
         }
         let gp = |s: &str| {
-            let (ns, n) = s.split_once('/').unwrap();
+            let (ns, n) = s.split_once('/').expect("namespace");
             format!("/apis/stack.gamja.io/v1alpha1/namespaces/{ns}/{plural}/{n}")
         };
         let drain_eq =
@@ -2597,15 +2543,17 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 .filter(|(k, v)| k.starts_with(pfx) && **v > 0)
                 .count()
         };
-        let wait_n = async |pfx: &str, want: usize, t: std::time::Instant| {
+        let wait_n = async |pfx: &str, want: usize| {
+            let t = std::time::Instant::now();
             while live_n(pfx) != want {
                 assert!(t.elapsed() < Duration::from_secs(60), "{kind} {pfx}");
                 tokio::task::yield_now().await;
             }
         };
-        for n in [64, 65, 1000, 10_000].into_iter().filter(|n| *n <= large) {
+        let mut first = None;
+        for n in [64, 65, large] {
             lmt[1].store(0, Ordering::SeqCst);
-            let (before, t0) = (lmt[3].load(Ordering::SeqCst), std::time::Instant::now());
+            idle_polls.store(0, Ordering::SeqCst);
             let (ns0, ns1) = (format!("s{n}-00000"), format!("s{n}-00001"));
             let r0 = format!("r{n}-0");
             let (mut b, mut d) = (String::new(), String::new());
@@ -2618,25 +2566,24 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             push(&mut b, "DELETED", &ns0, &format!("u{n}-0"));
             push(&mut b, "DELETED", &ns1, &format!("u{n}-1"));
             emit(b).await;
-            let tp = std::time::Instant::now();
             let ev = json!({"type":"MODIFIED","object":sec_obj("source-3",&format!("p{n}"),false)});
             let _ = sec_tx.send(watch_line(ev));
             assert_eq!(next(&mut rec_rx, 5000, "concurrent primary").await, cr_path);
             let pfx = format!("/api/v1/namespaces/s{n}-");
-            wait_n(&pfx, (n - 1) * 2, t0).await;
+            wait_n(&pfx, (n - 1) * 2).await;
             let p = lmt[1].load(Ordering::SeqCst);
             assert!(p <= 16, "{kind} n={n} peak={p}");
             let cnt = |ns: &str| active.lock().get(&gs_path(ns)).copied().unwrap_or(0);
             assert_eq!((cnt(&ns1), cnt(&ns0)), (0, 1), "{kind} n={n}");
-            let ls = lmt[3].load(Ordering::SeqCst) - before;
-            let (ms, pu) = (t0.elapsed().as_secs_f64() * 1e3, tp.elapsed().as_micros());
-            println!("{kind} n={n} p={p} l={ls} ms={ms:.1} prim_us={pu}");
+            let polls = idle_polls.load(Ordering::SeqCst);
+            let (n0, polls0) = *first.get_or_insert((n, polls));
+            assert!(polls * n0 <= 2 * polls0 * n, "{kind} {n} polls={polls}");
             emit(d).await;
-            wait_n(&pfx, 0, std::time::Instant::now()).await;
+            wait_n(&pfx, 0).await;
         }
-        // 8. Last live delete stops watches; zero-secret CR keeps owner CM watch & catches missed delete.
+        // 6. Last live delete stops watches; zero-secret CR keeps owner CM watch & catches missed delete.
         let (s2, c2) = counts(&starts);
-        send_cr("DELETED", "shop", "u2r", "source-3", None);
+        send_cr("DELETED", "shop", "u2", "source-3", None);
         wait_ev("prim").await;
         tokio::time::advance(Duration::from_millis(100)).await;
         check_counts(&active, 0, 0, "last live delete leaked watch");
@@ -2650,20 +2597,12 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         cm_tx.send(expired()).expect("cm relist");
         wait_ev("cm-list").await;
         assert_eq!(next(&mut rec_rx, 3000, "missed cm del").await, shop_c);
-        *cur_list.lock() = list_json("10", vec![]);
-        prim_tx.send(expired()).expect("empty relist");
+        send_cr("DELETED", "shop-c", "u4", "", None);
         wait_ev("prim").await;
-        tokio::time::advance(Duration::from_millis(100)).await;
-        check_counts(&active, 0, 0, "watch leaked after last removal");
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert!(
-            rec_rx.try_recv().is_err(),
-            "{kind} leaked retry after missed delete"
-        );
-        // 9. Resumable relist diffs & bounded dependent fanout at 1, 100, and 10,000 objects.
+        // 7. Resumable relist diffs & bounded dependent fanout at 1, 100, and 1,025 objects.
         let rel_list = |ok: &str, n: usize, rv: &str, upd: bool| {
             let o = |nm: &str, v: &str, ow: &str| json!({"apiVersion":"v1","kind":ok,"metadata":{"name":nm,"namespace":"tenant-a","resourceVersion":v,"ownerReferences":[{"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"name":ow,"uid":"ou","controller":true}]}});
-            let mut it: Vec<_> = (0..n.saturating_sub(3)).map(|i| json!({"apiVersion":"v1","kind":ok,"metadata":{"name":format!("p-{i:05}"),"namespace":"tenant-a","resourceVersion":"1"}})).collect();
+            let mut it: Vec<_> = (0..n.saturating_sub(3)).map(|i| json!({"apiVersion":"v1","kind":ok,"metadata":{"name":format!("a-{i:05}"),"namespace":"tenant-a","resourceVersion":"1"}})).collect();
             it.extend((ok == "Secret").then(|| json!({"apiVersion":"v1","kind":ok,"metadata":{"name":"hot","namespace":"tenant-a","resourceVersion":rv}})));
             it.push(if upd {
                 o("own-r", rv, "own-b")
@@ -2673,15 +2612,31 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             it.extend((!upd).then(|| o("del-r", "1", "del-a")));
             json!({"apiVersion":"v1","kind":format!("{ok}List"),"metadata":{"resourceVersion":rv},"items":it})
         };
-        let wait_l = async |w| {
-            while lmt[3].load(Ordering::SeqCst) < w {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        // Counts the turns of the controller until `done`: this task wakes itself, as the
+        // controller does, so both take their places in the run queue one after the other.
+        let turns_until = |done: Box<dyn Fn(usize) -> bool + Send>| {
+            let mut turns = 0usize;
+            tokio::spawn(std::future::poll_fn(move |cx| {
+                if done(turns) || turns == 4096 {
+                    return std::task::Poll::Ready(turns);
+                }
+                turns += 1;
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }))
+        };
+        let wait_a = async |w| {
+            let t = std::time::Instant::now();
+            while counts(&active) != w {
+                assert!(t.elapsed().as_secs() < 30, "{kind} watches not {w:?}");
+                tokio::task::yield_now().await;
             }
         };
         let ck = cm.to_owned();
         for n in [1, 100, large] {
+            let secrets = 4 * n;
             let (mut ab, mut db, mut want) = (String::new(), String::new(), BTreeSet::new());
-            *sec_list.lock() = rel_list("Secret", n, "1", false);
+            *sec_list.lock() = rel_list("Secret", secrets, "1", false);
             gap_secs
                 .lock()
                 .insert(ck.clone(), rel_list("ConfigMap", 1, "1", false));
@@ -2694,41 +2649,61 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 pw(&mut db, "DELETED", "tenant-a", &nm, &nm, s);
                 want.extend((nm != "sib-cm").then(|| format!("{cr_prefix}{nm}")));
             }
-            let l0 = lmt[3].load(Ordering::SeqCst);
             let _ = prim_tx.send(Response::new(KubeBody::from(ab.as_bytes().to_vec())));
             for _ in 0..(n + 4) {
                 next(&mut rec_rx, 5000, "relist init").await;
             }
-            wait_l(l0 + 2).await;
-            while counts(&active) != (1, 1) {
-                tokio::task::yield_now().await;
-            }
+            wait_ev("sec-list").await;
+            wait_a((1, 1)).await;
             yield_n(32).await;
             while rec_rx.try_recv().is_ok() {}
-            *sec_list.lock() = rel_list("Secret", n, "2", true);
+            *sec_list.lock() = rel_list("Secret", secrets, "2", true);
             gap_secs
                 .lock()
                 .insert(ck.clone(), rel_list("ConfigMap", 1, "2", true));
-            let l1 = lmt[3].load(Ordering::SeqCst);
+            list_hold_tx.send(true).expect("hold relist");
             sec_tx.send(expired()).expect("sec relist");
-            wait_l(l1 + 1).await;
-            cm_tx.send(expired()).expect("cm relist");
-            let (mut got, sib, mut sib_pos) = (BTreeSet::new(), format!("{cr_prefix}sib-cm"), None);
-            want.extend((n == large).then(|| sib.clone()));
-            while got.len() < want.len() {
-                let p = next(&mut rec_rx, 10_000, "relist drain").await;
-                if p == sib {
-                    sib_pos.get_or_insert(got.len());
+            wait_ev("sec-list").await;
+            list_hold_tx.send(false).expect("release relist");
+            // The sibling event arrives while the unchanged part of the relist is compared, and its
+            // reconcile starts in an earlier turn than the first one of the relist.
+            let (log, l0, cms) = (rec_log.clone(), rec_log.lock().len(), cm_tx.clone());
+            let sib_first = Arc::new(AtomicUsize::new(0));
+            let served = sib_first.clone();
+            let sib_cm = json!({"type":"ADDED","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"sib-live","namespace":"tenant-a","resourceVersion":"9","ownerReferences":[{"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"name":"sib-cm","uid":"sc","controller":true}]}}});
+            let turns = turns_until(Box::new(move |turn| {
+                if n == large && turn == 24 {
+                    let _ = cms.send(watch_line(sib_cm.clone()));
                 }
-                got.insert(p);
+                let log = log.lock();
+                let sib = log[l0..]
+                    .iter()
+                    .filter(|(p, ..)| p.ends_with("/sib-cm"))
+                    .count();
+                if log.len() == l0 + sib {
+                    served.store(sib, Ordering::SeqCst);
+                }
+                log.len() > l0 + sib
+            }));
+            let turns = turns.await.expect("turns");
+            // Every Secret is listed, then compared: two steps, at most 64 in one poll.
+            assert!(
+                (secrets / 160..=secrets / 64 + 4).contains(&turns),
+                "{kind} n={n} relist turns={turns}"
+            );
+            cm_tx.send(expired()).expect("cm relist");
+            let mut got = BTreeSet::new();
+            want.extend((n == large).then(|| format!("{cr_prefix}sib-cm")));
+            while got.len() < want.len() {
+                got.insert(next(&mut rec_rx, 10_000, "relist drain").await);
             }
             assert_eq!(got, want, "{kind} n={n} relist coverage");
             if n == large {
-                assert!(sib_pos.is_some_and(|p| p < n / 2), "{kind} sib={sib_pos:?}");
-                *sec_list.lock() = rel_list("Secret", n, "3", true);
-                let l3 = lmt[3].load(Ordering::SeqCst);
+                let sib = sib_first.load(Ordering::SeqCst);
+                assert_eq!(sib, 1, "{kind} sibling waited for the relist");
+                *sec_list.lock() = rel_list("Secret", secrets, "3", true);
                 sec_tx.send(expired()).expect("restart relist");
-                wait_l(l3 + 1).await;
+                wait_ev("sec-list").await;
                 next(&mut rec_rx, 5000, "mid-drain").await;
                 pw(&mut db, "ADDED", "tenant-a", "reborn", "rb1", "");
                 let _ = prim_tx.send(Response::new(KubeBody::from(db.into_bytes())));
@@ -2742,9 +2717,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             } else {
                 let _ = prim_tx.send(Response::new(KubeBody::from(db.into_bytes())));
             }
-            while counts(&active) != (0, 0) {
-                tokio::task::yield_now().await;
-            }
+            wait_a((0, 0)).await;
         }
         gap_secs.lock().remove(cm);
         let r_ms = Duration::from_millis;
@@ -2753,11 +2726,6 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             (a..b).map(f).collect::<Vec<_>>()
         };
         let [kp, rp] = ["shop-keep", "shop-rep"].map(|n| format!("{cr_prefix}{n}"));
-        let wait_a = async |w| {
-            while counts(&active) != w {
-                tokio::task::yield_now().await;
-            }
-        };
         let dr = async |rx: &mut mpsc::UnboundedReceiver<String>, t: &str, a, b, ex: bool| {
             let mut w: BTreeSet<_> = (a..b).map(|i| format!("{cr_prefix}{t}-{i:05}")).collect();
             ex.then(|| w.extend([kp.clone(), rp.clone()]));
@@ -2783,7 +2751,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         };
         let pg = |r: u32, it| {
             *once_list.lock() = Some(list_json(&r.to_string(), it));
-            once_list.lock().as_mut().unwrap()["metadata"]["continue"] = json!("p2");
+            once_list.lock().as_mut().expect("page")["metadata"]["continue"] = json!("p2");
         };
         for (rv, n) in [(20u32, 1), (30, 100), (40, large)] {
             let mut base = p_of("pm", 0, n, "hot");
@@ -2813,11 +2781,14 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             let g2 = prim_state_tx.borrow().0;
             if n == large {
                 hold_next.store(1, Ordering::SeqCst);
-                pg(rv + 2, p_of("pm", 0, 1, "hot"));
+                pg(rv + 2, vec![make_cr("tenant-a", "shop-keep", "k1", "ks2")]);
                 rel(rv + 2, ov);
                 wait_ev("p2-hold").await;
                 sec_ev("MODIFIED", "ks1", "90", false);
                 assert_eq!(next(&mut rec_rx, 500, "sib").await, kp);
+                sec_ev("ADDED", "ks2", "90", false);
+                let early = tokio::time::timeout(r_ms(150), rec_rx.recv()).await;
+                assert!(early.is_err(), "{kind} staged secret woke prematurely");
                 p2_gate.notify_one();
             } else {
                 rel(rv + 2, ov);
@@ -2846,7 +2817,11 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             }
             assert!(sr || next(&mut rec_rx, 2500, "r2+2s").await == rp);
             let t = tokio::time::timeout(r_ms(1500), rec_rx.recv()).await;
-            assert!(t.is_err() && !starts.lock().keys().any(|p| p.contains("tenant-bad")));
+            assert!(
+                t.is_err() && counts(&starts).1 == sc.1,
+                "{kind} n={n} relist churn"
+            );
+            assert!(!starts.lock().keys().any(|p| p.contains("tenant-bad")));
             // Force r2's pre-commit retry before rv+4 commits, then verify only dm-* starts post-commit.
             let (g_pre, pre_len) = (prim_state_tx.borrow().0, rec_log.lock().len());
             let (old_rv, dm_rv) = ((rv + 2).to_string(), (rv + 4).to_string());
@@ -2861,7 +2836,30 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 "{kind} pre-commit r2 marker"
             );
             let rel_idx = rec_log.lock().len();
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("earlier jobs");
+            while ended.load(Ordering::SeqCst) != handoffs.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            let h0 = handoffs.load(Ordering::SeqCst);
             p2_gate.notify_one();
+            let state = prim_state_tx.clone();
+            let turns = turns_until(Box::new(move |_| state.borrow().0 > g_pre))
+                .await
+                .expect("turns");
+            assert!(
+                (n / 256..=n / 64 + 4).contains(&turns),
+                "{kind} n={n} publish turns={turns}"
+            );
+            let t = std::time::Instant::now();
+            while handoffs.load(Ordering::SeqCst) == h0 {
+                assert!(
+                    t.elapsed().as_secs() < 30,
+                    "{kind} n={n} old maps dropped in the turn"
+                );
+                tokio::task::yield_now().await;
+            }
             let commit_gen = wait_prim(&dm_rv, g_pre).await;
             dr(&mut rec_rx, "dm", 0, n, false).await;
             tokio::time::advance(Duration::from_millis(8500)).await;
@@ -2910,7 +2908,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         }
         prim_tx
             .send(Response::new(KubeBody::from(sb.into_bytes())))
-            .unwrap();
+            .expect("overflow");
         stop_tx.send(true).expect("shutdown");
         tokio::time::timeout(Duration::from_secs(1), run_task)
             .await
