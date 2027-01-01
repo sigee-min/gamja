@@ -5,18 +5,14 @@
 //! concurrently across all cores without write-lock upgrades.
 
 use super::shard_index;
-use crate::{CachePadded, time::Clock};
+use crate::CachePadded;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::{
     borrow::Borrow,
     collections::HashMap,
     fmt,
     hash::Hash,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Debug)]
@@ -280,24 +276,15 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
 /// Default shard count for [`ShardedCache`].
 pub const DEFAULT_SHARDS: usize = 16;
 
-#[derive(Debug, Clone)]
-struct CacheEntry<V> {
-    value: V,
-    expires_at_ms: Option<u64>,
-}
+type CacheShard<K, V> = CachePadded<RwLock<ClockCache<K, V>>>;
 
-type CacheShard<K, V> = CachePadded<RwLock<ClockCache<K, CacheEntry<V>>>>;
-
-/// Cache-line-padded sharded bounded CLOCK cache for concurrent read-mostly workloads,
-/// with optional TTL expiration backed by [`Clock`].
+/// Cache-line-padded sharded bounded CLOCK cache for concurrent read-mostly workloads.
 ///
 /// Read hits acquire only a shard-level shared `RwLock` read lock and set the underlying
 /// [`ClockCache`] atomic reference bit without write-lock upgrades.
 pub struct ShardedCache<K, V> {
     shard_mask: usize,
     shards: Box<[CacheShard<K, V>]>,
-    ttl_ms: Option<u64>,
-    clock: Option<Arc<dyn Clock>>,
 }
 
 impl<K: Eq + Hash, V> fmt::Debug for ShardedCache<K, V> {
@@ -306,7 +293,6 @@ impl<K: Eq + Hash, V> fmt::Debug for ShardedCache<K, V> {
             .field("shards", &self.shards.len())
             .field("capacity", &self.capacity())
             .field("len", &self.len())
-            .field("ttl_ms", &self.ttl_ms)
             .finish()
     }
 }
@@ -321,67 +307,19 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
     /// Creates a bounded sharded CLOCK cache with `shard_count` rounded up to a power of two
     /// (falling back to 1 shard when `capacity < shard_count`).
     pub fn with_shards(capacity: usize, shard_count: usize) -> Self {
-        Self::build(capacity, shard_count, None, None)
-    }
-
-    /// Creates a bounded sharded CLOCK cache with deterministic TTL expiration driven by `clock`.
-    pub fn with_ttl_and_clock(capacity: usize, ttl: Duration, clock: Arc<dyn Clock>) -> Self {
-        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
-        Self::build(capacity, DEFAULT_SHARDS, Some(ttl_ms), Some(clock))
-    }
-
-    fn build(
-        capacity: usize,
-        shard_count: usize,
-        ttl_ms: Option<u64>,
-        clock: Option<Arc<dyn Clock>>,
-    ) -> Self {
         let (shard_mask, shards) =
             super::build_shards(capacity.max(1), shard_count, 1, ClockCache::new);
-        Self {
-            shard_mask,
-            shards,
-            ttl_ms,
-            clock,
-        }
+        Self { shard_mask, shards }
     }
 
     #[inline]
-    fn read_shard<Q: Hash + ?Sized>(
-        &self,
-        key: &Q,
-    ) -> RwLockReadGuard<'_, ClockCache<K, CacheEntry<V>>> {
+    fn read_shard<Q: Hash + ?Sized>(&self, key: &Q) -> RwLockReadGuard<'_, ClockCache<K, V>> {
         self.shards[shard_index(key, self.shard_mask)].read()
     }
 
     #[inline]
-    fn write_shard<Q: Hash + ?Sized>(
-        &self,
-        key: &Q,
-    ) -> RwLockWriteGuard<'_, ClockCache<K, CacheEntry<V>>> {
+    fn write_shard<Q: Hash + ?Sized>(&self, key: &Q) -> RwLockWriteGuard<'_, ClockCache<K, V>> {
         self.shards[shard_index(key, self.shard_mask)].write()
-    }
-
-    #[inline]
-    fn next_expiry_ms(&self) -> Option<u64> {
-        let ttl_ms = self.ttl_ms?;
-        let now_ms = self
-            .clock
-            .as_ref()
-            .map_or_else(crate::time::now_ms, |c| c.now_ms());
-        Some(now_ms.saturating_add(ttl_ms))
-    }
-
-    #[inline]
-    fn is_expired(&self, expires_at_ms: Option<u64>) -> bool {
-        let Some(exp) = expires_at_ms else {
-            return false;
-        };
-        let now_ms = self
-            .clock
-            .as_ref()
-            .map_or_else(crate::time::now_ms, |c| c.now_ms());
-        now_ms >= exp
     }
 
     /// Returns the total bounded capacity summed across all shards.
@@ -390,12 +328,6 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
             .iter()
             .map(|shard| shard.read().capacity())
             .sum()
-    }
-
-    /// Alias for [`Self::capacity`].
-    #[inline]
-    pub fn total_capacity(&self) -> usize {
-        self.capacity()
     }
 
     /// Returns the current number of cached entries summed across all shards.
@@ -409,46 +341,22 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
         self.len() == 0
     }
 
-    /// Looks up `key` under a shared shard read lock, lazily evicting expired TTL entries.
+    /// Looks up `key` under a shared shard read lock.
     pub fn get<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
         V: Clone,
     {
-        let expired = {
-            let shard = self.read_shard(key);
-            let entry = shard.get(key)?;
-            if !self.is_expired(entry.expires_at_ms) {
-                return Some(entry.value.clone());
-            }
-            true
-        };
-        if expired {
-            let mut shard = self.write_shard(key);
-            if let Some(entry) = shard.get(key) {
-                if !self.is_expired(entry.expires_at_ms) {
-                    return Some(entry.value.clone());
-                }
-                shard.remove(key);
-            }
-        }
-        None
+        self.read_shard(key).get(key).cloned()
     }
 
-    /// Inserts or updates `(key, value)`, returning the previous non-expired value if present.
+    /// Inserts or updates `(key, value)`, returning the previous value if present.
     pub fn insert(&self, key: K, value: V) -> Option<V>
     where
         K: Clone,
     {
-        let entry = CacheEntry {
-            value,
-            expires_at_ms: self.next_expiry_ms(),
-        };
-        self.write_shard(&key)
-            .insert(key, entry)
-            .filter(|prev| !self.is_expired(prev.expires_at_ms))
-            .map(|prev| prev.value)
+        self.write_shard(&key).insert(key, value)
     }
 
     /// Fast-path shared lookup with double-checked single-flight write initialization per shard.
@@ -459,28 +367,15 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
         V: Clone,
         F: FnOnce() -> std::result::Result<V, E>,
     {
-        {
-            let shard = self.read_shard(key);
-            if let Some(entry) = shard.get(key)
-                && !self.is_expired(entry.expires_at_ms)
-            {
-                return Ok(entry.value.clone());
-            }
+        if let Some(value) = self.get(key) {
+            return Ok(value);
         }
         let mut shard = self.write_shard(key);
-        if let Some(entry) = shard.get(key)
-            && !self.is_expired(entry.expires_at_ms)
-        {
-            return Ok(entry.value.clone());
+        if let Some(value) = shard.get(key) {
+            return Ok(value.clone());
         }
         let value = init()?;
-        shard.insert(
-            key.to_owned(),
-            CacheEntry {
-                value: value.clone(),
-                expires_at_ms: self.next_expiry_ms(),
-            },
-        );
+        shard.insert(key.to_owned(), value.clone());
         Ok(value)
     }
 
@@ -507,20 +402,11 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
         F: FnOnce(&mut Option<V>) -> std::result::Result<R, E>,
     {
         let mut shard = self.write_shard(&key);
-        let mut current = shard
-            .get(&key)
-            .filter(|entry| !self.is_expired(entry.expires_at_ms))
-            .map(|entry| entry.value.clone());
+        let mut current = shard.get(&key).cloned();
         let out = f(&mut current)?;
         match current {
             Some(next) => {
-                shard.insert(
-                    key,
-                    CacheEntry {
-                        value: next,
-                        expires_at_ms: self.next_expiry_ms(),
-                    },
-                );
+                shard.insert(key, next);
             }
             None => {
                 shard.remove(&key);
@@ -529,16 +415,13 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
         Ok(out)
     }
 
-    /// Removes `key` from its shard, returning its non-expired value if present.
+    /// Removes `key` from its shard, returning its value if present.
     pub fn remove<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        self.write_shard(key)
-            .remove(key)
-            .filter(|prev| !self.is_expired(prev.expires_at_ms))
-            .map(|prev| prev.value)
+        self.write_shard(key).remove(key)
     }
 
     /// Retains only entries matching `keep`, returning the number of removed entries across all shards.
@@ -548,7 +431,7 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
     {
         let mut removed = 0;
         for shard in &self.shards {
-            removed += shard.write().retain(|k, entry| keep(k, &entry.value));
+            removed += shard.write().retain(&mut keep);
         }
         removed
     }
@@ -558,5 +441,43 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
         for shard in &self.shards {
             shard.write().clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, sync::Barrier};
+
+    static BOTH_READING: Barrier = Barrier::new(2);
+    thread_local!(static MEET: Cell<bool> = const { Cell::new(false) });
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct Key(u32);
+
+    impl Hash for Key {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            if MEET.take() {
+                BOTH_READING.wait();
+            }
+            self.0.hash(state);
+        }
+    }
+
+    #[test]
+    fn contested_init_runs_once_and_failed_update_keeps_the_value() {
+        let cache = ShardedCache::new(2);
+        cache.insert(Key(0), 0);
+        let init = |id| {
+            MEET.set(true);
+            cache.get_or_insert_with(&Key(1), || id)
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| init(1));
+            (init(2), other.join().unwrap())
+        });
+        assert_eq!(a, b);
+        let failed = cache.try_update_entry(Key(1), |slot| slot.take().map_or(Ok(()), Err));
+        assert_eq!((failed, cache.get(&Key(1))), (Err(a), Some(a)));
     }
 }

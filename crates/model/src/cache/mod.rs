@@ -1,8 +1,7 @@
 //! Zero-`unsafe`, zero-external-dependency bounded CLOCK (Second-Chance) caches.
 //!
 //! - [`ClockCache`] & [`ShardedCache`]: entry-count-bounded CLOCK caches with
-//!   `&self` atomic reference-bit tracking (plus optional [`crate::time::Clock`] TTL on
-//!   [`ShardedCache`]).
+//!   `&self` atomic reference-bit tracking.
 //! - [`ShardedWeightedClockCache`]: byte-budget-bounded sharded CLOCK
 //!   cache with O(1) amortized eviction and oversized-entry rejection.
 //! - [`TtlCache`] & [`ShardedTtlClockCache`]: entry-count-bounded monotonic
