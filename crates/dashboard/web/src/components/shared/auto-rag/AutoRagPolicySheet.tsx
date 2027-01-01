@@ -1,9 +1,8 @@
 import * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
-import { Button } from '@/components/ui/button';
+import { FormSheet } from '@/components/shared/FormSheet';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
 import { t } from '@/lib/i18n';
 import type { AutoRagPolicy, Locale } from '@/lib/types';
@@ -78,124 +77,117 @@ export function AutoRagPolicySheet(props: AutoRagPolicySheetProps) {
   );
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" size="master-detail">
-        <SheetHeader>
-          <SheetTitle>{t(isUpdate ? 'autorag.sheet_title_update' : 'autorag.sheet_title_create', undefined, locale)}</SheetTitle>
-          <SheetDescription>
-            {isUpdate
-              ? t('autorag.sheet_desc_update', { id: existingPolicy?.policy_id ?? form.policyId }, locale)
-              : t('autorag.sheet_desc_create', undefined, locale)}
-          </SheetDescription>
-        </SheetHeader>
-        <form onSubmit={(e) => { if (!guard.canSubmit) { e.preventDefault(); return; } onSubmit(e); }} className="flex flex-1 flex-col overflow-hidden">
-          <SheetBody className="space-y-4">
-            {obsoleteEditReason && (
-              <AutoRagObsoleteEditNotice policyId={form.policyId} reason={obsoleteEditReason} locale={locale} onSwitchToCreate={onSwitchToCreate} />
-            )}
-            {catalogStatus !== 'ready' && !showCollision && obsoleteEditReason === null && (
-              <AutoRagCatalogWarning
-                catalogStatus={catalogStatus}
-                mode={mode}
+    <FormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title={t(isUpdate ? 'autorag.sheet_title_update' : 'autorag.sheet_title_create', undefined, locale)}
+      description={isUpdate
+        ? t('autorag.sheet_desc_update', { id: existingPolicy?.policy_id ?? form.policyId }, locale)
+        : t('autorag.sheet_desc_create', undefined, locale)}
+      onSubmit={(e) => { if (!guard.canSubmit) { e.preventDefault(); return; } onSubmit(e); }}
+      submitLabel={submitLabel}
+      submitDisabled={guard.buttonDisabled}
+      locale={locale}
+    >
+      {obsoleteEditReason && (
+        <AutoRagObsoleteEditNotice policyId={form.policyId} reason={obsoleteEditReason} locale={locale} onSwitchToCreate={onSwitchToCreate} />
+      )}
+      {catalogStatus !== 'ready' && !showCollision && obsoleteEditReason === null && (
+        <AutoRagCatalogWarning
+          catalogStatus={catalogStatus}
+          mode={mode}
+          locale={locale}
+          allowUnverifiedSave={allowUnverifiedSave}
+          onAllowUnverifiedSaveChange={onAllowUnverifiedSaveChange}
+          onRetryCatalog={onRetryCatalog}
+        />
+      )}
+
+      <FormField label={t('autorag.policy_id', undefined, locale)} className="space-y-1">
+        {({ id }) => (
+          <>
+            <Input
+              id={id}
+              required
+              readOnly={isUpdate}
+              value={form.policyId}
+              onChange={(e) => { if (!isUpdate) onPatch({ policyId: e.target.value }); }}
+              placeholder="docs-bm25"
+              aria-invalid={showCollision}
+              aria-describedby={showCollision ? `${id}-collision` : isUpdate ? `${id}-locked` : undefined}
+              className={isUpdate ? 'bg-bg font-code text-sm text-ink3' : 'font-code text-sm'}
+            />
+            {isUpdate && <p id={`${id}-locked`} className="text-sm text-ink3">{t('autorag.policy_id_locked', undefined, locale)}</p>}
+            {showCollision && (
+              <AutoRagCollisionNotice
+                id={`${id}-collision`}
+                policy={collidingPolicy}
+                suggestedPolicyId={suggestedPolicyId}
                 locale={locale}
-                allowUnverifiedSave={allowUnverifiedSave}
-                onAllowUnverifiedSaveChange={onAllowUnverifiedSaveChange}
-                onRetryCatalog={onRetryCatalog}
+                onUseSuggestedId={onUseSuggestedId}
+                onLoadExistingPolicy={onLoadExistingPolicy}
               />
             )}
+          </>
+        )}
+      </FormField>
 
-            <FormField label={t('autorag.policy_id', undefined, locale)} className="space-y-1">
-              {({ id }) => (
-                <>
-                  <Input
-                    id={id}
-                    required
-                    readOnly={isUpdate}
-                    value={form.policyId}
-                    onChange={(e) => { if (!isUpdate) onPatch({ policyId: e.target.value }); }}
-                    placeholder="docs-bm25"
-                    aria-invalid={showCollision}
-                    aria-describedby={showCollision ? `${id}-collision` : isUpdate ? `${id}-locked` : undefined}
-                    className={isUpdate ? 'bg-bg font-code text-sm text-ink3' : 'font-code text-sm'}
-                  />
-                  {isUpdate && <p id={`${id}-locked`} className="text-sm text-ink3">{t('autorag.policy_id_locked', undefined, locale)}</p>}
-                  {showCollision && (
-                    <AutoRagCollisionNotice
-                      id={`${id}-collision`}
-                      policy={collidingPolicy}
-                      suggestedPolicyId={suggestedPolicyId}
-                      locale={locale}
-                      onUseSuggestedId={onUseSuggestedId}
-                      onLoadExistingPolicy={onLoadExistingPolicy}
-                    />
-                  )}
-                </>
+      <div className="grid grid-cols-2 gap-3">
+        {inputField('autorag.bucket', form.sourceBucket, (sourceBucket) => onPatch({ sourceBucket }), 'knowledge-base', { required: true })}
+        <FormField label={t('autorag.prefix', undefined, locale)} className="space-y-1">
+          {({ id }) => (
+            <>
+              {/* A text input silently removes pasted line breaks before validation. */}
+              <textarea
+                id={id}
+                rows={1}
+                value={form.prefixFilter}
+                onChange={(e) => onPatch({ prefixFilter: e.target.value })}
+                placeholder="docs/"
+                aria-invalid={prefixHasControlChars}
+                aria-describedby={prefixHasControlChars ? `${id}-hint ${id}-error` : `${id}-hint`}
+                className="flex h-8 w-full resize-none rounded-lg border border-control bg-card px-3 py-2 font-code text-sm text-ink placeholder:text-ink3"
+              />
+              <p id={`${id}-hint`} className="text-sm text-ink3">
+                {t('autorag.prefix_hint', undefined, locale)}
+              </p>
+              {prefixHasControlChars && (
+                <p id={`${id}-error`} role="alert" className="text-sm text-bad">
+                  {t('autorag.prefix_control_chars', undefined, locale)}
+                </p>
               )}
-            </FormField>
+            </>
+          )}
+        </FormField>
+      </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              {inputField('autorag.bucket', form.sourceBucket, (sourceBucket) => onPatch({ sourceBucket }), 'knowledge-base', { required: true })}
-              <FormField label={t('autorag.prefix', undefined, locale)} className="space-y-1">
-                {({ id }) => (
-                  <>
-                    {/* A text input silently removes pasted line breaks before validation. */}
-                    <textarea
-                      id={id}
-                      rows={1}
-                      value={form.prefixFilter}
-                      onChange={(e) => onPatch({ prefixFilter: e.target.value })}
-                      placeholder="docs/"
-                      aria-invalid={prefixHasControlChars}
-                      aria-describedby={prefixHasControlChars ? `${id}-hint ${id}-error` : `${id}-hint`}
-                      className="flex h-8 w-full resize-none rounded-lg border border-control bg-card px-3 py-2 font-code text-sm text-ink placeholder:text-ink3"
-                    />
-                    <p id={`${id}-hint`} className="text-sm text-ink3">
-                      {t('autorag.prefix_hint', undefined, locale)}
-                    </p>
-                    {prefixHasControlChars && (
-                      <p id={`${id}-error`} role="alert" className="text-sm text-bad">
-                        {t('autorag.prefix_control_chars', undefined, locale)}
-                      </p>
-                    )}
-                  </>
-                )}
-              </FormField>
-            </div>
+      {inputField('autorag.table', form.targetTable, (targetTable) => onPatch({ targetTable }), 'rag_chunks', { required: true })}
 
-            {inputField('autorag.table', form.targetTable, (targetTable) => onPatch({ targetTable }), 'rag_chunks', { required: true })}
+      <FormField label={t('autorag.mode', undefined, locale)} className="space-y-1">
+        {(control) => (
+          <Select value={form.ragMode} onValueChange={(v) => onPatch({ ragMode: v === 'hybrid' ? 'hybrid' : v === 'dense' ? 'dense' : 'bm25' })}>
+            <SelectTrigger {...control}><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {(['bm25', 'dense', 'hybrid'] as const).map((m) => (
+                <SelectItem key={m} value={m}>{t(`autorag.mode_${m}`, undefined, locale)}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+      </FormField>
 
-            <FormField label={t('autorag.mode', undefined, locale)} className="space-y-1">
-              {(control) => (
-                <Select value={form.ragMode} onValueChange={(v) => onPatch({ ragMode: v === 'hybrid' ? 'hybrid' : v === 'dense' ? 'dense' : 'bm25' })}>
-                  <SelectTrigger {...control}><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    {(['bm25', 'dense', 'hybrid'] as const).map((m) => (
-                      <SelectItem key={m} value={m}>{t(`autorag.mode_${m}`, undefined, locale)}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
-            </FormField>
+      <div className="grid grid-cols-2 gap-3">
+        {inputField('autorag.chunk_tokens', form.chunkTokens, (chunkTokens) => onPatch({ chunkTokens }), '', { type: 'number', min: 16, max: 4096, className: 'font-code text-sm tabular-nums' })}
+        {inputField('autorag.overlap', form.chunkOverlap, (chunkOverlap) => onPatch({ chunkOverlap }), '', { type: 'number', min: 0, max: 4095, className: 'font-code text-sm tabular-nums' })}
+      </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              {inputField('autorag.chunk_tokens', form.chunkTokens, (chunkTokens) => onPatch({ chunkTokens }), '', { type: 'number', min: 16, max: 4096, className: 'font-code text-sm tabular-nums' })}
-              {inputField('autorag.overlap', form.chunkOverlap, (chunkOverlap) => onPatch({ chunkOverlap }), '', { type: 'number', min: 0, max: 4095, className: 'font-code text-sm tabular-nums' })}
-            </div>
+      {modeUsesDenseEmbed(form.ragMode) && <DenseEmbedFields form={form} locale={locale} onPatch={onPatch} />}
 
-            {modeUsesDenseEmbed(form.ragMode) && <DenseEmbedFields form={form} locale={locale} onPatch={onPatch} />}
+      <FormField label={t('autorag.enabled', undefined, locale)} className="flex items-center justify-between space-y-0 pt-1">
+        {(control) => <Switch {...control} checked={form.enabled} onCheckedChange={(enabled) => onPatch({ enabled })} />}
+      </FormField>
 
-            <FormField label={t('autorag.enabled', undefined, locale)} className="flex items-center justify-between space-y-0 pt-1">
-              {(control) => <Switch {...control} checked={form.enabled} onCheckedChange={(enabled) => onPatch({ enabled })} />}
-            </FormField>
-
-            {isUpdate && existingPolicy && <AutoRagUpdateReview existingPolicy={existingPolicy} changes={updateChanges} locale={locale} />}
-          </SheetBody>
-          <SheetFooter>
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>{t('op.cancel', undefined, locale)}</Button>
-            <Button type="submit" variant="primary" disabled={guard.buttonDisabled}>{submitLabel}</Button>
-          </SheetFooter>
-        </form>
-      </SheetContent>
-    </Sheet>
+      {isUpdate && existingPolicy && <AutoRagUpdateReview existingPolicy={existingPolicy} changes={updateChanges} locale={locale} />}
+    </FormSheet>
   );
 }

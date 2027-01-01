@@ -2,17 +2,8 @@ import * as React from 'react';
 import { saveBackupSchedule } from '@/components/admin/adminApi';
 import { spanText } from '@/components/admin/shield/PlainValues';
 import { FormField } from '@/components/shared/FormField';
-import { Button } from '@/components/ui/button';
+import { FormSheet } from '@/components/shared/FormSheet';
 import { Input } from '@/components/ui/input';
-import {
-  Sheet,
-  SheetBody,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
 import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
@@ -68,98 +59,88 @@ export function ScheduleCreateSheet({
   }
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" size="master-detail">
-        <SheetHeader>
-          <SheetTitle>{t('deliverySecurity.add_schedule')}</SheetTitle>
-          <SheetDescription>{t('deliverySecurity.add_schedule_desc')}</SheetDescription>
-        </SheetHeader>
-        <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
-          <SheetBody className="space-y-4">
-            <FormField label={t('schedules.schedule_id')}>
-              {({ id }) => (
-                <Input
-                  id={id}
-                  required
-                  value={schedId}
-                  onChange={(e) => setSchedId(e.target.value)}
-                  placeholder="hourly-prod-datasets"
-                  className="font-code"
-                />
-              )}
-            </FormField>
-            {takenIds.includes(schedId.trim()) && (
-              <p role="alert" className="text-sm font-medium text-warn">
-                {t('deliverySecurity.schedule_id_taken')}
-              </p>
-            )}
-            <FormField label={t('schedules.dataset')}>
-              {({ id }) => (
-                <Input
-                  id={id}
-                  required
-                  value={schedDataset}
-                  onChange={(e) => setSchedDataset(e.target.value)}
-                  placeholder="prod-tables"
-                  className="font-code"
-                />
-              )}
-            </FormField>
-              <FormField label={t('deliverySecurity.interval_secs')}>
-                {({ id }) => (
-                  <Input
-                    id={id}
-                    type="number"
-                    min={60}
-                    value={schedIntervalSecs}
-                    onChange={(e) => setSchedIntervalSecs(e.target.value)}
-                    className="tabular-nums"
-                  />
-                )}
-              </FormField>
-              <FormField label={t('deliverySecurity.keep_last')}>
-                {({ id }) => (
-                  <Input
-                    id={id}
-                    type="number"
-                    min={1}
-                    value={schedKeepLast}
-                    onChange={(e) => setSchedKeepLast(e.target.value)}
-                    className="tabular-nums"
-                  />
-                )}
-              </FormField>
-              <FormField label={t('deliverySecurity.max_age_secs')}>
-                {({ id }) => (
-                  <Input
-                    id={id}
-                    type="number"
-                    min={60}
-                    value={schedMaxAgeSecs}
-                    onChange={(e) => setSchedMaxAgeSecs(e.target.value)}
-                    className="tabular-nums"
-                  />
-                )}
-              </FormField>
-            <p className="rounded-lg bg-sunk px-3 py-2 text-sm wrap-anywhere">
-              {t('deliverySecurity.schedule_effect', {
-                dataset: schedDataset.trim() || t('deliverySecurity.schedule_effect_dataset'),
-                interval: spanText(intervalSecs),
-                keep: number(keepLast),
-                max: spanText(maxAgeSecs),
-              })}
-            </p>
-          </SheetBody>
-          <SheetFooter>
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
-              {t('op.cancel')}
-            </Button>
-            <Button type="submit" variant="primary" loading={busy}>
-              {t('deliverySecurity.save_schedule')}
-            </Button>
-          </SheetFooter>
-        </form>
-      </SheetContent>
-    </Sheet>
+    <FormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title={t('deliverySecurity.add_schedule')}
+      description={t('deliverySecurity.add_schedule_desc')}
+      onSubmit={handleSubmit}
+      submitLabel={t('deliverySecurity.save_schedule')}
+      busy={busy}
+    >
+      <FormField label={t('schedules.schedule_id')}>
+        {({ id }) => (
+          <Input
+            id={id}
+            required
+            value={schedId}
+            onChange={(e) => setSchedId(e.target.value)}
+            placeholder="hourly-prod-datasets"
+            className="font-code"
+          />
+        )}
+      </FormField>
+      {takenIds.includes(schedId.trim()) && (
+        <p role="alert" className="text-sm font-medium text-warn">
+          {t('deliverySecurity.schedule_id_taken')}
+        </p>
+      )}
+      <FormField label={t('schedules.dataset')}>
+        {({ id }) => (
+          <Input
+            id={id}
+            required
+            value={schedDataset}
+            onChange={(e) => setSchedDataset(e.target.value)}
+            placeholder="prod-tables"
+            className="font-code"
+          />
+        )}
+      </FormField>
+        <FormField label={t('deliverySecurity.interval_secs')}>
+          {({ id }) => (
+            <Input
+              id={id}
+              type="number"
+              min={60}
+              value={schedIntervalSecs}
+              onChange={(e) => setSchedIntervalSecs(e.target.value)}
+              className="tabular-nums"
+            />
+          )}
+        </FormField>
+        <FormField label={t('deliverySecurity.keep_last')}>
+          {({ id }) => (
+            <Input
+              id={id}
+              type="number"
+              min={1}
+              value={schedKeepLast}
+              onChange={(e) => setSchedKeepLast(e.target.value)}
+              className="tabular-nums"
+            />
+          )}
+        </FormField>
+        <FormField label={t('deliverySecurity.max_age_secs')}>
+          {({ id }) => (
+            <Input
+              id={id}
+              type="number"
+              min={60}
+              value={schedMaxAgeSecs}
+              onChange={(e) => setSchedMaxAgeSecs(e.target.value)}
+              className="tabular-nums"
+            />
+          )}
+        </FormField>
+      <p className="rounded-lg bg-sunk px-3 py-2 text-sm wrap-anywhere">
+        {t('deliverySecurity.schedule_effect', {
+          dataset: schedDataset.trim() || t('deliverySecurity.schedule_effect_dataset'),
+          interval: spanText(intervalSecs),
+          keep: number(keepLast),
+          max: spanText(maxAgeSecs),
+        })}
+      </p>
+    </FormSheet>
   );
 }

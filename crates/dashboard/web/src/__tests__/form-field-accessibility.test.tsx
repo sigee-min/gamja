@@ -15,6 +15,7 @@ import { Input } from '@/components/ui/input';
 import { ScheduleCreateSheet } from '@/views/admin/automation/ScheduleCreateSheet';
 import { IlmPolicyCard } from '@/views/admin/data/IlmPolicyCard';
 import { TenantQuotaCard } from '@/views/admin/data/TenantQuotaCard';
+import { createDeferred } from './deferred';
 
 vi.mock('@/components/admin/adminApi', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/admin/adminApi')>()),
@@ -385,6 +386,7 @@ describe('FormField accessibility', () => {
     expect(action).toHaveTextContent('Move to the cold tier');
 
     const submit = dialog.getByRole('button', { name: 'Save rule' });
+    expect(submit).toHaveClass('bg-action');
     await user.click(submit);
     expect(savePolicy).not.toHaveBeenCalled();
     await user.type(id, ' cold ');
@@ -405,6 +407,7 @@ describe('FormField accessibility', () => {
     expect(action).toHaveFocus();
     fireEvent.click(await screen.findByRole('option', { name: 'Delete the objects' }));
     expect(action).toHaveTextContent('Delete the objects');
+    expect(submit).toHaveClass('bg-bad');
 
     await user.click(submit);
     expect(savePolicy).toHaveBeenCalledExactlyOnceWith(
@@ -486,6 +489,39 @@ describe('FormField accessibility', () => {
     );
     await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['schedule', 'saveBackupSchedule', 'Save schedule', ['Schedule ID', 'Dataset'], 'mine', 'Add'],
+    ['lifecycle', 'saveIlmPolicy', 'Save rule', ['Policy ID', 'Bucket or dataset'], 'mine', 'Add lifecycle rule'],
+    ['quota', 'saveQuota', 'Save quota', ['Tenant ID'], '', 'Set quota'],
+  ] as const)('%s sheet: Cancel sends nothing, Enter saves once, a refusal keeps the draft', async (kind, api, save, names, reopened, add) => {
+    const user = userEvent.setup();
+    const answer = createDeferred<never>();
+    const request = vi.mocked(adminApi[api]).mockReset().mockReturnValue(answer.promise);
+    function Consumer() {
+      const [open, setOpen] = useState(false);
+      const props = { csrfToken: 'csrf', onSaved: vi.fn() };
+      if (kind === 'lifecycle') return <IlmPolicyCard ilmPolicies={[]} {...props} />;
+      if (kind === 'quota') return <TenantQuotaCard quotas={[]} {...props} />;
+      return <><button onClick={() => setOpen(true)}>Add</button><ScheduleCreateSheet open={open} onOpenChange={setOpen} {...props} /></>;
+    }
+    render(<NotificationProvider><Consumer /></NotificationProvider>);
+    const field = (name: string) => screen.getByRole('textbox', { name });
+    const button = (name: string) => screen.getByRole('button', { name });
+    await user.click(button(add));
+    for (const name of names) await user.type(field(name), 'mine');
+    await user.click(button('Cancel'));
+    expect(request).not.toHaveBeenCalled();
+    await user.click(button(add));
+    expect(field(names[0])).toHaveValue(reopened);
+    await user.type(field(names[0]), reopened ? '{Enter}' : 'mine{Enter}');
+    expect(button(save)).toHaveAttribute('aria-busy', 'true');
+    expect(button('Cancel')).toBeEnabled();
+    answer.reject(new Error('refused'));
+    await waitFor(() => expect(button(save)).toBeEnabled());
+    expect(field(names[0])).toHaveValue('mine');
+    expect(request).toHaveBeenCalledOnce();
   });
 
   it('links payload filter labels when two filters are on one page', async () => {

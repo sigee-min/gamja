@@ -2,21 +2,13 @@ import * as React from 'react';
 import { saveQuota } from '@/components/admin/adminApi';
 import type { TenantQuota } from '@/components/admin/types';
 import { FormField } from '@/components/shared/FormField';
+import { FormSheet } from '@/components/shared/FormSheet';
 import { Name } from '@/components/shared/Name';
 import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
-import {
-  Sheet,
-  SheetBody,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
 import {
   Table,
   TableBody,
@@ -172,63 +164,51 @@ export function TenantQuotaCard({
         <PaginationBar {...paged.barProps} ariaLabel={t('adminDataView.quota.pages')} />
       </Card>
 
-      <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent side="right" size="master-detail">
-          <SheetHeader>
-            <SheetTitle>{t('adminDataView.quota.form_title')}</SheetTitle>
-            <SheetDescription>
-              {t('adminDataView.quota.form_desc', { pct: existing?.warn_at_pct || WARN_AT_PCT })}
-            </SheetDescription>
-          </SheetHeader>
-          <form onSubmit={handleSave} className="flex flex-1 flex-col overflow-hidden">
-            <SheetBody className="space-y-4">
-              <FormField label={t('adminDataView.quota.tenant_id')}>
-                {({ id }) => (
-                  <Input
-                    id={id}
-                    required
-                    value={form.tenant}
-                    onChange={(event) => setForm({ ...form, tenant: event.target.value })}
-                    placeholder="acme-prod"
-                    className="font-code"
-                  />
-                )}
-              </FormField>
-              {existing && (
-                <p role="status" className="text-sm font-medium text-warn">
-                  {t('adminDataView.quota.replaces', { tenant })}
-                </p>
+      <FormSheet
+        open={open}
+        onOpenChange={setOpen}
+        title={t('adminDataView.quota.form_title')}
+        description={t('adminDataView.quota.form_desc', { pct: existing?.warn_at_pct || WARN_AT_PCT })}
+        onSubmit={handleSave}
+        submitLabel={t('adminDataView.quota.save')}
+        busy={busy}
+      >
+        <FormField label={t('adminDataView.quota.tenant_id')}>
+          {({ id }) => (
+            <Input
+              id={id}
+              required
+              value={form.tenant}
+              onChange={(event) => setForm({ ...form, tenant: event.target.value })}
+              placeholder="acme-prod"
+              className="font-code"
+            />
+          )}
+        </FormField>
+        {existing && (
+          <p role="status" className="text-sm font-medium text-warn">
+            {t('adminDataView.quota.replaces', { tenant })}
+          </p>
+        )}
+        <div className="grid grid-cols-2 items-end gap-3">
+          {LIMIT_FIELDS.map((field) => (
+            <FormField key={field} label={t(`adminDataView.quota.${field}`)}>
+              {({ id }) => (
+                <Input
+                  id={id}
+                  type="number"
+                  step="any"
+                  min={0}
+                  max={field === 'soft' ? form.hard : undefined}
+                  value={form[field]}
+                  onChange={(event) => setForm({ ...form, [field]: event.target.value })}
+                  className="tabular-nums"
+                />
               )}
-              <div className="grid grid-cols-2 items-end gap-3">
-                {LIMIT_FIELDS.map((field) => (
-                  <FormField key={field} label={t(`adminDataView.quota.${field}`)}>
-                    {({ id }) => (
-                      <Input
-                        id={id}
-                        type="number"
-                        step="any"
-                        min={0}
-                        max={field === 'soft' ? form.hard : undefined}
-                        value={form[field]}
-                        onChange={(event) => setForm({ ...form, [field]: event.target.value })}
-                        className="tabular-nums"
-                      />
-                    )}
-                  </FormField>
-                ))}
-              </div>
-            </SheetBody>
-            <SheetFooter>
-              <Button variant="ghost" onClick={() => setOpen(false)}>
-                {t('op.cancel')}
-              </Button>
-              <Button type="submit" variant="primary" loading={busy}>
-                {t('adminDataView.quota.save')}
-              </Button>
-            </SheetFooter>
-          </form>
-        </SheetContent>
-      </Sheet>
+            </FormField>
+          ))}
+        </div>
+      </FormSheet>
     </>
   );
 }

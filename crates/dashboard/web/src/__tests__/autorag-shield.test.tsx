@@ -254,6 +254,9 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     );
 
     await user.click(await screen.findByRole('button', { name: 'New Auto-RAG Policy' }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(api.upsertAdminAutoRag).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
     const dialog = await screen.findByRole('dialog');
 
     // Switch mode inside sheet to Hybrid
@@ -266,6 +269,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
     expect(await screen.findByRole('group', { name: 'Create Policy: refused' })).toBeInTheDocument();
     expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(within(dialog).getByLabelText('Embedding Provider ID')).toHaveValue('offline');
 
     // 500 keeps sheet open
     await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
