@@ -210,8 +210,6 @@ define_magics! {
     AuthMasterKey => b"AUTHK001",
     /// NFS native state persistence header (`crates/nfs/src/state/persistence.rs`).
     NfsStatePersistence => b"GAMJAP01",
-    /// NFS principal handoff token header (`crates/nfs/src/state/handoff/{encode,decode}.rs`).
-    NfsHandoff => b"GAMJAH02",
     /// NFS control record v2 header (`crates/nfs/src/state/control.rs`).
     NfsControlV2 => b"GAMJAN02",
 
