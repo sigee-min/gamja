@@ -9,7 +9,6 @@
 //!   directly to the target shard's [`ReplicaApplier`].
 
 use crate::ReplicaApplier;
-use arc_swap::ArcSwap;
 use contracts::{
     replication::{Ballot, BallotReply},
     replication::{
@@ -18,7 +17,6 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use parking_lot::Mutex;
 use std::{collections::HashMap, sync::Arc};
 
 const SHARD_GROUP_DOMAIN: &[u8] = b"gamja/replication/shard-group/v1";
@@ -52,8 +50,7 @@ pub fn derive_shard_group_id(base_group: ReplicaGroupId, shard_id: u32) -> Repli
 pub struct MultiShardQuorumReplica {
     replica: ReplicaId,
     owners: HashMap<ReplicaId, String>,
-    lanes: ArcSwap<HashMap<ReplicaGroupId, Arc<ReplicaApplier>>>,
-    write_lock: Mutex<()>,
+    lanes: HashMap<ReplicaGroupId, Arc<ReplicaApplier>>,
 }
 
 impl MultiShardQuorumReplica {
@@ -80,30 +77,13 @@ impl MultiShardQuorumReplica {
         Ok(Self {
             replica,
             owners: owners.into_iter().collect(),
-            lanes: ArcSwap::from_pointee(map),
-            write_lock: Mutex::new(()),
+            lanes: map,
         })
-    }
-
-    /// Dynamically register an additional shard consensus lane (e.g. after live hot-disk addition).
-    pub fn register_lane(&self, group: ReplicaGroupId, applier: Arc<ReplicaApplier>) -> Result<()> {
-        Self::validate_lane(self.replica, group, &applier)?;
-        let _guard = self.write_lock.lock();
-        let current = self.lanes.load();
-        if current.contains_key(&group) {
-            return Err(Error::Conflict(
-                "ReplicaGroupId already registered in MultiShardQuorumReplica".into(),
-            ));
-        }
-        let mut next = (**current).clone();
-        next.insert(group, applier);
-        self.lanes.store(Arc::new(next));
-        Ok(())
     }
 
     /// Return the number of registered shard consensus lanes.
     pub fn lane_count(&self) -> usize {
-        self.lanes.load().len()
+        self.lanes.len()
     }
 
     fn validate_lane(
@@ -125,11 +105,10 @@ impl MultiShardQuorumReplica {
         Ok(())
     }
 
-    fn applier_for(&self, group: ReplicaGroupId) -> Result<Arc<ReplicaApplier>> {
+    fn applier_for(&self, group: ReplicaGroupId) -> Result<&ReplicaApplier> {
         self.lanes
-            .load()
             .get(&group)
-            .cloned()
+            .map(Arc::as_ref)
             .ok_or_else(|| Error::InvalidArgument("unknown shard replica group".into()))
     }
 }
