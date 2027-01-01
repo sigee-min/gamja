@@ -176,6 +176,7 @@ it('creates a schedule, retains its events, retries late detail and pages throug
 it('manages SQS mappings by UUID and scopes S3 notifications to the selected function', async () => {
   let state = '';
   const arn = 'arn:aws:sqs:us-west-2:root:jobs';
+  const other = { UUID: 'id2', EventSourceArn: arn + '-long'.repeat(40), State: 'Enabled' };
   const { tab, user, calls } = await mount((route) => {
     if (route === 'triggers/s3')
       return ok([
@@ -190,7 +191,7 @@ it('manages SQS mappings by UUID and scopes S3 notifications to the selected fun
       ]);
     if (route === 'triggers/list')
       return ok({
-        EventSourceMappings: state ? [{ UUID: 'id', EventSourceArn: arn, State: state }] : [],
+        EventSourceMappings: state ? [{ UUID: 'id', EventSourceArn: arn, State: state }, other] : [],
       });
     state = route.endsWith('delete') ? '' : route.endsWith('disable') ? 'Disabled' : 'Enabled';
     return ok({});
@@ -204,17 +205,23 @@ it('manages SQS mappings by UUID and scopes S3 notifications to the selected fun
     FunctionName: name,
   });
   for (const action of ['Disable', 'Enable']) {
-    await user.click(await screen.findByText(action));
+    await user.click((await screen.findAllByText(action))[0]);
     expect(calls).toHaveBeenCalledWith('triggers/' + action.toLowerCase(), { uuid: 'id' });
   }
   const deletions = () => calls.mock.calls.filter(([route]) => route === 'triggers/delete');
-  await user.click(await screen.findByText('Delete'));
+  const ask = async (row: number) => user.click((await screen.findAllByText('Delete'))[row]);
+  await ask(1);
+  expect(screen.getByRole('alertdialog')).toHaveTextContent(`${other.EventSourceArn} no longer starts`);
+  await user.keyboard('{Escape}');
+  await ask(0);
+  expect(screen.getByRole('alertdialog')).toHaveTextContent(`${arn} no longer starts ${name}.`);
   expect(await screen.findByRole('button', { name: 'Cancel' })).toHaveFocus();
   expect(deletions()).toHaveLength(0);
   await user.click(screen.getByRole('button', { name: 'Cancel' }));
   expect(deletions()).toHaveLength(0);
-  await user.click(await screen.findByText('Delete'));
-  await user.click(await screen.findByRole('button', { name: 'Delete trigger' }));
+  await ask(0);
+  const confirm = screen.getByRole('button', { name: 'Delete trigger' });
+  act(() => [1, 2].forEach(() => confirm.click()));
   expect(deletions()).toEqual([['triggers/delete', { uuid: 'id' }]]);
   await choose(user, 'S3 bucket', 'photos');
   expect(await screen.findByText(/s3:ObjectCreated/)).toBeVisible();

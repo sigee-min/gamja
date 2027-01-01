@@ -2,16 +2,7 @@ import * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
 import { CommandBlock } from '@/components/shared/CommandBlock';
 import { Facts } from '@/components/user/Facts';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { ConfirmationDialog } from '@/components/shared/ActionConfirmation';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -202,7 +193,6 @@ function IssuedKey({
   focusTitle: () => void;
 }) {
   const [asking, setAsking] = React.useState(false);
-  const confirmed = React.useRef(false);
   const revokeButton = React.useRef<HTMLButtonElement>(null);
   // The key is what the person waits for: go to it, also with a screen reader.
   const heading = React.useRef<HTMLHeadingElement>(null);
@@ -226,16 +216,10 @@ function IssuedKey({
     .join('\n');
   const until = worksUntil(credentials);
 
-  function confirm() {
-    if (confirmed.current) return;
-    confirmed.current = true;
-    onRevoke?.();
-  }
-
   // After Cancel focus returns to the button. A confirmed question leads to its result, and a
   // question that ended with its section leaves focus on the new one.
-  function returnFocus(event: Event) {
-    if (confirmed.current) focusTitle();
+  function returnFocus(event: Event, confirmed: boolean) {
+    if (confirmed) focusTitle();
     else if (revokeButton.current) return;
     event.preventDefault();
   }
@@ -269,32 +253,21 @@ function IssuedKey({
           {!onRevoke && ` ${t('userView.key_ask_admin', undefined, locale)}`}
         </p>
         {onRevoke && (
-          <Button
-            ref={revokeButton}
-            disabled={pending}
-            onClick={() => {
-              confirmed.current = false;
-              setAsking(true);
-            }}
-          >
+          <Button ref={revokeButton} disabled={pending} onClick={() => setAsking(true)}>
             {t('userView.key_revoke', undefined, locale)}
           </Button>
         )}
       </div>
-      <AlertDialog open={asking} onOpenChange={setAsking}>
-        <AlertDialogContent onCloseAutoFocus={returnFocus}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('userView.revoke_ask', { id: maskedId(credentials) }, locale)}</AlertDialogTitle>
-            <AlertDialogDescription>{t('userView.revoke_effect', undefined, locale)}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('op.cancel', undefined, locale)}</AlertDialogCancel>
-            <AlertDialogAction variant="danger" onClick={confirm}>
-              {t('userView.key_revoke', undefined, locale)}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmationDialog
+        open={asking}
+        onClose={() => setAsking(false)}
+        title={t('userView.revoke_ask', { id: maskedId(credentials) }, locale)}
+        description={t('userView.revoke_effect', undefined, locale)}
+        actionLabel={t('userView.key_revoke', undefined, locale)}
+        locale={locale}
+        onConfirm={() => onRevoke?.()}
+        onCloseAutoFocus={returnFocus}
+      />
     </section>
   );
 }

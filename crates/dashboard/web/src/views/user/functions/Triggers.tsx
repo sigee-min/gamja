@@ -1,16 +1,7 @@
 import { t } from '@/lib/i18n';
 import { useState } from 'react';
 import { StatusLabel } from '@/components/shared/StatusLabel';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { ConfirmationDialog } from '@/components/shared/ActionConfirmation';
 import { FormField } from '@/components/shared/FormField';
 import { Name } from '@/components/shared/Name';
 import { Button } from '@/components/ui/button';
@@ -251,36 +242,23 @@ export function Triggers({ api, fn, buckets }: Props) {
         </Button>
       </form>
       <Notifications api={api} fn={fn} buckets={buckets} />
-      <AlertDialog
+      <ConfirmationDialog
         open={!!deleting}
-        onOpenChange={(open) => {
-          if (!open) setDeleting(undefined);
+        onClose={() => setDeleting(undefined)}
+        title={t('userView.delete_trigger_title')}
+        description={t('userView.delete_trigger_body', {
+          arn: deleting?.EventSourceArn ?? '',
+          name: fn.FunctionName,
+        })}
+        actionLabel={t('userView.delete_trigger')}
+        onConfirm={() => {
+          if (!deleting) return;
+          change(
+            { action: t('userView.delete_trigger'), target: deleting.EventSourceArn },
+            () => api.change('delete', deleting.UUID),
+          );
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('userView.delete_trigger_title')}</AlertDialogTitle>
-            <AlertDialogDescription className="wrap-anywhere">
-              {t('userView.delete_trigger_body', { arn: deleting?.EventSourceArn ?? '', name: fn.FunctionName })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('op.cancel')}</AlertDialogCancel>
-            <AlertDialogAction
-              variant="danger"
-              onClick={() => {
-                if (!deleting) return;
-                change(
-                  { action: t('userView.delete_trigger'), target: deleting.EventSourceArn },
-                  () => api.change('delete', deleting.UUID),
-                );
-              }}
-            >
-              {t('userView.delete_trigger')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      />
     </div>
   );
 }

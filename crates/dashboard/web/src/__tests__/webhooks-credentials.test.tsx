@@ -557,6 +557,7 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
       await user.dblClick(button());
       expect(screen.queryByRole('alertdialog')).toBeNull();
       expect(screen.getByText(/secret-GJASAAAA1111/)).toBeVisible();
+      await waitFor(() => expect(screen.getByText(t('userView.key_title'))).toHaveFocus());
       release();
       expect(await screen.findByRole('group', { name: 'Revoke key: done' })).toHaveTextContent('GJAS…1111');
       await waitFor(() => expect(screen.getByText(t('userView.key_title'))).toHaveFocus());

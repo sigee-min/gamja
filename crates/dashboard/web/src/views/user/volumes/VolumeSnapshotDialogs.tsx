@@ -1,14 +1,5 @@
 import * as React from 'react';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { ConfirmationDialog } from '@/components/shared/ActionConfirmation';
 import { FormField } from '@/components/shared/FormField';
 import { Button } from '@/components/ui/button';
 import {
@@ -83,31 +74,19 @@ export function VolumeSnapshotDialogs({
         </DialogContent>
       </Dialog>
 
-      <AlertDialog
+      <ConfirmationDialog
         open={Boolean(restoreTarget)}
-        onOpenChange={(open) => {
-          if (!open) onRestoreTargetChange(null);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('volumes.restore_title', undefined, locale)}</AlertDialogTitle>
-            <AlertDialogDescription className="wrap-anywhere">
-              {t(
-                'userView.restore_confirm',
-                { volume: volumeId, snap: restoreTarget?.name || (restoreTarget?.snap_id ?? '') },
-                locale,
-              )}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('op.cancel', undefined, locale)}</AlertDialogCancel>
-            <AlertDialogAction variant="danger" onClick={onConfirmRestore}>
-              {t('user.restore', undefined, locale)}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        onClose={() => onRestoreTargetChange(null)}
+        title={t('volumes.restore_title', undefined, locale)}
+        description={t(
+          'userView.restore_confirm',
+          { volume: volumeId, snap: restoreTarget?.name || (restoreTarget?.snap_id ?? '') },
+          locale,
+        )}
+        actionLabel={t('user.restore', undefined, locale)}
+        locale={locale}
+        onConfirm={onConfirmRestore}
+      />
     </>
   );
 }

@@ -3,6 +3,7 @@ import { ArrowLeft, Layers, RefreshCw, Trash2 } from 'lucide-react';
 import { Name } from '@/components/shared/Name';
 import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
 import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
+import { ConfirmationDialog } from '@/components/shared/ActionConfirmation';
 import { CommandBlock } from '@/components/shared/CommandBlock';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -21,7 +22,6 @@ import type { CursorResource } from '@/hooks/useCursorPage';
 import { t } from '@/lib/i18n';
 import type { Locale, RegistryImage, RegistryQueryResponse } from '@/lib/types';
 import { dockerLogin, imageName } from './docker';
-import { DeleteReferenceDialog } from './DeleteReferenceDialog';
 
 /** A digest is no tag: Docker can pull it, but not push to it. */
 const TAG = /^\w[\w.-]{0,127}$/;
@@ -224,12 +224,17 @@ export function RepositoryImagesView({
         onMountOpenChange={onMountOpenChange}
       />
 
-      <DeleteReferenceDialog
-        selectedRepo={selectedRepo}
-        deleteTarget={deleteTarget}
-        separator=":"
-        locale={locale}
+      <ConfirmationDialog
+        open={Boolean(deleteTarget)}
         onClose={() => onSetDeleteTarget(null)}
+        title={t('registry.delete_ref_title', undefined, locale)}
+        description={t(
+          'registry.delete_ref_confirm',
+          { ref: `${selectedRepo}:${deleteTarget?.reference ?? ''}` },
+          locale,
+        )}
+        actionLabel={t('user.delete', undefined, locale)}
+        locale={locale}
         onConfirm={onDeleteImage}
       />
     </div>

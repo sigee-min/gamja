@@ -1,16 +1,7 @@
 import * as React from 'react';
 import { HookDlqTable, hookFailureReason } from '@/components/shared/HookDlqTable';
 import { useNotifications } from '@/components/shared/notifications';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { ConfirmationDialog } from '@/components/shared/ActionConfirmation';
 import { replayHookPages } from '@/lib/replayHookPages';
 import { getHookDlq, replayHookDlq } from '@/lib/api';
 import { number } from '@/lib/format';
@@ -65,8 +56,6 @@ export function DlqTab({ dlq, hooks, partial = false, csrfToken, onReload }: Dlq
   const [asking, setAsking] = React.useState(false);
   const [replayed, setReplayed] = React.useState<number | null>(null);
 
-  const replayingRef = React.useRef(false);
-
   const targets = groupFailures(dlq);
   const hookName = (id: string) => hooks?.find((hook) => hook.id === id)?.name ?? id;
   const counts = { n: number(dlq.length) };
@@ -89,8 +78,6 @@ export function DlqTab({ dlq, hooks, partial = false, csrfToken, onReload }: Dlq
   }
 
   async function handleReplayAll() {
-    if (replayingRef.current) return;
-    replayingRef.current = true;
     setReplayed(0);
     try {
       const result = await replayHookPages(
@@ -110,7 +97,6 @@ export function DlqTab({ dlq, hooks, partial = false, csrfToken, onReload }: Dlq
       failed({ action: t('deliverySecurity.replay_all') }, err);
     } finally {
       await onReload();
-      replayingRef.current = false;
       setReplayed(null);
     }
   }
@@ -175,34 +161,26 @@ export function DlqTab({ dlq, hooks, partial = false, csrfToken, onReload }: Dlq
         )}
       </HookDlqTable>
 
-      <AlertDialog open={asking} onOpenChange={setAsking}>
-        <AlertDialogContent>
-          <AlertDialogHeader className="min-w-0 break-words">
-            <AlertDialogTitle>
-              {t(`deliverySecurity.replay_ask_${askFor}title`, counts)}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t(`deliverySecurity.replay_ask_${partial ? 'partial_' : ''}body`, counts)}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <ul className="max-h-48 space-y-1 overflow-y-auto text-sm">
-            {targets.map(({ hookId, count }) => (
-              <li key={hookId} className="flex justify-between gap-4">
-                <span className="min-w-0 wrap-anywhere">{hookName(hookId)}</span>
-                <span className="shrink-0 tabular-nums">
-                  {t('deliverySecurity.target_count', { n: number(count) })}
-                </span>
-              </li>
-            ))}
-          </ul>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('op.cancel')}</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void handleReplayAll()}>
-              {t('deliverySecurity.replay_all')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmationDialog
+        open={asking}
+        onClose={() => setAsking(false)}
+        title={t(`deliverySecurity.replay_ask_${askFor}title`, counts)}
+        description={t(`deliverySecurity.replay_ask_${partial ? 'partial_' : ''}body`, counts)}
+        actionLabel={t('deliverySecurity.replay_all')}
+        variant="primary"
+        onConfirm={() => void handleReplayAll()}
+      >
+        <ul className="max-h-48 space-y-1 overflow-y-auto text-sm">
+          {targets.map(({ hookId, count }) => (
+            <li key={hookId} className="flex justify-between gap-4">
+              <span className="min-w-0 wrap-anywhere">{hookName(hookId)}</span>
+              <span className="shrink-0 tabular-nums">
+                {t('deliverySecurity.target_count', { n: number(count) })}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </ConfirmationDialog>
     </>
   );
 }

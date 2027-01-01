@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HookDlqTable, type HookDlqTableLabels } from '@/components/shared/HookDlqTable';
@@ -20,13 +20,12 @@ vi.mock('@/lib/api', async () => {
   };
 });
 
-function wrap(ui: React.ReactElement) {
-  return render(
-    <TooltipProvider>
-      <NotificationProvider>{ui}</NotificationProvider>
-    </TooltipProvider>,
-  );
-}
+const provide = (ui: React.ReactElement) => (
+  <TooltipProvider>
+    <NotificationProvider>{ui}</NotificationProvider>
+  </TooltipProvider>
+);
+const wrap = (ui: React.ReactElement) => render(provide(ui));
 
 const SAMPLE_LABELS: HookDlqTableLabels = {
   title: 'Test DLQ',
@@ -276,7 +275,9 @@ describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
       .mockResolvedValue({ status: 'delivered' })
       .mockResolvedValueOnce({ status: 'dead_letter', error: 'HTTP 502' })
       .mockResolvedValueOnce({ status: 'dead_letter', error: 'HTTP 502' });
-    wrap(<DlqTab dlq={entries} csrfToken="csrf-admin" onReload={vi.fn().mockResolvedValue(undefined)} />);
+    const tab = (now: object) =>
+      provide(<DlqTab dlq={entries} csrfToken="csrf-admin" onReload={vi.fn().mockResolvedValue(undefined)} {...now} />);
+    const { rerender } = render(tab({}));
 
     await user.click(screen.getAllByRole('button', { name: 'Replay' })[0]);
     const again = await screen.findByRole('group', { name: 'Replay: failed' });
@@ -292,8 +293,18 @@ describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
     expect(api.replayHookDlq).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'Replay all' })).toHaveFocus();
 
+    const hooks = [{ id: 'hook-1', name: 'Orders', enabled: true }];
+    rerender(tab({ partial: true, hooks, dlq: [...entries, { ...entries[0], entry_id: 'dlq-3' }] }));
     await user.click(screen.getByRole('button', { name: 'Replay all' }));
-    await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Replay all' }));
+    const partial = screen.getByRole('alertdialog', { name: 'Replay all failed deliveries?' });
+    expect(partial).toHaveTextContent(/This page holds 3, .*:Orders2 failedhook-21 failedCancel/);
+    await user.keyboard('{Escape}');
+    expect(api.replayHookDlq).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: 'Replay all' }));
+    const replayAll = within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Replay all' });
+    expect(replayAll).not.toHaveClass('bg-bad');
+    act(() => [1, 2].forEach(() => replayAll.click()));
     expect(await screen.findByRole('group', { name: 'Replay finished: 1 arrived, 1 failed again' })).toBeInTheDocument();
     expect(api.replayHookDlq).toHaveBeenCalledTimes(3);
   });

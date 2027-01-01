@@ -5,6 +5,7 @@ import { Name } from '@/components/shared/Name';
 import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { EmptyState, ResourceView, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
+import { ConfirmationDialog } from '@/components/shared/ActionConfirmation';
 import { CommandBlock } from '@/components/shared/CommandBlock';
 import { Facts } from '@/components/user/Facts';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -21,7 +22,6 @@ import { byteText, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, RegistryImage, RegistryQueryResponse } from '@/lib/types';
 import { imageName } from './docker';
-import { DeleteReferenceDialog } from './DeleteReferenceDialog';
 
 interface ManifestDetailViewProps {
   locale: Locale;
@@ -189,12 +189,17 @@ export function ManifestDetailView({
           <PaginationBar {...pagedLayers.barProps} ariaLabel={t('registry.layers_pagination', undefined, locale)} />
         </Card>
 
-        <DeleteReferenceDialog
-          selectedRepo={selectedRepo}
-          deleteTarget={deleteTarget}
-          separator="@"
-          locale={locale}
+        <ConfirmationDialog
+          open={Boolean(deleteTarget)}
           onClose={() => onSetDeleteTarget(null)}
+          title={t('registry.delete_ref_title', undefined, locale)}
+          description={t(
+            'registry.delete_ref_confirm',
+            { ref: `${selectedRepo}@${deleteTarget?.reference ?? ''}` },
+            locale,
+          )}
+          actionLabel={t('user.delete', undefined, locale)}
+          locale={locale}
           onConfirm={onDeleteImage}
         />
       </>
