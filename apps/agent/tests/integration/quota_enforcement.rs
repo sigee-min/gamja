@@ -61,7 +61,7 @@ fn wait_until(timeout_secs: u64, mut pred: impl FnMut() -> bool) -> bool {
 fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("quota-objects.img");
-    drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
+    drop(Pool::create_image(&img, 128 << 20, Limits::default())?);
 
     let mut cfg = base_cfg(&img, false);
     cfg.datasets.buckets_enabled = true;
@@ -218,6 +218,24 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
     objs.put_object_bytes(ds, "k5", &a, ObjectCondition::Missing, b"")?;
     assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 1_000);
 
+    // Collection held back across those deletes and reuses of a name changes
+    // neither the usage nor what any name reads.
+    let visible = || -> Result<Vec<(String, Vec<u8>)>> {
+        let mut seen = Vec::new();
+        for object in objs.list_objects(ds, "", None, 100)?.objects {
+            let mut body = Vec::new();
+            objs.get_range(&object, 0, object.size, &mut body)?;
+            seen.push((object.key, body));
+        }
+        Ok(seen)
+    };
+    let before = visible()?;
+    use contracts::agent::AgentAdmin;
+    let admin = test_pki().admin(node.rpc_addr())?;
+    assert!(admin.trigger_online_gc(Default::default())?.ran);
+    assert_eq!(visible()?, before);
+    assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 1_000);
+
     use contracts::files::{
         FileKind, FilesNamespaceReadPort, FilesNamespaceWritePort, FilesReadIoPort,
         FilesWriteIoPort,
@@ -267,6 +285,35 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
     node.shutdown()?;
     let node = AgentNode::start(cfg)?;
     assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 1_001);
+
+    // One request, over the limit with room and then within it without: two
+    // answers, and neither books anything.
+    let objs = test_pki().objects(node.rpc_addr(), 1, "user")?;
+    // Distinct bodies, so that each filler takes room of its own.
+    let put = |key: &str, n: u16| {
+        let mut body = vec![b'f'; 60 << 10];
+        body.chunks_mut(4096)
+            .for_each(|chunk| chunk[..2].copy_from_slice(&n.to_be_bytes()));
+        objs.put_object_bytes(ds, key, &body, ObjectCondition::Missing, b"")
+    };
+    let booked = || -> Result<u64> { Ok(node.quota_enforcer().usage(&scope)?.logical_bytes) };
+    let refused = || -> Result<String> {
+        let before = booked()?;
+        let Err(Error::ResourceExhausted(why)) = put("last-of-all", 0) else {
+            return Err(Error::corruption("the request was not refused"));
+        };
+        assert_eq!(booked()?, before);
+        Ok(why.into_owned())
+    };
+    let over_quota = refused()?;
+    node.quota_runtime()
+        .sync_from_quotas(&[quota("catalog-tenant", 0, 1 << 30)])?;
+    assert!((1..=2_048).any(|n| put(&format!("fill-{n}"), n).is_err()));
+    let full = refused()?;
+    assert!(
+        over_quota.contains("quota") && !full.contains("quota"),
+        "{over_quota} / {full}"
+    );
     node.shutdown()
 }
 

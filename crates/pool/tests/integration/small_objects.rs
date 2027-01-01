@@ -1,9 +1,22 @@
 use crate::support::{Unreadable, create_pool as create, read_object as read};
 use contracts::{MetadataPort, ObjectService, puts::PutPreparation};
-use model::*;
-use pool::Pool;
-use std::{io::Cursor, sync::Arc, time::Duration};
-use volume::device::{FaultAction, FaultInjection};
+use model::{
+    log::{LogCapture, LogLevel},
+    *,
+};
+use pool::{Pool, approval::Owner};
+use std::{
+    io::Cursor,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use volume::{
+    device::{FaultAction, FaultInjection},
+    kv::{PublicationPolicy, Retained},
+};
 
 #[test]
 fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
@@ -195,4 +208,131 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
             Err(error) => panic!("event {event}: {error}"),
         }
     }
+}
+
+/// Fails the checkpoint of the next enrolled change.
+#[derive(Default)]
+struct FailCheckpoint(AtomicBool);
+
+impl PublicationPolicy for FailCheckpoint {
+    fn retain(&self, _: [u8; 16], _: &[(DatasetId, u64)]) -> Result<Retained> {
+        Ok(Retained::default())
+    }
+    fn release(&self, _: &volume::Store, _: &[u8]) -> Result<Option<Retained>> {
+        Ok(None)
+    }
+    fn enroll(
+        &self,
+        store: [u8; 16],
+        image: contracts::storage::Replacement,
+    ) -> Result<Option<Box<dyn volume::CommitGuard>>> {
+        if self.0.swap(false, Ordering::SeqCst) {
+            let key = contracts::storage::quota_dataset_bytes_key(image.dataset);
+            pool::inject_next_guarded_counter_failure(store, &key);
+        }
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_decided_delete_is_answered_when_its_checkpoint_fails() {
+    const D: DatasetId = DatasetId(2);
+    let (_dir, path, pool) = create("approval.img", 64 << 20);
+    drop(pool);
+    let open = || {
+        Owner::open_for_serving(std::slice::from_ref(&path), volume::Limits::default())
+            .unwrap()
+            .into_runtime()
+    };
+    let rt = open();
+    let cap = volume::RawStoreTestCapability::acquire();
+    let store = rt.pool().raw_store_with_cap(cap);
+    let trap = Arc::new(FailCheckpoint::default());
+    store.attach_publication_policy(trap.clone()).unwrap();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                let _ = rt.dispatch_batch(Duration::from_millis(5));
+            }
+        });
+        let objects = rt.user_objects();
+        objects
+            .put_object_bytes(D, "a", b"body", ObjectCondition::Missing, &[])
+            .unwrap();
+        let log = LogCapture::new(LogLevel::Error);
+        trap.0.store(true, Ordering::SeqCst);
+        let answer = objects.delete_object(D, "a", ObjectCondition::Any);
+        let fenced = rt.require_healthy().is_err();
+        stop.store(true, Ordering::SeqCst);
+        answer.unwrap();
+        assert!(fenced);
+        assert_eq!(log.snapshot().matches("decided but not settled").count(), 1);
+    });
+    drop((store, trap, rt));
+    assert!(open().head_object(D, "a").is_err());
+}
+
+/// With nothing dispatching, one dataset's deletes pile up behind each other.
+/// They hold one entry each and stop short of the room other work needs.
+#[test]
+fn waiting_deletes_of_one_dataset_leave_room_for_another() {
+    const FLOOD: DatasetId = DatasetId(2);
+    const OTHER: DatasetId = DatasetId(3);
+    let (_dir, path, pool) = create("approval.img", 64 << 20);
+    drop(pool);
+    let rt = Owner::open_for_serving(std::slice::from_ref(&path), volume::Limits::default())
+        .unwrap()
+        .into_runtime();
+    let (answered, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let dispatch = || {
+        while !stop.load(Ordering::SeqCst) {
+            rt.dispatch_batch(Duration::from_millis(5)).unwrap();
+        }
+    };
+    let objects = rt.user_objects();
+    std::thread::scope(|scope| {
+        let dispatcher = scope.spawn(dispatch);
+        for n in 0..70 {
+            objects
+                .put_object_bytes(FLOOD, &n.to_string(), b"x", ObjectCondition::Missing, &[])
+                .unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        dispatcher.join().unwrap();
+        stop.store(false, Ordering::SeqCst);
+
+        let deletes: Vec<_> = (0..70)
+            .map(|n| {
+                let (objects, answered) = (&objects, &answered);
+                scope.spawn(move || {
+                    let result = objects.delete_object(FLOOD, &n.to_string(), ObjectCondition::Any);
+                    answered.fetch_add(1, Ordering::SeqCst);
+                    result
+                })
+            })
+            .collect();
+        while answered.load(Ordering::SeqCst) < 30 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let other = scope
+            .spawn(|| objects.put_object_bytes(OTHER, "a", b"x", ObjectCondition::Missing, &[]));
+        let dispatcher = scope.spawn(dispatch);
+        other.join().unwrap().unwrap();
+        let refused = deletes
+            .into_iter()
+            .map(|delete| delete.join().unwrap())
+            .filter(|result| matches!(result, Err(Error::ResourceExhausted(_))))
+            .count();
+        assert_eq!(refused, 30);
+        // Every place came back: a refused key can be deleted now.
+        let left = objects.list_objects(FLOOD, "", None, 100).unwrap();
+        for object in left.objects {
+            objects
+                .delete_object(FLOOD, &object.key, ObjectCondition::Any)
+                .unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        dispatcher.join().unwrap();
+    });
 }

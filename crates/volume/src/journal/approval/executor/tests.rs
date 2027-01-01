@@ -1,5 +1,5 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
-use super::super::{BatchItems, tests::open_pair};
+use super::super::{BatchItems, Charge, tests::open_pair};
 use super::*;
 use crate::fault::WritePhase::{self, *};
 use crate::journal::{
@@ -91,7 +91,11 @@ fn open_executor(dir: &std::path::Path) -> Result<(std::sync::Arc<crate::Store>,
 fn batch_dispatch_rejects_stale_item_without_failing_survivors() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (store, executor) = open_executor(dir.path())?;
-    let regs = [1, 2, 3, 4].map(|v| executor.register(range(Resource::Volume(v), 0, 1)).unwrap());
+    let regs = [1, 2, 3, 4].map(|v| {
+        executor
+            .register(range(Resource::Volume(v), 0, 1), Charge::CONTROL)
+            .unwrap()
+    });
     for (r, byte) in regs.into_iter().zip(*b"1234") {
         executor.prepared(r, byte)?;
     }
@@ -171,7 +175,7 @@ fn check_worker(
 ) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (store, executor) = open_executor(dir.path())?;
-    let r = executor.register(range(Resource::Volume(1), 0, 1))?;
+    let r = executor.register(range(Resource::Volume(1), 0, 1), Charge::CONTROL)?;
     executor.prepared(r, b'r')?;
     let outcomes = executor
         .dispatch_batch(Duration::ZERO, |work| {

@@ -27,7 +27,8 @@ struct UnsettledBatch<'a, F, D, const SLOTS: usize> {
 impl<F, D, const SLOTS: usize> Drop for UnsettledBatch<'_, F, D, SLOTS> {
     fn drop(&mut self) {
         if self.armed {
-            let mut footprints: [Option<Result<F>>; MAX_BATCH] = std::array::from_fn(|_| None);
+            let mut footprints: [Option<Result<Option<F>>>; MAX_BATCH] =
+                std::array::from_fn(|_| None);
             self.executor.journal.fence();
             let Ok(mut schedule) = self.executor.schedule.lock() else {
                 self.executor.notify_all();
@@ -162,7 +163,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
             return Ok(Some(outcomes));
         }
 
-        let mut footprints: [Option<F>; MAX_BATCH] = std::array::from_fn(|_| None);
+        let mut footprints: [Option<Option<F>>; MAX_BATCH] = std::array::from_fn(|_| None);
         let mut schedule = self.lock()?;
         for (idx, receipt) in expected.iter().enumerate() {
             let receipt = receipt

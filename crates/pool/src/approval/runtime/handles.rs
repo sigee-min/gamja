@@ -13,7 +13,10 @@ use model::{
 };
 use std::sync::Arc;
 use tokio::sync::oneshot;
-use volume::{budget::MemoryLease, journal::approval::Receipt};
+use volume::{
+    budget::MemoryLease,
+    journal::approval::{Access, BarrierGuard, Charge, Receipt, Service},
+};
 
 impl Runtime {
     pub(crate) fn object_footprint(&self, dataset: DatasetId, key: &str) -> Result<Footprint> {
@@ -23,6 +26,26 @@ impl Runtime {
             ));
         }
         self.scoped_footprint(dataset, key)
+    }
+
+    /// The charge of one decision on a dataset: its tenant where the catalog
+    /// names one, else the dataset itself.
+    pub(in crate::approval) fn dataset_charge(
+        &self,
+        service: Service,
+        dataset: DatasetId,
+        bytes: usize,
+    ) -> Charge {
+        let owner = self
+            .tenants
+            .get()
+            .and_then(|tenant| tenant(dataset))
+            .unwrap_or(dataset.0);
+        Charge {
+            service: Some(service),
+            owner,
+            bytes,
+        }
     }
 
     fn object_access(
@@ -50,6 +73,50 @@ impl Runtime {
         Ok(Footprint::Single([self.object_access(dataset, key)?]))
     }
 
+    /// Everything a delete, rename or merge of `keys` touches, known on arrival
+    /// so that the one entry which waits is the one which decides.
+    pub(crate) fn namespace_footprint(
+        &self,
+        dataset: DatasetId,
+        keys: &[&str],
+    ) -> Result<Footprint> {
+        if dataset == crate::SYSTEM_DATASET {
+            return Err(Error::InvalidArgument(
+                "dataset is reserved for protocol state".into(),
+            ));
+        }
+        let mut accesses = keys
+            .iter()
+            .map(|key| self.object_access(dataset, key))
+            .collect::<Result<Vec<_>>>()?;
+        accesses.push(Access {
+            resource: Resource::Merge(dataset),
+            start: 0,
+            end: 1,
+            write: true,
+        });
+        accesses.sort_by(|a, b| a.resource.cmp(&b.resource));
+        accesses.dedup_by(|a, b| a.resource == b.resource);
+        Ok(Footprint::Many(accesses))
+    }
+
+    /// Turn an active barrier into the decision it was ordered for.
+    pub(in crate::approval) fn decide<'a>(
+        &'a self,
+        barrier: &BarrierGuard<'_, Footprint, Job, { super::SLOTS }>,
+    ) -> Result<Pending<'a>> {
+        let ticket = self.ticket()?;
+        let memory = self.bound.pool.store.reserve_memory(256)?;
+        Ok(Pending {
+            ticket,
+            runtime: self,
+            receipt: Some(barrier.decide()?),
+            trace: trace::current(),
+            credit: None,
+            memory: Some(memory),
+        })
+    }
+
     pub(crate) fn object_pair_footprint(
         &self,
         dataset: DatasetId,
@@ -75,7 +142,8 @@ impl Runtime {
         offset: u64,
         count: u32,
     ) -> Result<Completion> {
-        let pending = self.admit(files::commit_barrier(dataset, inode)?, None, 0)?;
+        let charge = self.dataset_charge(Service::Files, dataset, 0);
+        let pending = self.admit(files::commit_barrier(dataset, inode)?, charge, None, 0)?;
         let files = self.bound.pool.filesystem(dataset, false)?;
         pending.submit(Action::FileCommit(files, inode, offset, count), 0)
     }
@@ -122,12 +190,18 @@ impl Runtime {
     pub(in crate::approval) fn admit(
         &self,
         footprint: Footprint,
+        charge: Charge,
         credit: Option<Credit>,
         copied_bytes: usize,
     ) -> Result<Pending<'_>> {
         let ticket = self.ticket()?;
-        let memory = self.bound.pool.store.reserve_memory(256 + copied_bytes)?;
-        let receipt = self.bound.shared.executor.register(footprint)?;
+        let accesses = size_of_val(footprint.as_ref());
+        let memory = self
+            .bound
+            .pool
+            .store
+            .reserve_memory(256 + copied_bytes + accesses)?;
+        let receipt = self.bound.shared.executor.register(footprint, charge)?;
         Ok(Pending {
             ticket,
             runtime: self,

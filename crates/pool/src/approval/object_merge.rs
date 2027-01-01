@@ -2,8 +2,8 @@
 //! Replicas build their own extents. The journal cut, receipt, namespace, history and
 //! cursor all move in the same checkpoint writer, including during recovery.
 use super::{
-    Footprint, Resource, Runtime,
-    runtime::{EncodedDecision, PreparedPayload, PreparedWrite, Reference},
+    Footprint, Runtime,
+    runtime::{EncodedDecision, Job, PreparedPayload, PreparedWrite, Reference},
     slot_window::{ProjectedKind, ProjectionWindow},
 };
 use crate::{
@@ -29,7 +29,7 @@ use volume::{
     budget::MemoryLease,
     journal::{
         Record,
-        approval::{Access, Decision, Payload},
+        approval::{BarrierGuard, Decision, Payload, Service},
     },
 };
 
@@ -74,14 +74,30 @@ pub(crate) fn merge_frames(
 }
 
 impl Runtime {
-    pub(super) fn settle_merges(&self) -> Result<()> {
+    fn checkpoint_merges(&self) -> Result<()> {
         self.settle_pending(|| {
             self.bound
                 .shared
                 .projection
                 .any(|row| matches!(row.kind, ProjectedKind::Merge(_)))
         })
-        .map_err(|e| {
+    }
+
+    /// The work after a confirmed decision failed. The decision stands and is
+    /// what the caller hears; the operator gets the class of the cause.
+    pub(super) fn report_unsettled(&self, cause: &Error) {
+        model::log::error(
+            "gamja-pool",
+            "approved change decided but not settled",
+            &[
+                model::log::Field::debug("cause", &cause.kind()),
+                model::log::Field::display("shard_id", &self.shard_id()),
+            ],
+        );
+    }
+
+    pub(super) fn settle_merges(&self) -> Result<()> {
+        self.checkpoint_merges().map_err(|e| {
             self.fence_poisoned(&format!(
                 "approved merge checkpoint failed, reopen required: {e}"
             ))
@@ -126,6 +142,7 @@ impl Runtime {
         dataset: model::DatasetId,
         key: &str,
         usage: contracts::storage::Replacement,
+        barrier: BarrierGuard<'_, Footprint, Job, 64>,
     ) -> Result<()> {
         let cursor = branch_obj_key(dataset, key)?;
         let source = self
@@ -142,10 +159,16 @@ impl Runtime {
         } else {
             Bytes::from(cursor)
         };
-        self.approve_removal(dataset, usage, payload)
+        self.approve_removal(usage, payload, barrier)
     }
 
-    pub(super) fn approve_rename(&self, dataset: DatasetId, from: &str, to: &str) -> Result<()> {
+    pub(super) fn approve_rename(
+        &self,
+        dataset: DatasetId,
+        from: &str,
+        to: &str,
+        barrier: BarrierGuard<'_, Footprint, Job, 64>,
+    ) -> Result<()> {
         let source = self.head_object(dataset, from)?;
         if from == to {
             return Ok(());
@@ -165,14 +188,14 @@ impl Runtime {
             binary::Endian::Big,
         )?;
         data.write_bytes(&branch_obj_key(dataset, to)?);
-        self.approve_removal(dataset, usage, data.into_bytes().into())
+        self.approve_removal(usage, data.into_bytes().into(), barrier)
     }
 
     fn approve_removal(
         &self,
-        dataset: DatasetId,
         usage: contracts::storage::Replacement,
         payload: Bytes,
+        barrier: BarrierGuard<'_, Footprint, Job, 64>,
     ) -> Result<()> {
         let store = &self.bound.pool.store;
         let mut encoded = [0; HEADER + PREFIX + 16];
@@ -184,7 +207,7 @@ impl Runtime {
             memory: store.reserve_memory(payload.len() + 1024)?,
             payload,
         };
-        self.submit_namespace_change(dataset, stage)
+        self.submit_namespace_change(barrier, stage)
     }
 
     pub(crate) fn settled_object_snapshot(
@@ -193,7 +216,10 @@ impl Runtime {
         key: &str,
         read_only: bool,
     ) -> Result<volume::Snapshot> {
-        let _barrier = self.enter_barrier(self.object_footprint(dataset, key)?)?;
+        let _barrier = self.enter_barrier(
+            self.object_footprint(dataset, key)?,
+            volume::journal::approval::Charge::CONTROL,
+        )?;
         if read_only {
             if self.bound.shared.projection.any(|row| {
                 matches!(row.kind, ProjectedKind::Merge(_))
@@ -233,9 +259,11 @@ impl Runtime {
             ));
         }
         contracts::object_meta::validate_application_metadata(metadata)?;
-        // The inline barrier owns the exact object through checkpoint. Its journal
-        // submission only takes the merge resource, never a second object lock.
-        let barrier = self.enter_barrier(self.object_footprint(dataset, key)?)?;
+        // One entry orders the merge and then decides it.
+        let barrier = self.enter_barrier(
+            self.namespace_footprint(dataset, &[key])?,
+            self.dataset_charge(Service::Object, dataset, 0),
+        )?;
         let size = receipt.map_or(0, |r| r.logical_bytes);
         let (current, usage) = self.preflight_namespace_change(dataset, key, size)?;
         crate::storage::check_condition(condition, current.as_ref())?;
@@ -289,19 +317,15 @@ impl Runtime {
             payload: Bytes::from(body),
             memory,
         };
-        let result = self.submit_namespace_change(dataset, stage);
-        drop(barrier);
-        result
+        self.submit_namespace_change(barrier, stage)
     }
 
-    fn submit_namespace_change(&self, dataset: model::DatasetId, stage: Stage) -> Result<()> {
-        let footprint = Footprint::Single([Access {
-            resource: Resource::Merge(dataset),
-            start: 0,
-            end: 1,
-            write: true,
-        }]);
-        self.admit(footprint, None, 0)?
+    fn submit_namespace_change(
+        &self,
+        barrier: BarrierGuard<'_, Footprint, Job, 64>,
+        stage: Stage,
+    ) -> Result<()> {
+        self.decide(&barrier)?
             .publish(
                 model::io::Class::S3,
                 Box::new(move |_, _, _, _| {
@@ -320,7 +344,13 @@ impl Runtime {
                 }),
             )?
             .blocking_wait()?;
-        self.settle_merges()
+        if let Err(cause) = self.checkpoint_merges() {
+            self.fail();
+            self.report_unsettled(&cause);
+        }
+        // Only now may a conflicting change read the namespace.
+        drop(barrier);
+        Ok(())
     }
 }
 

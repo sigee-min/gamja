@@ -1,12 +1,10 @@
 use super::{Action, Runtime};
-use crate::{
-    approval::{Footprint, Resource, table_kv},
-    backup::worm::retention_change,
-};
+use crate::{approval::table_kv, backup::worm::retention_change};
 use bytes::Bytes;
-use model::{Error, Result};
+use model::{DatasetId, Error, Result};
 use replication::lane::{Event, Role, Ticket};
 use std::sync::Arc;
+use volume::journal::approval::{Charge, Service};
 
 impl Runtime {
     pub fn operator_fenced(&self) -> bool {
@@ -18,7 +16,7 @@ impl Runtime {
     pub(crate) fn fence_lane(&self, reason: &str) -> bool {
         self.lane.send(Event::Fence(reason.to_owned())).is_ok()
     }
-    pub(super) fn fail(&self) {
+    pub(in crate::approval) fn fail(&self) {
         let _ = self.lane.send(Event::Fail);
     }
     pub(super) fn require_open(&self) -> Result<()> {
@@ -91,6 +89,38 @@ impl Runtime {
         Ok(())
     }
 
+    /// Confirm that this node still leads every one of its groups at one
+    /// point. A file and the decisions that can retire it live in different
+    /// groups, so one group proves nothing about the others: each ticket read
+    /// before the first fence must still hold after the last, and any group
+    /// that cannot answer refuses. A node without quorum needs no such proof.
+    pub(crate) fn confirm_node_authority(&self) -> Result<()> {
+        if self.quorum().is_none() {
+            return self.require_writable();
+        }
+        let peers = self
+            .node
+            .get()
+            .ok_or_else(|| Error::conflict("shard groups of this node are unknown"))?;
+        let mut held = Vec::with_capacity(peers.len());
+        for peer in peers {
+            let peer = peer
+                .upgrade()
+                .ok_or_else(|| Error::conflict("a shard group of this node is closed"))?;
+            let ticket = peer.ticket()?;
+            held.push((peer, ticket));
+        }
+        for (peer, _) in &held {
+            peer.read_fence()?;
+        }
+        for (peer, ticket) in &held {
+            if peer.ticket()? != *ticket {
+                return Err(Error::conflict("shard group authority changed"));
+            }
+        }
+        Ok(())
+    }
+
     /// Atomically commit a `TKV1` raw-KV mutation batch.
     pub fn commit_table_kv_batch(&self, table_id: u64, encoded_ops: Bytes) -> Result<()> {
         let _ = self.commit_table_kv_batch_conditional(table_id, encoded_ops)?;
@@ -141,13 +171,20 @@ impl Runtime {
             return self.bound.pool.store.generation().map(Some);
         }
         let applied = Arc::new(std::sync::OnceLock::new());
-        let footprint = Footprint::Single([volume::journal::approval::Access {
-            resource: Resource::TableKv(table_id),
-            start: 0,
-            end: 1,
-            write: true,
-        }]);
-        self.admit(footprint, None, batch.payload_len())?
+        let footprint = batch.footprint();
+        let bytes = batch.payload_len();
+        let charge = if batch.is_control() {
+            Charge::CONTROL
+        } else if batch.class == model::io::Class::Nfs {
+            self.dataset_charge(Service::Files, DatasetId(table_id), bytes)
+        } else {
+            Charge {
+                service: Some(Service::Keyed),
+                owner: table_id,
+                bytes,
+            }
+        };
+        self.admit(footprint, charge, None, bytes)?
             .submit(
                 Action::TableKvBatch(table_id, batch, Arc::clone(&applied)),
                 0,

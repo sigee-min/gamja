@@ -72,8 +72,8 @@ impl FilesApproval for RuntimeFilesApproval {
         let runtime = self.healthy_runtime()?;
         runtime
             .commit_file(self.dataset, inode, offset, count)?
-            .blocking_wait()
-            .map_err(filesystem::model::Error::from)
+            .blocking_wait()?;
+        Ok(runtime.confirm_node_authority()?)
     }
 
     fn barrier_cow(
@@ -86,7 +86,10 @@ impl FilesApproval for RuntimeFilesApproval {
             CowBarrierScope::Inode(inode) => Some(inode),
             CowBarrierScope::Dataset => None,
         };
-        let _barrier = runtime.enter_barrier(files_approval::cow_barrier(self.dataset, inode)?)?;
+        let _barrier = runtime.enter_barrier(
+            files_approval::cow_barrier(self.dataset, inode)?,
+            runtime.dataset_charge(volume::journal::approval::Service::Files, self.dataset, 0),
+        )?;
         run()
     }
 }

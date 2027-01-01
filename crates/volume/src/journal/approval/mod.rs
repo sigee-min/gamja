@@ -18,6 +18,20 @@ pub fn with_dispatch<T>(wake: impl Fn() + 'static, run: impl FnOnce() -> T) -> T
     run()
 }
 
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+thread_local! {
+    static ARRIVAL: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tell a simulator that an entry which has to wait holds its place.
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+pub fn with_arrival<T>(seen: impl Fn() + 'static, run: impl FnOnce() -> T) -> T {
+    let last = ARRIVAL.replace(Some(std::rc::Rc::new(seen)));
+    let value = run();
+    ARRIVAL.set(last);
+    value
+}
+
 mod replay;
 pub use executor::{BarrierGuard, BatchOutcomes, BatchPublication, Executor, Work};
 pub use replay::{
@@ -157,6 +171,35 @@ pub struct Access<R> {
     pub write: bool,
 }
 
+/// Who a decision is made for and the payload it keeps until it is released.
+///
+/// The charge lives on the schedule entry and nowhere else: every limit is summed
+/// over the live entries, so releasing an entry is the one give-back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Charge {
+    /// `None` is control work: it is limited by the free slots alone.
+    pub service: Option<Service>,
+    /// The tenant, or the resource scope where no tenant is known.
+    pub owner: u64,
+    pub bytes: usize,
+}
+
+impl Charge {
+    pub const CONTROL: Self = Self {
+        service: None,
+        owner: 0,
+        bytes: 0,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Service {
+    Block,
+    Object,
+    Files,
+    Keyed,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {
     schedule: u64,
@@ -175,14 +218,19 @@ enum Phase<D> {
     Prepared(D),
     BarrierWaiting,
     Running,
+    /// Decided, and kept until the caller that ordered it has applied it.
+    Settling,
 }
 
 struct Entry<F, D> {
     receipt: Receipt,
     footprint: F,
+    charge: Charge,
     before: u64,
     after: u64,
     phase: Phase<D>,
+    /// A barrier turned into a decision: its caller still has it.
+    held: bool,
 }
 
 /// A Store executor registers each whole request before its body is prepared.
@@ -196,10 +244,20 @@ struct Schedule<F, D, const SLOTS: usize> {
     barriers: u64,
     sequence: u64,
     next_ready: u32,
+    /// The largest request body; byte limits are multiples of it.
+    unit: usize,
 }
 
 impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
-    fn new(last_sequence: u64) -> Result<Self> {
+    /// Slots that only control work can take.
+    const CONTROL_SLOTS: usize = SLOTS / 8;
+    /// Entries one service can hold, so another service still enters, and one
+    /// owner can hold over all services, so another owner still enters.
+    const SERVICE_SLOTS: usize = SLOTS - SLOTS / 4;
+    /// Entries one owner can hold in a service, so another owner still enters it.
+    const OWNER_SLOTS: usize = SLOTS - 3 * SLOTS / 8;
+
+    fn new(last_sequence: u64, unit: usize) -> Result<Self> {
         if !(1..=64).contains(&SLOTS) {
             return Err(Error::InvalidArgument(
                 "approval slots must be in 1..=64".into(),
@@ -216,10 +274,51 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
             barriers: 0,
             sequence: last_sequence,
             next_ready: 0,
+            unit,
         })
     }
 
-    fn register_canonical<R: Ord>(&mut self, footprint: F) -> Result<Receipt>
+    /// Refuse a data entry that would take the room kept for others.
+    fn admit(&self, charge: Charge) -> Result<()> {
+        let Some(service) = charge.service else {
+            return Ok(());
+        };
+        let (mut data, mut shared, mut owned, mut own) = (0, 0, 0, 0);
+        let (mut bytes, mut own_bytes) = (0usize, 0usize);
+        for held in self.entries.iter().flatten().map(|entry| entry.charge) {
+            let Some(other) = held.service else {
+                continue;
+            };
+            data += 1;
+            bytes = bytes.saturating_add(held.bytes);
+            if held.owner == charge.owner {
+                own += 1;
+                own_bytes = own_bytes.saturating_add(held.bytes);
+            }
+            if other == service {
+                shared += 1;
+                owned += usize::from(held.owner == charge.owner);
+            }
+        }
+        // A single request of any size the Store accepts always fits.
+        let over = |held: usize, limit: usize| {
+            held != 0 && held.saturating_add(charge.bytes) > self.unit.saturating_mul(limit)
+        };
+        if data >= SLOTS - Self::CONTROL_SLOTS
+            || shared >= Self::SERVICE_SLOTS
+            || owned >= Self::OWNER_SLOTS
+            || own >= Self::SERVICE_SLOTS
+            || over(bytes, 4)
+            || over(own_bytes, 3)
+        {
+            return Err(Error::ResourceExhausted(
+                "approval budget is occupied".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn register_canonical<R: Ord>(&mut self, footprint: F, charge: Charge) -> Result<Receipt>
     where
         F: AsRef<[Access<R>]>,
     {
@@ -230,6 +329,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
                 "approval request slots are occupied".into(),
             ));
         }
+        self.admit(charge)?;
         let sequence = self.sequence.checked_add(1).ok_or_else(|| {
             Error::ResourceExhausted("approval receipt sequence exhausted".into())
         })?;
@@ -251,20 +351,22 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         self.entries[slot] = Some(Entry {
             receipt,
             footprint,
+            charge,
             before,
             after: 0,
             phase: Phase::Preparing,
+            held: false,
         });
         self.active |= bit;
         self.sequence = sequence;
         Ok(receipt)
     }
 
-    fn register_barrier_waiting<R: Ord>(&mut self, footprint: F) -> Result<Receipt>
+    fn register_barrier_waiting<R: Ord>(&mut self, footprint: F, charge: Charge) -> Result<Receipt>
     where
         F: AsRef<[Access<R>]>,
     {
-        let receipt = self.register_canonical(footprint)?;
+        let receipt = self.register_canonical(footprint, charge)?;
         let entry = self.entry(receipt)?;
         entry.phase = Phase::BarrierWaiting;
         Ok(receipt)
@@ -282,6 +384,19 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         }
         entry.phase = Phase::Running;
         Ok(true)
+    }
+
+    /// An active barrier becomes the decision it was ordered for: the same
+    /// entry, footprint and charge, so nothing is acquired while it waited.
+    /// It leaves when both the decision and the barrier's caller are done.
+    fn convert(&mut self, receipt: Receipt) -> Result<()> {
+        let entry = self.entry(receipt)?;
+        if !matches!(entry.phase, Phase::Running) || entry.before != 0 {
+            return Err(Error::Conflict("approval barrier is not active".into()));
+        }
+        entry.phase = Phase::Preparing;
+        entry.held = true;
+        Ok(())
     }
 
     fn prepare(&mut self, receipt: Receipt, decision: D, barrier: bool) -> Result<()> {
@@ -348,16 +463,31 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
     }
 
     /// The executor releases the footprint after settling the outcome and read view.
-    fn finish(&mut self, receipt: Receipt) -> Result<F> {
-        if !matches!(self.entry(receipt)?.phase, Phase::Running) {
+    fn finish(&mut self, receipt: Receipt) -> Result<Option<F>> {
+        let entry = self.entry(receipt)?;
+        if !matches!(entry.phase, Phase::Running) {
             return Err(Error::Conflict("approval has not been dispatched".into()));
         }
-        Ok(self.release(receipt)?.footprint)
+        if entry.held {
+            entry.phase = Phase::Settling;
+            return Ok(None);
+        }
+        Ok(Some(self.release(receipt)?.footprint))
+    }
+
+    /// The caller of a barrier is done with it.
+    fn let_go(&mut self, receipt: Receipt) -> Result<Option<F>> {
+        let entry = self.entry(receipt)?;
+        if entry.held && !matches!(entry.phase, Phase::Settling) {
+            entry.held = false;
+            return Ok(None);
+        }
+        Ok(Some(self.release(receipt)?.footprint))
     }
 
     /// Only work that has never reached a publisher can be abandoned.
     fn cancel(&mut self, receipt: Receipt) -> Result<(F, Option<D>)> {
-        if matches!(self.entry(receipt)?.phase, Phase::Running) {
+        if matches!(self.entry(receipt)?.phase, Phase::Running | Phase::Settling) {
             return Err(Error::Conflict(
                 "approval outcome must be settled by its executor".into(),
             ));

@@ -1,13 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 pub use gamja_agent::test_support::replicated_pair;
 
+use gamja_agent::AgentNode;
+
 use contracts::{
     agent::AgentAdmin,
+    branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
     controller::{AgentRecord, ReplicaGroupRecord},
+    replication::ReplicaGroupId,
+    slab::{ContentId, acquisition::row},
     table::{
-        AttributeType, AttributeValue, GetItemReq, GlobalSecondaryIndex, KeyAttribute, KeyScalar,
-        KeySchema, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, Projection,
-        PutItemReq, ReturnValues, SplitSealReq, SplitSealRole, TableId, TableKey, TablePort,
+        AttributeType, AttributeValue, DeleteItemReq, GetItemReq, GlobalSecondaryIndex,
+        KeyAttribute, KeyScalar, KeySchema, PartitionDirectoryPort, PartitionDirectorySnapshot,
+        PartitionId, PartitionRange, Projection, PutItemReq, ReturnValues, SplitSealReq,
+        SplitSealRole, TableId, TableKey, TablePort, TableSchema,
     },
 };
 use gamja_controller::{
@@ -17,10 +23,16 @@ use gamja_controller::{
     store::{ControllerCommand, ControllerStore, TableSplitPhase},
 };
 use model::{Error, Result};
+use pool::gc::{OnlineGcConfig, OnlineGcEngine};
 use replicated_pair::{
     K4ReplicatedAgentPair as Pair, assert_zero_residual_storage, gid, k4_table_spec, rid, test_pki,
 };
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use transport::{SplitPartitionRequest, TableSplitPort};
 
 fn open(dir: &Path) -> Result<Arc<ConsensusEngine>> {
@@ -162,6 +174,226 @@ fn verify_storage(
     Ok(())
 }
 
+fn publish(
+    c: &ConsensusEngine,
+    schema: TableSchema,
+    group_id: ReplicaGroupId,
+) -> Result<(PartitionId, PartitionDirectorySnapshot)> {
+    let (table_id, part) = (schema.id, c.store().allocate_partition_id());
+    let directory = PartitionDirectorySnapshot {
+        table_id,
+        epoch: 1,
+        partitions: vec![PartitionRange {
+            id: part,
+            table_id,
+            start_key: vec![],
+            end_key: None,
+            group_id,
+            epoch: 1,
+        }],
+    };
+    commit(
+        c,
+        ControllerCommand::CreateTable {
+            schema: Box::new(schema),
+            directory: Box::new(directory.clone()),
+            replica_groups: vec![],
+            audit: None,
+        },
+    )?;
+    Ok((part, directory))
+}
+
+/// What the live rows of one node name, walked row by row, against what its
+/// slabs count: every reference and every stored byte, and nothing else.
+fn assert_exact(node: &AgentNode, tid: TableId) -> Result<()> {
+    let mut named = BTreeMap::new();
+    for shard in node.microstore_router().shards().iter() {
+        let page = shard.snapshot()?.scan_prefix(
+            &table::keys::row_prefix(tid)?,
+            None,
+            volume::tree::MAX_SCAN,
+        )?;
+        for (_, raw) in &page.entries {
+            // A small row carries its body itself and names no slab.
+            if raw.first() != Some(&row::TAG) {
+                continue;
+            }
+            for (_, ptr) in row::decode(raw)? {
+                let held = named.entry(ptr.content_id).or_insert((0, ptr));
+                held.0 += 1;
+            }
+        }
+    }
+    let fabric = node.slab_fabric();
+    let mut bytes = 0;
+    for (id, (count, ptr)) in named {
+        assert_eq!(fabric.cas_index().refcount_of(id), Some(count));
+        let body = fabric.get_extent_bypass_cache(&ptr)?;
+        assert_eq!(ContentId::from_bytes(&body), id);
+        bytes += u64::from(ptr.stored_len);
+    }
+    assert_eq!(fabric.cas_index().live_bytes(), bytes, "{}", node.node_id());
+    Ok(())
+}
+
+/// A table split and a branch cut inside one running collection pass, in both
+/// orders: the pass retires nothing the branch or the new owner still names,
+/// and every byte comes back once the branch is gone.
+#[test]
+fn a_split_and_a_branch_cut_inside_a_collection_pass_lose_nothing() -> Result<()> {
+    for branch_first in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let mut source = Pair::start("gc-src", 84)?;
+        let mut target = Pair::start_with_members("gc-dst", 85, [3, 4])?;
+        let router = source.primary().table_router().unwrap();
+        let mut spec = k4_table_spec("split_gc".into());
+        spec.lsis.clear();
+        let schema = router.create_table(&spec)?;
+        let tid = schema.id;
+        drop(router);
+        let src = test_pki().table(source.primary().rpc_addr())?;
+        let body = |pk: &str, fill: u8| {
+            let mut req = put(tid, pk, "");
+            let payload = AttributeValue::B(vec![fill; 310_000]);
+            req.item.insert("value".into(), payload);
+            req
+        };
+        // "z" is the half that moves; the others keep their bodies in slabs.
+        for (pk, fill) in [("a", 1), ("b", 2), ("c", 3)] {
+            src.put_item(&body(pk, fill))?;
+        }
+        src.put_item(&put(tid, "z", "moves"))?;
+        let c = open(dir.path())?;
+        let group = register(&c, &source)?.group_id;
+        register(&c, &target)?;
+        let (part, _) = publish(&c, schema, group)?;
+
+        let slow = OnlineGcConfig {
+            max_bytes_per_sec: 1,
+            snapshot_pin_ttl: Duration::from_secs(600),
+            high_pressure_pin_ttl: Duration::from_secs(600),
+            ..Default::default()
+        };
+        let mut passes = Vec::new();
+        for shard in source.primary().microstore_router().shards().iter() {
+            let runtime = shard.runtime().clone();
+            passes.push(OnlineGcEngine::for_runtime(runtime, slow.clone())?);
+        }
+        let running = || -> Result<()> {
+            for pass in &passes {
+                assert!(!pass.run_once(Default::default())?.ran, "the pass ended");
+            }
+            Ok(())
+        };
+        let branch_id = BranchId::parse("cut")?;
+        let cut = || -> Result<()> {
+            let router = source.primary().table_router().unwrap();
+            let lane = router.engine_for_table(tid)?;
+            lane.branch_store().create_branch(&CreateBranchReq {
+                branch_id: branch_id.clone(),
+                parent_branch: None,
+                scope: BranchScope::Table("split_gc".into()),
+                as_of: None,
+                owner: None,
+            })?;
+            Ok(())
+        };
+        let split = || -> Result<()> {
+            let req = SplitPartitionRequest {
+                table_id: tid,
+                partition_id: part,
+                expected_epoch: Some(1),
+                split_key: Some(KeyScalar::String("m".into()).encode_order_key()?),
+            };
+            let caller = pki::PeerPrincipal {
+                fingerprint: [7; 16],
+                role: pki::PeerRole::CliAdmin,
+                node_id: "split-test".into(),
+            };
+            split::start(&c, &caller, req, Stop::Restored)?;
+            Ok(())
+        };
+        let delete = |pk: &str| {
+            src.delete_item(&DeleteItemReq {
+                table_id: tid,
+                key: get(tid, pk).key,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+        };
+        running()?;
+        delete("b")?;
+        if branch_first {
+            cut()?;
+            running()?;
+            split()?;
+        } else {
+            split()?;
+            running()?;
+            cut()?;
+        }
+        running()?;
+        let pinned = {
+            let key = table::keys::row_key(tid, &get(tid, "a").key)?;
+            let router = source.primary().table_router().unwrap();
+            let store = router.engine_for_table(tid)?;
+            let raw = store.engine().store().snapshot()?.get(&key)?;
+            row::decode(&raw.expect("the row the branch was cut over"))?
+        };
+        delete("a")?;
+        running()?;
+        // The same passes go on to their end.
+        for pass in &passes {
+            let started = Instant::now();
+            while !pass.run_once(Default::default())?.ran {
+                assert!(started.elapsed() < Duration::from_secs(120));
+            }
+        }
+        drop(passes);
+        drop(c);
+        for (_, ptr) in &pinned {
+            let held = source
+                .primary()
+                .slab_fabric()
+                .get_extent_bypass_cache(ptr)?;
+            assert_eq!(ContentId::from_bytes(&held), ptr.content_id);
+        }
+
+        let router = source.primary().table_router().unwrap();
+        let lane = router.engine_for_table(tid)?;
+        lane.branch_store().delete_branch(&DeleteBranchReq {
+            branch_id: branch_id.clone(),
+        })?;
+        lane.branch_store().prune_history_through(None)?;
+        lane.engine().prune_unpinned_branch_history()?;
+        drop((lane, router));
+        source.restart(false)?;
+        target.restart(false)?;
+        for pair in [&source, &target] {
+            for shard in pair.primary().microstore_router().shards().iter() {
+                shard.runtime().read_fence()?;
+            }
+            for node in [pair.primary(), pair.follower()] {
+                assert_exact(node, tid)?;
+            }
+        }
+        let dst = test_pki().table(target.primary().rpc_addr())?;
+        let moved = dst.get_item(&get(tid, "z"))?.item;
+        assert_eq!(moved, Some(put(tid, "z", "moves").item));
+        let kept = test_pki().table(source.primary().rpc_addr())?;
+        assert_eq!(kept.get_item(&get(tid, "c"))?.item, Some(body("c", 3).item));
+        for (_, ptr) in &pinned {
+            let cas = source.primary().slab_fabric();
+            let refs = cas.cas_index().refcount_of(ptr.content_id);
+            assert_eq!(refs, None, "the deleted body is still counted");
+        }
+        source.shutdown()?;
+        target.shutdown()?;
+    }
+    Ok(())
+}
+
 #[test]
 fn replicated_split_recovers_copy_and_seal_on_promoted_primaries() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -196,28 +428,7 @@ fn replicated_split_recovers_copy_and_seal_on_promoted_primaries() -> Result<()>
     let c = open(dir.path())?;
     let initial = register(&c, &source)?;
     register(&c, &target)?;
-    let part = c.store().allocate_partition_id();
-    let original = PartitionDirectorySnapshot {
-        table_id: tid,
-        epoch: 1,
-        partitions: vec![PartitionRange {
-            id: part,
-            table_id: tid,
-            start_key: vec![],
-            end_key: None,
-            group_id: initial.group_id,
-            epoch: 1,
-        }],
-    };
-    commit(
-        &c,
-        ControllerCommand::CreateTable {
-            schema: Box::new(schema),
-            directory: Box::new(original.clone()),
-            replica_groups: vec![],
-            audit: None,
-        },
-    )?;
+    let (part, original) = publish(&c, schema, initial.group_id)?;
     let key = KeyScalar::String("m".into()).encode_order_key()?;
     let start = |c: &ConsensusEngine| {
         let req = SplitPartitionRequest {

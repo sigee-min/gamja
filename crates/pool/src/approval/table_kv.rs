@@ -3,6 +3,7 @@
 mod deadline;
 mod retirement;
 use super::dataset;
+use super::{Footprint, Resource};
 use super::{
     TableKvProjectObserver, acquisition,
     table_kv_cow::{apply_cow_kv_ops_to_store, is_cow_gen_key},
@@ -27,10 +28,13 @@ use volume::{
     budget::{MAX_WRITE_BYTES, MemoryLease, WriteCost},
     journal::{
         Record,
-        approval::{Decision, Payload, ProjectionOrigin},
+        approval::{Access, Decision, Payload, ProjectionOrigin},
     },
     tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES, max_appended_pages},
 };
+
+/// Comparing footprints costs their length, so a larger batch runs alone.
+const MAX_ROWS: usize = 1024;
 
 pub(super) type ProjectObserverSlot = parking_lot::RwLock<Option<TableKvProjectObserver>>;
 
@@ -188,6 +192,9 @@ pub(crate) struct ValidatedTableKvBatch {
     transaction_bytes: usize,
     conditional: bool,
     checkpoint: Checkpoint,
+    /// The rows read (`false`) or written; `None` when the edits reach further
+    /// than the keys they name, or name too many to compare.
+    rows: Option<Vec<(Bytes, bool)>>,
 }
 
 impl ValidatedTableKvBatch {
@@ -259,8 +266,26 @@ impl ValidatedTableKvBatch {
         let mut transaction_bytes = 0usize;
         let mut conditional = false;
         let mut checkpoint = Checkpoint::None;
+        let mut rows = Some(Vec::new());
         decoder.visit(allowed, |op| {
             checkpoint.observe(op);
+            let (named, write) = match op {
+                TableKvOp::Put(key, _) | TableKvOp::Delete(key) => (key, true),
+                TableKvOp::AssertAbsent(key) | TableKvOp::AssertEq(key, _) => (key, false),
+            };
+            // Branch, copy-on-write, receipt and purge rows change others too.
+            if is_cow_gen_key(named)
+                || branch::keys::is_internal_branch_key(named)
+                || dataset::is_command(named)
+                || acquisition::ledger_key(named)
+                || acquisition::move_key(named)
+                || named == acquisition::FLOOR
+                || rows.as_ref().is_some_and(|rows| rows.len() == MAX_ROWS)
+            {
+                rows = None;
+            } else if let Some(rows) = &mut rows {
+                rows.push((payload.slice_ref(named), write));
+            }
             let (key, value) = match op {
                 TableKvOp::Put(key, value) => (key.len(), Some(value.len())),
                 TableKvOp::Delete(key) => (key.len(), None),
@@ -274,7 +299,11 @@ impl ValidatedTableKvBatch {
             transaction_bytes = transaction_bytes.saturating_add(key + value.unwrap_or_default());
             max_pages = max_pages.saturating_add(max_appended_pages([(key, value)]));
         })?;
+        if checkpoint == Checkpoint::All {
+            rows = None;
+        }
         Ok(Self {
+            rows,
             class: model::io::Class::S3,
             deadline: None,
             term: None,
@@ -288,12 +317,45 @@ impl ValidatedTableKvBatch {
         })
     }
 
+    /// Receipt and purge work must get in when data cannot.
+    pub(super) fn is_control(&self) -> bool {
+        self.term.is_some()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.op_count == 0
     }
 
     pub(crate) fn payload_len(&self) -> usize {
         self.payload.len()
+    }
+
+    /// Batches of independent rows are decided together; any other batch is
+    /// ordered against every row.
+    pub(super) fn footprint(&self) -> Footprint {
+        let access = |resource, write| Access {
+            resource,
+            start: 0,
+            end: 1,
+            write,
+        };
+        let known = self
+            .rows
+            .as_ref()
+            .filter(|_| self.deadline.is_none() && self.term.is_none() && self.cut_guard.is_none());
+        let Some(rows) = known else {
+            return Footprint::Single([access(Resource::Rows, true)]);
+        };
+        let mut accesses = Vec::with_capacity(rows.len() + 1);
+        accesses.push(access(Resource::Rows, false));
+        accesses.extend(
+            rows.iter()
+                .map(|(key, write)| access(Resource::Row(key.clone()), *write)),
+        );
+        // Writes sort first, so the entry kept for a key covers them.
+        accesses.sort_by(|a, b| a.resource.cmp(&b.resource).then(b.write.cmp(&a.write)));
+        accesses.dedup_by(|a, b| a.resource == b.resource);
+        Footprint::Many(accesses)
     }
 }
 

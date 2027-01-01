@@ -359,6 +359,14 @@ impl MicroStoreRouter {
         }
 
         let topology = routing::bootstrap_topology_and_routes(initial_shards, primary_locked_zero)?;
+        let node: Vec<_> = topology
+            .shards
+            .iter()
+            .map(|shard| Arc::downgrade(shard.runtime()))
+            .collect();
+        for shard in &topology.shards {
+            shard.runtime().join_node(node.clone());
+        }
 
         Ok(Self {
             topology: CachePadded::new(ArcSwap::from_pointee(topology)),

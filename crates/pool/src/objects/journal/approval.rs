@@ -194,6 +194,17 @@ pub(crate) struct StagedPut {
     stored_bytes: u64,
 }
 
+impl StagedPut {
+    pub(crate) fn dataset(&self) -> model::DatasetId {
+        self.target.dataset
+    }
+
+    /// Body bytes this decision can keep in memory while it waits.
+    pub(crate) fn bytes(&self) -> usize {
+        self.logical_bytes.min(crate::blob::MAX_SMALL_BYTES as u64) as usize
+    }
+}
+
 /// Phase 1: check the object condition before deriving `operation_id`
 /// at `survivor_offset` so rejected items never skew sibling sequence identities.
 pub(crate) fn prepare_write(

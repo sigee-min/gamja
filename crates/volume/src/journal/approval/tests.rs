@@ -269,3 +269,219 @@ mod partial_checkpoint {
         Ok(())
     }
 }
+
+fn whole(key: u64, write: bool) -> [Access<u64>; 1] {
+    [Access {
+        resource: key,
+        start: 0,
+        end: 1,
+        write,
+    }]
+}
+
+fn data(service: Service, owner: u64) -> Charge {
+    Charge {
+        service: Some(service),
+        owner,
+        bytes: 1,
+    }
+}
+
+/// Every order of arrival, activation, decision, dispatch, completion and
+/// abandonment of a few entries: something can always move, conflicting entries
+/// run in arrival order, and every entry leaves exactly once.
+#[test]
+fn every_schedule_order_progresses_and_keeps_arrival_order() -> Result<()> {
+    // (key, write, starts as a barrier that becomes a decision)
+    const SPECS: [(u64, bool, bool); 5] = [
+        (1, true, false),
+        (1, true, true),
+        (1, false, false),
+        (2, true, true),
+        (1, true, false),
+    ];
+    #[derive(Clone, Copy, Eq, Hash, PartialEq, Debug)]
+    enum Step {
+        Arrive(usize),
+        Activate(usize),
+        Decide(usize),
+        Prepare(usize),
+        Dispatch,
+        Finish(usize),
+        Cancel(usize),
+        LetGo(usize),
+    }
+    #[derive(Clone, Copy, Eq, Hash, PartialEq)]
+    enum At {
+        Absent,
+        Waiting,
+        Active,
+        Preparing,
+        Prepared,
+        Running,
+        Settling,
+        Gone,
+    }
+    type Small = Schedule<[Access<u64>; 1], usize, 8>;
+    /// The schedule, each entry's state, the barriers still held, arrival order.
+    type Seen = (Small, [At; 5], [bool; 5], Vec<usize>);
+    fn replay(path: &[Step]) -> Result<Seen> {
+        let mut schedule = Schedule::new(0, 16)?;
+        let (mut at, mut arrived) = ([At::Absent; 5], Vec::new());
+        let (mut receipts, mut held) = ([None; 5], [false; 5]);
+        for step in path {
+            match *step {
+                Step::Arrive(i) => {
+                    let (key, write, barrier) = SPECS[i];
+                    let footprint = whole(key, write);
+                    let charge = data(Service::Object, 0);
+                    receipts[i] = Some(if barrier {
+                        at[i] = At::Waiting;
+                        schedule.register_barrier_waiting(footprint, charge)?
+                    } else {
+                        at[i] = At::Preparing;
+                        schedule.register_canonical(footprint, charge)?
+                    });
+                    arrived.push(i);
+                }
+                Step::Activate(i) => {
+                    assert!(schedule.try_activate_barrier(receipts[i].unwrap())?);
+                    at[i] = At::Active;
+                }
+                Step::Decide(i) => {
+                    schedule.convert(receipts[i].unwrap())?;
+                    (at[i], held[i]) = (At::Preparing, true);
+                }
+                Step::Prepare(i) => {
+                    schedule.prepare(receipts[i].unwrap(), i, false)?;
+                    at[i] = At::Prepared;
+                }
+                Step::Dispatch => {
+                    for (_, i) in schedule.take_mutation_batch(8) {
+                        at[i] = At::Running;
+                    }
+                }
+                Step::Finish(i) => {
+                    schedule.finish(receipts[i].unwrap())?;
+                    assert!(schedule.finish(receipts[i].unwrap()).is_err());
+                    at[i] = if held[i] { At::Settling } else { At::Gone };
+                }
+                Step::Cancel(i) => {
+                    schedule.cancel(receipts[i].unwrap())?;
+                    assert!(schedule.cancel(receipts[i].unwrap()).is_err());
+                    (at[i], held[i]) = (At::Gone, false);
+                }
+                Step::LetGo(i) => {
+                    schedule.let_go(receipts[i].unwrap())?;
+                    held[i] = false;
+                    if at[i] == At::Settling {
+                        at[i] = At::Gone;
+                    }
+                }
+            }
+        }
+        Ok((schedule, at, held, arrived))
+    }
+    let conflict = |a: usize, b: usize| SPECS[a].0 == SPECS[b].0 && (SPECS[a].1 || SPECS[b].1);
+    let mut seen = std::collections::HashSet::new();
+    let mut open = vec![Vec::new()];
+    while let Some(path) = open.pop() {
+        let (schedule, at, held, arrived) = replay(&path)?;
+        if !seen.insert((at, held, arrived.clone())) {
+            continue;
+        }
+        let mut next = Vec::new();
+        for (order, &i) in arrived.iter().enumerate() {
+            let first = arrived[..order]
+                .iter()
+                .all(|&j| at[j] == At::Gone || !conflict(i, j));
+            if matches!(at[i], At::Active | At::Running | At::Settling) {
+                assert!(first, "entry {i} overtook a conflicting one");
+            }
+            match at[i] {
+                At::Waiting if first => next.push(Step::Activate(i)),
+                At::Active => next.extend([Step::Decide(i), Step::Finish(i)]),
+                At::Preparing => next.push(Step::Prepare(i)),
+                At::Running => next.push(Step::Finish(i)),
+                _ => {}
+            }
+            if held[i] {
+                next.push(Step::LetGo(i));
+            }
+        }
+        if schedule.ready != 0 {
+            next.push(Step::Dispatch);
+        }
+        let live = arrived.iter().any(|&i| at[i] != At::Gone);
+        assert!(!live || !next.is_empty(), "nothing can move");
+        assert_eq!(schedule.active.count_ones() as usize, {
+            arrived.iter().filter(|&&i| at[i] != At::Gone).count()
+        });
+        for (i, state) in at.iter().enumerate() {
+            if *state == At::Absent {
+                next.push(Step::Arrive(i));
+            } else if matches!(state, At::Waiting | At::Preparing | At::Prepared) {
+                next.push(Step::Cancel(i));
+            }
+        }
+        open.extend(
+            next.into_iter()
+                .map(|step| [path.as_slice(), &[step]].concat()),
+        );
+    }
+    assert!(seen.len() > 10_000, "{}", seen.len());
+    Ok(())
+}
+
+#[test]
+fn one_owner_or_service_leaves_room_for_others_and_for_control() -> Result<()> {
+    let mut schedule = Schedule::<[Access<u64>; 1], (), 64>::new(0, 16)?;
+    let mut key = 0;
+    let mut fill = |schedule: &mut Schedule<[Access<u64>; 1], (), 64>, charge| {
+        let mut held = Vec::new();
+        loop {
+            key += 1;
+            match schedule.register_canonical(whole(key, true), charge) {
+                Ok(receipt) => held.push(receipt),
+                Err(_) => return held,
+            }
+        }
+    };
+    let first = fill(&mut schedule, data(Service::Object, 1));
+    assert_eq!(first.len(), 40);
+    assert_eq!(fill(&mut schedule, data(Service::Object, 2)).len(), 8);
+    assert_eq!(fill(&mut schedule, data(Service::Keyed, 3)).len(), 8);
+    assert_eq!(fill(&mut schedule, Charge::CONTROL).len(), 8);
+    for receipt in first {
+        schedule.cancel(receipt)?;
+    }
+    // One owner spread over services still leaves room for another owner.
+    // The large unit keeps the byte limits out of it.
+    for services in [
+        &[Service::Object, Service::Keyed][..],
+        &[Service::Files, Service::Block, Service::Keyed],
+    ] {
+        let mut spread = Schedule::<[Access<u64>; 1], (), 64>::new(0, 1024)?;
+        let (last, first) = services.split_last().expect("services");
+        for (at, &service) in first.iter().enumerate() {
+            for key in 0..20 {
+                spread.register_canonical(whole(at as u64 * 20 + key, true), data(service, 1))?;
+            }
+        }
+        assert_eq!(
+            fill(&mut spread, data(*last, 1)).len(),
+            48 - 20 * first.len()
+        );
+        assert_eq!(fill(&mut spread, data(Service::Object, 2)).len(), 8);
+        assert_eq!(fill(&mut spread, Charge::CONTROL).len(), 8);
+    }
+    // Bytes: one owner holds three largest requests, all data four.
+    let large = |owner| Charge {
+        bytes: 16,
+        ..data(Service::Block, owner)
+    };
+    let mut bytes = Schedule::<[Access<u64>; 1], (), 64>::new(0, 16)?;
+    assert_eq!(fill(&mut bytes, large(1)).len(), 3);
+    assert_eq!(fill(&mut bytes, large(2)).len(), 1);
+    Ok(())
+}

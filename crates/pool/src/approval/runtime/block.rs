@@ -16,6 +16,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
+use volume::journal::approval::{Charge, Service};
 
 /// The Block RPC worker retains its request credit over this synchronous call.
 pub struct Block {
@@ -95,6 +96,7 @@ impl Block {
         let span = block::approval::validate_range(access, offset, bytes)?;
         let pending = self.runtime.admit(
             block::approval::range_footprint(access, span),
+            charge(access, bytes),
             Some(credit),
             0,
         )?;
@@ -115,9 +117,12 @@ impl Block {
         body: Option<Bytes>,
     ) -> Result<Completion> {
         let span = block::approval::validate_range(access, offset, bytes)?;
-        let pending =
-            self.runtime
-                .admit(block::approval::range_footprint(access, span), None, 0)?;
+        let pending = self.runtime.admit(
+            block::approval::range_footprint(access, span),
+            charge(access, bytes),
+            None,
+            0,
+        )?;
         self.submit(pending, access, span, body)
     }
 
@@ -136,6 +141,7 @@ impl Block {
         self.runtime
             .admit(
                 block::approval::volume_barrier(self.owner.shard(), volume),
+                Charge::CONTROL,
                 None,
                 0,
             )?
@@ -160,8 +166,23 @@ impl Block {
         } else {
             block::approval::range_footprint(access, span)
         };
-        let pending = self.runtime.admit(footprint, None, copied)?;
+        let charge = if flush && body.is_none() {
+            Charge::CONTROL
+        } else {
+            charge(access, body.as_ref().map_or(0, Bytes::len))
+        };
+        let pending = self.runtime.admit(footprint, charge, None, copied)?;
         self.submit(pending, access, span, body)?.blocking_wait()
+    }
+}
+
+fn charge(access: Access, bytes: usize) -> Charge {
+    let mut owner = [0; 8];
+    owner.copy_from_slice(&access.volume.0[..8]);
+    Charge {
+        service: Some(Service::Block),
+        owner: u64::from_be_bytes(owner),
+        bytes,
     }
 }
 
@@ -235,7 +256,7 @@ impl BlockOwner for Block {
 
     fn flush(&self, access: Access) -> Result<()> {
         self.runtime
-            .admit(block::approval::barrier(access), None, 0)?
+            .admit(block::approval::barrier(access), Charge::CONTROL, None, 0)?
             .submit(Action::Flush(self.owner.clone(), access), 0)?
             .blocking_wait()
     }
@@ -297,9 +318,10 @@ impl BlockAdmin for Block {
         attachment: Attachment,
     ) -> Result<()> {
         self.runtime.require_healthy()?;
-        let _barrier = self
-            .runtime
-            .enter_barrier(block::approval::volume_barrier(self.owner.shard(), volume))?;
+        let _barrier = self.runtime.enter_barrier(
+            block::approval::volume_barrier(self.owner.shard(), volume),
+            Charge::CONTROL,
+        )?;
         self.owner
             .activate_relocation(volume, epoch, proof, attachment)
     }
@@ -309,9 +331,10 @@ impl BlockImport for Block {
     fn begin_import(&self, import: RelocationImport, resume: bool) -> Result<RelocationTicket> {
         self.runtime.require_healthy()?;
         let shard = self.owner.shard();
-        let _barrier = self
-            .runtime
-            .enter_barrier(block::approval::volume_barrier(shard, import.volume))?;
+        let _barrier = self.runtime.enter_barrier(
+            block::approval::volume_barrier(shard, import.volume),
+            Charge::CONTROL,
+        )?;
         self.runtime.settle_pending(|| {
             block::approval::has_pending_volume(
                 &self.runtime.bound.shared.projection,
@@ -363,9 +386,10 @@ impl BlockImport for Block {
     fn publish_import(&self, import: RelocationImport, revision: u64, sequence: u64) -> Result<()> {
         self.runtime.require_healthy()?;
         let shard = self.owner.shard();
-        let _barrier = self
-            .runtime
-            .enter_barrier(block::approval::volume_barrier(shard, import.volume))?;
+        let _barrier = self.runtime.enter_barrier(
+            block::approval::volume_barrier(shard, import.volume),
+            Charge::CONTROL,
+        )?;
         self.runtime.settle_pending(|| {
             block::approval::has_pending_volume(
                 &self.runtime.bound.shared.projection,

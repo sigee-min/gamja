@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    approval::{Completion, Footprint, Resource, Runtime, runtime::Action},
+    approval::{Completion, Runtime, runtime::Action},
     gc::OnlineGcEngine,
     test_support::{create_image, grp_id, rep_id},
 };
@@ -19,7 +19,10 @@ use replication::{
 };
 use std::{cell::Cell, path::Path};
 use volume::journal::approval::with_dispatch;
-use volume::{Limits, journal::approval::Access};
+use volume::{
+    Limits,
+    journal::approval::{Charge, Service},
+};
 
 thread_local! {
     pub(super) static FORCE_PROJECTION_BUDGET_TRIP: Cell<bool> = const { Cell::new(false) };
@@ -37,12 +40,12 @@ fn encode(ops: &[TableKvOp<'_>]) -> Bytes {
 fn submit(rt: &Runtime, table: u64, body: Bytes) -> Result<Completion> {
     let batch = ValidatedTableKvBatch::new(&rt.pool().raw_store(), body)?;
     let pending = rt.admit(
-        Footprint::Single([Access {
-            resource: Resource::TableKv(table),
-            start: 0,
-            end: 1,
-            write: true,
-        }]),
+        batch.footprint(),
+        Charge {
+            service: Some(Service::Keyed),
+            owner: table,
+            bytes: batch.payload_len(),
+        },
         None,
         batch.payload_len(),
     )?;
@@ -118,6 +121,62 @@ fn attach_with(
     runtime.attach_quorum(coord.clone())?;
     appliers.push(candidate);
     Ok((coord, appliers))
+}
+
+#[test]
+fn a_collection_pass_begun_under_one_term_retires_nothing_under_the_next() -> Result<()> {
+    use model::{DatasetId, ObjectCondition, ObjectReference};
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("term.img");
+    drop(crate::Pool::create_image(
+        &img,
+        128 << 20,
+        Limits::default(),
+    )?);
+    let runtimes = [Runtime::open(&[img], Limits::default())?];
+    let rt = &runtimes[0];
+    let slow = OnlineGcEngine::for_runtime(
+        rt.clone(),
+        crate::gc::OnlineGcConfig {
+            max_bytes_per_sec: 1,
+            ..Default::default()
+        },
+    )?;
+    let fast = OnlineGcEngine::for_runtime(rt.clone(), Default::default())?;
+    let member = rt.clone();
+    with_dispatch(
+        move || _ = member.dispatch_batch(Duration::ZERO).unwrap(),
+        || -> Result<()> {
+            let elect = || {
+                let budget = DEFAULT_MAX_CATCHUP_BYTES;
+                attach_with(dir.path(), &runtimes, 0, 1, budget, None)
+            };
+            let first = elect()?;
+            let objects = rt.user_objects();
+            let body = vec![7; 1 << 20];
+            let (dataset, missing) = (DatasetId(1), ObjectCondition::Missing);
+            let put = objects.put_object_bytes(dataset, "gone", &body, missing, b"")?;
+            let ObjectReference::Blob(receipt) = put.into_info().reference else {
+                return Err(model::Error::corruption("missing body receipt"));
+            };
+            objects.delete_object(dataset, "gone", ObjectCondition::Any)?;
+            let retired = || {
+                let snapshot = rt.pool().raw_store().snapshot()?;
+                crate::blob::gc::retired(&snapshot, dataset, receipt.operation_id)
+            };
+            assert!(!slow.run_once(Default::default())?.ran);
+            first.0.shutdown();
+            let next = elect()?;
+            assert!(next.0.term() > first.0.term());
+            assert!(slow.run_once(Default::default()).is_err());
+            assert!(retired()?.is_none());
+            assert!(fast.run_once(Default::default())?.ran);
+            assert!(retired()?.is_some());
+            next.0.shutdown();
+            Ok(())
+        },
+    )
 }
 
 fn over_budget_frame() -> Bytes {
@@ -247,6 +306,7 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
         let approved = submit(rt, 1, batch.clone())?;
         rt.dispatch_batch(Duration::ZERO)?;
         let router = &c.routers[0];
+        c.writers[0].confirm_node_authority()?;
         assert_eq!(
             router
                 .fence_disk(&router.primary_shard().disk_id, "maintenance")
@@ -255,6 +315,8 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
         );
         approved.blocking_wait()?;
         assert!(leader.is_stepped_down());
+        // Its own group still answers; the file's commit must not rest on that.
+        assert!(c.writers[0].confirm_node_authority().is_err());
         assert!(elect(&c.roots, dir.path()).is_err());
         assert_eq!(peers.last().unwrap().current_term()?, leader.term());
         let live = &c.writers[0];
@@ -1518,5 +1580,575 @@ mod exclusive_deadline {
             let store = rt.pool().raw_store();
             Ok(history.check(&sim, LEFT, store.get(LEFT)?.as_deref()))
         })
+    }
+}
+
+/// The product Runtime and its schedule under seeded mixes of two tenants, with
+/// callers that go away, a leader change and restarts.
+mod seeded_schedule {
+    use super::*;
+    use contracts::{branch::MergeCtx, branch_merge::ObjectMerge};
+    use model::{DatasetId, ObjectCondition, ObjectReference};
+    use std::{collections::BTreeMap, sync::mpsc, thread};
+    use volume::journal::approval::with_arrival;
+
+    /// Datasets 1 and 2 belong to one tenant, 3 to another.
+    const FILES: DatasetId = DatasetId(1);
+    const KEYS: [&str; 3] = ["a", "b", "c"];
+    const TABLE: u64 = 7;
+
+    enum Message {
+        Arrived,
+        Done(Result<bool>),
+    }
+
+    /// What the accepted answers say is there.
+    #[derive(Clone, Default, PartialEq, Debug)]
+    struct Model {
+        objects: BTreeMap<(u64, &'static str), Vec<u8>>,
+        rows: BTreeMap<u8, u8>,
+        files: BTreeMap<u64, u8>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Put(u64, &'static str, u8),
+        Delete(u64, &'static str),
+        Rename(u64, &'static str, &'static str),
+        Insert(u8, u8),
+        Remove(u8),
+        Unknown(u8),
+        Write(u64, u8),
+    }
+
+    impl Model {
+        /// The answer in arrival order, and its effect.
+        fn apply(&mut self, op: Op) -> Option<bool> {
+            match op {
+                Op::Put(d, k, v) => drop(self.objects.insert((d, k), vec![v; 8])),
+                Op::Delete(d, k) => drop(self.objects.remove(&(d, k))),
+                Op::Rename(d, from, to) => {
+                    let body = self.objects.remove(&(d, from))?;
+                    self.objects.insert((d, to), body);
+                }
+                Op::Insert(row, v) if self.rows.contains_key(&row) => {
+                    let _ = v;
+                    return Some(false);
+                }
+                Op::Insert(row, v) => drop(self.rows.insert(row, v)),
+                Op::Remove(row) => drop(self.rows.remove(&row)),
+                Op::Unknown(_) => {}
+                Op::Write(inode, v) => drop(self.files.insert(inode, v)),
+            }
+            Some(true)
+        }
+    }
+
+    fn row(n: u8) -> Vec<u8> {
+        [b"\x82tbl/sim-".as_slice(), &[n]].concat()
+    }
+
+    fn perform(rt: &Arc<Runtime>, op: Op) -> Result<bool> {
+        let (objects, missing) = (rt.user_objects(), ObjectCondition::Any);
+        let kv = |ops: &[TableKvOp<'_>]| rt.commit_table_kv_batch_conditional(TABLE, encode(ops));
+        match op {
+            Op::Put(d, k, v) => {
+                objects.put_object_bytes(DatasetId(d), k, &[v; 8], missing, b"")?;
+            }
+            Op::Delete(d, k) => objects.delete_object(DatasetId(d), k, missing)?,
+            Op::Rename(d, from, to) => objects.rename_object(DatasetId(d), from, to)?,
+            Op::Insert(n, v) => return kv(&[AssertAbsent(&row(n)), Put(&row(n), &[v])]),
+            Op::Remove(n) => return kv(&[Delete(&row(n))]),
+            // A branch generation row changes others, so its footprint is unknown.
+            Op::Unknown(v) => return kv(&[Put(&unknown_row(), &[v; 8])]),
+            Op::Write(inode, v) => {
+                let files = rt.filesystem(FILES, false)?;
+                files.write(inode, 0, &[v; 4])?;
+                files.commit(inode, 0, 4)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn unknown_row() -> Vec<u8> {
+        [branch::keys::HIST_GEN, b"sim"].concat()
+    }
+
+    /// Callers on their own threads; only the driver dispatches, so a seed
+    /// fixes the order of arrival.
+    struct Driver<'s, 'e> {
+        scope: &'s thread::Scope<'s, 'e>,
+        rt: Arc<Runtime>,
+        live: Vec<(mpsc::Receiver<Message>, Op, Option<bool>)>,
+        model: Model,
+        random: u64,
+        /// Bodies written before a leader change stay on the first replica.
+        bodies: bool,
+        /// Set while the leader is gone: every queued caller must be refused.
+        lost: bool,
+        accepted: usize,
+    }
+
+    impl Drop for Driver<'_, '_> {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                for _ in 0..5_000 {
+                    let _ = self.rt.dispatch_batch(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    impl<'s> Driver<'s, '_> {
+        fn draw(&mut self, n: u64) -> u64 {
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            self.random % n
+        }
+
+        fn start<T: Send + 's>(
+            &self,
+            work: impl FnOnce() -> T + Send + 's,
+            done: impl FnOnce(T) + Send + 's,
+            arrived: mpsc::Sender<Message>,
+        ) {
+            self.scope.spawn(move || {
+                let (first, second) = (arrived.clone(), arrived);
+                let value = with_arrival(
+                    move || drop(first.send(Message::Arrived)),
+                    || with_dispatch(move || drop(second.send(Message::Arrived)), work),
+                );
+                done(value);
+            });
+        }
+
+        /// Returns once the caller holds its place in the schedule, or was refused.
+        fn arrive(&mut self, op: Op) {
+            let (send, receive) = mpsc::channel();
+            let (rt, finished) = (self.rt.clone(), send.clone());
+            self.start(
+                move || perform(&rt, op),
+                move |result| drop(finished.send(Message::Done(result))),
+                send,
+            );
+            match receive
+                .recv_timeout(Duration::from_secs(20))
+                .expect("arrival")
+            {
+                Message::Arrived => {
+                    let expected = self.model.apply(op);
+                    self.live.push((receive, op, expected));
+                }
+                Message::Done(result) => {
+                    assert!(
+                        self.lost || matches!(result, Err(Error::ResourceExhausted(_))),
+                        "{op:?}: {result:?}"
+                    );
+                }
+            }
+        }
+
+        fn dispatch(&mut self) {
+            let _ = self.rt.dispatch_batch(Duration::from_millis(1));
+            let (lost, accepted) = (self.lost, &mut self.accepted);
+            self.live.retain(|(receive, op, expected)| {
+                loop {
+                    let result = match receive.try_recv() {
+                        Ok(Message::Arrived) => continue,
+                        Ok(Message::Done(result)) => result,
+                        Err(_) => return true,
+                    };
+                    match (&result, expected) {
+                        // Nothing is decided without a leader; only an answer
+                        // that changes nothing can still be given.
+                        _ if lost => assert!(
+                            matches!((op, &result), (Op::Delete(..), _) | (_, Err(_) | Ok(false))),
+                            "{op:?}: {result:?}"
+                        ),
+                        (Ok(value), Some(wanted)) if value == wanted => *accepted += 1,
+                        (Err(Error::NotFound), None) => {}
+                        _ => panic!("{op:?} answered {result:?}, expected {expected:?}"),
+                    }
+                    return false;
+                }
+            });
+        }
+
+        fn settle(&mut self, at_most: usize) {
+            let started = std::time::Instant::now();
+            while self.live.len() > at_most {
+                self.dispatch();
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "waits for ever"
+                );
+            }
+        }
+
+        /// Run a caller to its end beside the queued ones.
+        fn finish<T: Send + 's>(&mut self, work: impl FnOnce() -> T + Send + 's) -> T {
+            let (send, receive) = mpsc::channel();
+            self.start(work, move |v| drop(send.send(v)), mpsc::channel().0);
+            let started = std::time::Instant::now();
+            loop {
+                if let Ok(value) = receive.try_recv() {
+                    return value;
+                }
+                self.dispatch();
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "waits for ever"
+                );
+            }
+        }
+
+        fn random_op(&mut self) -> Op {
+            let (d, k, v) = (
+                1 + self.draw(3),
+                self.draw(3) as usize,
+                self.draw(200) as u8,
+            );
+            match self.draw(10) {
+                0..3 => Op::Put(d, KEYS[k], v),
+                3 => Op::Delete(d, KEYS[k]),
+                4 => Op::Rename(d, KEYS[k], KEYS[(k + 1) % 3]),
+                5 => Op::Insert(k as u8, v),
+                6 => Op::Remove(k as u8),
+                7 => Op::Unknown(v),
+                _ => {
+                    // One writer per file at a time.
+                    let inodes: Vec<_> = self.model.files.keys().copied().collect();
+                    let inode = inodes[self.draw(inodes.len() as u64) as usize];
+                    let busy = self
+                        .live
+                        .iter()
+                        .any(|(_, op, _)| matches!(op, Op::Write(at, _) if *at == inode));
+                    if busy || !self.bodies {
+                        Op::Put(d, KEYS[k], v)
+                    } else {
+                        Op::Write(inode, v)
+                    }
+                }
+            }
+        }
+
+        /// A PUT that overlaps a removal of its key may be refused by contract.
+        fn removing(&self, op: Op) -> bool {
+            matches!(op, Op::Put(d, k, _) if self.live.iter().any(|(_, held, _)| match held {
+                Op::Delete(at, key) | Op::Rename(at, key, _) => (*at, *key) == (d, k),
+                _ => false,
+            }))
+        }
+
+        fn memory(&self) -> usize {
+            let budget = self.rt.pool().raw_store().memory_telemetry().budget;
+            (budget.used_bytes - budget.cache_bytes) as usize
+        }
+
+        /// File work and a plain PUT on one dataset, in either order of arrival:
+        /// the file barrier's own child and the PUT finish while it is held.
+        fn file_and_put(&mut self, put_first: bool) -> Result<()> {
+            let rt = self.rt.clone();
+            let inode = *self.model.files.keys().next().expect("file");
+            let put = Op::Put(FILES.0, "a", 201 + u8::from(put_first));
+            if put_first {
+                self.arrive(put);
+            }
+            let barrier = rt.enter_barrier(
+                crate::files_approval::cow_barrier(FILES, None)?,
+                rt.dataset_charge(Service::Files, FILES, 0),
+            )?;
+            let commit = rt.commit_file(FILES, inode, 0, 4)?;
+            if !put_first {
+                self.arrive(put);
+            }
+            self.arrive(Op::Unknown(9));
+            self.settle(0);
+            drop(barrier);
+            self.finish(move || commit.blocking_wait())
+        }
+
+        /// Callers that go away while waiting, active, converted and prepared.
+        fn abandon(&mut self) -> Result<()> {
+            self.settle(0);
+            let rt = self.rt.clone();
+            let (d, k) = (DatasetId(1 + self.draw(3)), KEYS[self.draw(3) as usize]);
+            let charge = rt.dataset_charge(Service::Object, d, 0);
+            let before = self.memory();
+            let held = rt.admit(rt.object_footprint(d, k)?, charge, None, 0)?;
+            drop(rt.admit(rt.object_footprint(d, k)?, charge, None, 0)?);
+            drop(held);
+            drop(rt.enter_barrier(rt.namespace_footprint(d, &[k])?, charge)?);
+            let barrier = rt.enter_barrier(rt.namespace_footprint(d, &[k])?, charge)?;
+            drop(rt.decide(&barrier)?);
+            assert_eq!(self.memory(), before);
+            // A place left behind wakes the caller ordered after it.
+            let held = rt.admit(rt.object_footprint(d, k)?, charge, None, 0)?;
+            self.arrive(Op::Delete(d.0, k));
+            drop(held);
+            self.settle(0);
+            // A prepared change is decided although nobody waits for it.
+            for op in [Op::Insert(9, 1), Op::Remove(9)] {
+                let encoded = match op {
+                    Op::Insert(n, v) => encode(&[Put(&row(n), &[v])]),
+                    _ => encode(&[Delete(&row(9))]),
+                };
+                drop(submit(&rt, TABLE, encoded)?);
+                self.model.apply(op);
+            }
+            while !rt.bound.shared.executor.is_idle()? {
+                self.dispatch();
+            }
+            Ok(())
+        }
+
+        /// One tenant fills its share over two datasets and services; the
+        /// other and control work still get in.
+        fn flood(&mut self) -> Result<()> {
+            self.settle(0);
+            let rt = self.rt.clone();
+            let before = self.memory();
+            let mut held = Vec::new();
+            loop {
+                let d = DatasetId(1 + held.len() as u64 % 2);
+                let service = [Service::Object, Service::Files][held.len() / 2 % 2];
+                let footprint = rt.object_footprint(d, &format!("flood-{}", held.len()))?;
+                match rt.admit(footprint, rt.dataset_charge(service, d, 0), None, 0) {
+                    Ok(pending) => held.push(pending),
+                    Err(Error::ResourceExhausted(_)) => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            assert_eq!(held.len(), 48);
+            drop(rt.admit(rt.object_footprint(FILES, "c")?, Charge::CONTROL, None, 0)?);
+            let accepted = self.accepted;
+            self.arrive(Op::Put(3, "b", 7));
+            self.settle(0);
+            assert_eq!(self.accepted, accepted + 1);
+            drop(held);
+            assert!(self.memory() >= before.saturating_sub(1 << 20));
+            Ok(())
+        }
+
+        fn merge(&mut self) -> Result<()> {
+            let rt = self.rt.clone();
+            let (d, k) = (1 + self.draw(3), KEYS[self.draw(3) as usize]);
+            let id = format!("sim-{:x}", self.draw(u64::MAX));
+            let source = contracts::branch::BranchId::parse(&id)?;
+            let progress = branch::codec::MergeProgress {
+                merge_id: id.clone(),
+                source_branch: source.clone(),
+                target_branch: contracts::branch::BranchId::main(),
+                strategy: contracts::branch::MergeStrategy::PreferBranch,
+                next_cursor: None,
+                applied: 0,
+                skipped: 0,
+                completed: false,
+                committed_generation: None,
+                merged_at_ms: 1,
+            };
+            let donor = rt.user_objects().head_object(DatasetId(d), "donor")?;
+            let ObjectReference::Blob(receipt) = donor.reference else {
+                return Err(Error::corruption("missing donor receipt"));
+            };
+            let progress_key = branch::keys::branch_merge_key(&id)?;
+            let binding = branch::keys::branch_merge_binding_key(&source);
+            let raw = branch::codec::encode_merge_progress(&progress)?;
+            let bind = encode(&[Put(&progress_key, &raw), Put(&binding, id.as_bytes())]);
+            let writer = rt.clone();
+            self.finish(move || writer.commit_table_kv_batch(TABLE, bind))?;
+            let ctx = MergeCtx {
+                merge_id: id,
+                source_branch: source,
+                target_branch: contracts::branch::BranchId::main(),
+                strategy: contracts::branch::MergeStrategy::PreferBranch,
+                now_ms: 1,
+                cursor: contracts::branch_cow::branch_obj_key(DatasetId(d), k)?,
+            };
+            self.finish(move || {
+                rt.user_objects().merge_object(ObjectMerge {
+                    dataset: DatasetId(d),
+                    key: k,
+                    condition: ObjectCondition::Any,
+                    receipt: Some(&receipt),
+                    metadata: b"",
+                    ctx: &ctx,
+                })
+            })?;
+            // Everything queued before it was decided first.
+            self.model.objects.insert((d, k), b"donor".to_vec());
+            Ok(())
+        }
+
+        fn check(&mut self) -> Result<()> {
+            self.settle(0);
+            let rt = self.rt.clone();
+            let objects = rt.user_objects();
+            for d in 1..=3 {
+                for k in KEYS {
+                    let held = match objects.head_object(DatasetId(d), k) {
+                        Ok(info) => match info.reference {
+                            ObjectReference::Blob(at) => Some((info.size, at.content_hash)),
+                            _ => return Err(Error::corruption("small object without a blob")),
+                        },
+                        Err(Error::NotFound) => None,
+                        Err(error) => return Err(error),
+                    };
+                    let wanted = self.model.objects.get(&(d, k));
+                    let wanted = wanted.map(|v| (v.len() as u64, model::ChunkId::from_bytes(v)));
+                    assert_eq!(held, wanted, "{d}/{k}");
+                }
+            }
+            let store = rt.pool().raw_store();
+            for n in [0, 1, 2, 9] {
+                let held = store.get(&row(n))?.map(|v| v[0]);
+                assert_eq!(held, self.model.rows.get(&n).copied(), "row {n}");
+            }
+            if !self.bodies {
+                return Ok(());
+            }
+            let files = rt.filesystem(FILES, false)?;
+            for (inode, value) in &self.model.files {
+                let mut body = [0; 4];
+                files.read(*inode, 0, &mut body)?;
+                assert_eq!(body, [*value; 4], "file {inode}");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn seeded_mixes_keep_arrival_order_room_and_accepted_answers() -> Result<()> {
+        let setting = |name: &str, or: u64| std::env::var(name).map_or(Ok(or), |v| v.parse());
+        let first = setting("SCHEDULE_SEED", 4718).map_err(|_| Error::corruption("seed"))?;
+        let count = setting("SCHEDULE_SEEDS", 3).map_err(|_| Error::corruption("count"))?;
+        for seed in first..first + count {
+            println!("seed {seed}: accepted {}", run(seed)?);
+        }
+        Ok(())
+    }
+
+    fn run(seed: u64) -> Result<usize> {
+        let dir = tempfile::tempdir()?;
+        let images: Vec<_> = (1..=3)
+            .map(|n| {
+                let image = format!("replica-{n}.img");
+                crate::test_support::create_image(dir.path(), &image, 192 << 20, Limits::default())
+            })
+            .collect::<Result<_>>()?;
+        let mut model = Model::default();
+        let mut total = 0;
+        // Three lives of the node; the second changes its leader in the middle.
+        for life in 0..3 {
+            let runtimes = images
+                .iter()
+                .map(|image| Runtime::open(std::slice::from_ref(image), Limits::default()))
+                .collect::<Result<Vec<_>>>()?;
+            for runtime in &runtimes {
+                runtime.charge_by_tenant(Arc::new(|d| Some(if d.0 == 3 { 2 } else { 1 })));
+                runtime.join_node(vec![Arc::downgrade(runtime)]);
+            }
+            let sim = Simulation::new(seed + life, "schedule, three voters");
+            let elect = |primary| {
+                let budget = DEFAULT_MAX_CATCHUP_BYTES;
+                attach_with(dir.path(), &runtimes, primary, 3, budget, Some(sim.clone()))
+            };
+            let mut leader = elect(0)?;
+            thread::scope(|scope| -> Result<()> {
+                let mut driver = Driver {
+                    scope,
+                    rt: runtimes[0].clone(),
+                    live: Vec::new(),
+                    model: model.clone(),
+                    random: seed * 31 + life + 1,
+                    lost: false,
+                    bodies: true,
+                    accepted: 0,
+                };
+                if life == 0 {
+                    let rt = driver.rt.clone();
+                    let inodes = driver.finish(move || -> Result<Vec<u64>> {
+                        for d in 1..=3 {
+                            rt.user_objects().put_object_bytes(
+                                DatasetId(d),
+                                "donor",
+                                b"donor",
+                                ObjectCondition::Missing,
+                                b"",
+                            )?;
+                        }
+                        let files = rt.filesystem(FILES, true)?;
+                        (0..3)
+                            .map(|n| {
+                                let (file, ..) = files.replace_object(
+                                    files.root(),
+                                    &format!("file-{n}"),
+                                    &mut &b"...."[..],
+                                    contracts::files::EntryCondition::Any,
+                                    b"",
+                                )?;
+                                Ok(file.inode)
+                            })
+                            .collect()
+                    })?;
+                    for inode in inodes {
+                        driver.model.files.insert(inode, b'.');
+                    }
+                    driver.file_and_put(true)?;
+                    driver.file_and_put(false)?;
+                }
+                driver.check()?;
+                for step in 0..60 {
+                    match driver.draw(20) {
+                        0 => driver.abandon()?,
+                        1 if driver.bodies => driver.merge()?,
+                        2 => driver.settle(0),
+                        3..9 => driver.dispatch(),
+                        _ => {
+                            let op = driver.random_op();
+                            if driver.removing(op) {
+                                driver.settle(0);
+                            }
+                            driver.arrive(op);
+                            driver.settle(7);
+                        }
+                    }
+                    if step == 20 {
+                        driver.flood()?;
+                    }
+                    if life == 1 && step == 40 {
+                        driver.settle(0);
+                        let settled = driver.model.clone();
+                        for _ in 0..6 {
+                            let op = driver.random_op();
+                            if !driver.removing(op) {
+                                driver.arrive(op);
+                            }
+                        }
+                        leader.0.step_down(leader.0.term());
+                        driver.lost = true;
+                        driver.settle(0);
+                        driver.lost = false;
+                        driver.model = settled;
+                        leader = elect(1)?;
+                        driver.rt = runtimes[1].clone();
+                        driver.bodies = false;
+                        driver.check()?;
+                    }
+                }
+                driver.check()?;
+                model = driver.model.clone();
+                total += driver.accepted;
+                Ok(())
+            })?;
+            // Every place came back, also the abandoned ones.
+            for runtime in &runtimes {
+                runtime.close_admission()?;
+                assert!(runtime.is_closed_and_idle()?);
+            }
+            leader.0.shutdown();
+        }
+        Ok(total)
     }
 }
