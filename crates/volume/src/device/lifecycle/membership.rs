@@ -241,19 +241,6 @@ impl Group {
         self.mode.metadata_headroom = None;
         self.commit(self.root())
     }
-    pub fn remove_device(&mut self, id: u32) -> Result<()> {
-        let d = self
-            .devices
-            .iter()
-            .find(|d| d.header.id == id)
-            .ok_or(Error::NotFound)?;
-        if d.tail != format::DATA_START {
-            return Err(Error::Conflict(
-                "nonempty device requires typed evacuation".into(),
-            ));
-        }
-        self.finish_remove_device(id, |_| Ok(())).map(|_| ())
-    }
     pub fn exclude_device(&mut self, id: u32) -> Result<()> {
         self.healthy()?;
         if !self.mode.maintenance || id == 0 || !self.devices.iter().any(|d| d.header.id == id) {

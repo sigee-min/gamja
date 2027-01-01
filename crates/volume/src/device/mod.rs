@@ -19,8 +19,6 @@ mod gc;
 #[forbid(unsafe_code)]
 mod header_cache;
 #[forbid(unsafe_code)]
-mod image;
-#[forbid(unsafe_code)]
 pub(crate) mod io;
 #[forbid(unsafe_code)]
 mod lifecycle;

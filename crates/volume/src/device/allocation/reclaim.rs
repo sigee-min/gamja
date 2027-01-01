@@ -2,7 +2,7 @@
 
 use super::strategy::{FreeSearch, FullExtentPolicy};
 use crate::{
-    Address, Error, PAGE_BYTES, Result, SEGMENT_BYTES,
+    Error, PAGE_BYTES, Result, SEGMENT_BYTES,
     device::{Device, Group, io},
     format, space,
 };
@@ -109,29 +109,6 @@ impl Group {
             d.metadata = None;
         }
         Ok(())
-    }
-
-    /// Retire only the selected payload extent. Other live data cursors remain appendable.
-    pub fn retire_data_segment(&mut self, address: Address) -> Result<bool> {
-        self.healthy()?;
-        if !self.mode.maintenance {
-            return Err(Error::Conflict(
-                "retiring data requires drained maintenance capability".into(),
-            ));
-        }
-        let d = self
-            .devices
-            .iter_mut()
-            .find(|d| d.header.id == address.device)
-            .ok_or(Error::NotFound)?;
-        if d.data
-            .as_ref()
-            .is_some_and(|c| c.segment == address.segment && c.generation == address.generation)
-        {
-            d.data = None;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     /// Retire append cursors before a full metadata/payload relocation. Uncommitted until commit.

@@ -1,6 +1,6 @@
 //! Unified runtime QoS and Zero-Knob profile applied uniformly to every opened [`Store`].
 
-use std::{fmt, path::PathBuf, sync::Arc};
+use std::{fmt, sync::Arc};
 
 use crate::{
     Error, Limits, Result,
@@ -101,16 +101,6 @@ impl StoreRuntimeProfile {
 }
 
 impl Store {
-    /// Open an existing `Group` and unconditionally apply `profile` (`DeviceQueue`,
-    /// `CommitQueue`, `NodeJournalAdmission`, delta-overlay memtable & WAL group commit).
-    pub fn open_with_profile(
-        paths: &[PathBuf],
-        limits: Limits,
-        profile: &StoreRuntimeProfile,
-    ) -> Result<Self> {
-        Self::new_with_profile(Group::open(paths)?, limits, profile)
-    }
-
     /// Construct a [`Store`] over `group` and unconditionally apply `profile`.
     pub fn new_with_profile(
         group: Group,
@@ -130,7 +120,7 @@ impl Store {
 
     /// Configure an already constructed [`Store`] for serving.
     ///
-    /// Use [`Self::new_with_profile`] or [`Self::open_with_profile`] to configure recovery.
+    /// Use [`Self::new_with_profile`] to configure recovery.
     pub fn apply_runtime_profile(&self, profile: &StoreRuntimeProfile) -> Result<()> {
         profile.validate()?;
         self.set_overlay_flush_threshold_bytes(profile.per_shard_memtable_budget)?;

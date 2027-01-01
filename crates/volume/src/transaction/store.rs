@@ -435,15 +435,10 @@ impl Store {
             Kind::Writer => {
                 // A nonblocking writer must not take a released slot ahead of queued writers.
                 let blocked = admission.writers != 0 || admission.waiters != 0;
-                let class = model::io::current();
-                if blocked {
-                    admission.queue.deny(class);
-                } else {
-                    admission.queue.start(class);
-                }
                 if blocked {
                     return Err(Self::raw_writer_contention(Self::RAW_WRITER_BUSY));
                 }
+                admission.queue.start(model::io::current());
                 admission.writers = 1;
             }
             Kind::Journal | Kind::Collection | Kind::View => unreachable!("separate admission"),
