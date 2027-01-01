@@ -16,7 +16,7 @@ impl Runtime {
     pub(crate) fn fence_lane(&self, reason: &str) -> bool {
         self.lane.send(Event::Fence(reason.to_owned())).is_ok()
     }
-    pub(super) fn fail(&self) {
+    pub(in crate::approval) fn fail(&self) {
         let _ = self.lane.send(Event::Fail);
     }
     pub(super) fn require_open(&self) -> Result<()> {

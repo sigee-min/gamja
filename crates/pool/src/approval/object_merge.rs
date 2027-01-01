@@ -74,14 +74,30 @@ pub(crate) fn merge_frames(
 }
 
 impl Runtime {
-    pub(super) fn settle_merges(&self) -> Result<()> {
+    fn checkpoint_merges(&self) -> Result<()> {
         self.settle_pending(|| {
             self.bound
                 .shared
                 .projection
                 .any(|row| matches!(row.kind, ProjectedKind::Merge(_)))
         })
-        .map_err(|e| {
+    }
+
+    /// The work after a confirmed decision failed. The decision stands and is
+    /// what the caller hears; the operator gets the class of the cause.
+    pub(super) fn report_unsettled(&self, cause: &Error) {
+        model::log::error(
+            "gamja-pool",
+            "approved change decided but not settled",
+            &[
+                model::log::Field::debug("cause", &cause.kind()),
+                model::log::Field::display("shard_id", &self.shard_id()),
+            ],
+        );
+    }
+
+    pub(super) fn settle_merges(&self) -> Result<()> {
+        self.checkpoint_merges().map_err(|e| {
             self.fence_poisoned(&format!(
                 "approved merge checkpoint failed, reopen required: {e}"
             ))
@@ -328,7 +344,11 @@ impl Runtime {
                 }),
             )?
             .blocking_wait()?;
-        self.settle_merges()
+        if let Err(cause) = self.checkpoint_merges() {
+            self.fail();
+            self.report_unsettled(&cause);
+        }
+        Ok(())
     }
 }
 

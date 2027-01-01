@@ -242,16 +242,15 @@ impl SharedObjects {
             )?
             .blocking_wait_object()?;
         let info = object.info();
-        self.branch_cow_active()
-            .and_then(|active| {
-                if active || publication_kind() == Some(ObjectCreatedKind::Copy) {
-                    self.settle_key(info.dataset_id, &info.key)?;
-                }
-                Ok(())
-            })
-            .map_err(|err| {
-                Error::outcome_unknown(format!("approved PUT checkpoint failed: {err}"))
-            })?;
+        let settled = self.branch_cow_active().and_then(|active| {
+            if active || publication_kind() == Some(ObjectCreatedKind::Copy) {
+                self.settle_key(info.dataset_id, &info.key)?;
+            }
+            Ok(())
+        });
+        if let Err(cause) = settled {
+            self.runtime.report_unsettled(&cause);
+        }
         Ok(object)
     }
 }
