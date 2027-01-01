@@ -292,11 +292,18 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
     // One request, over the limit with room and then within it without: two
     // answers, and neither books anything.
     let objs = test_pki().objects(node.rpc_addr(), 1, "user")?;
-    // Distinct bodies, so that each filler takes room of its own.
+    // 16 KiB of each body is its own and does not compress: the slots of this
+    // image end after a few hundred bodies, on any machine, long before the
+    // metadata ring does.
     let put = |key: &str, n: u16| {
         let mut body = vec![b'f'; 60 << 10];
-        body.chunks_mut(4096)
-            .for_each(|chunk| chunk[..2].copy_from_slice(&n.to_be_bytes()));
+        let mut x = u64::from(n) + 1;
+        for word in body[..16 << 10].chunks_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            word.copy_from_slice(&x.to_le_bytes());
+        }
         objs.put_object_bytes(ds, key, &body, ObjectCondition::Missing, b"")
     };
     let booked = || -> Result<u64> { Ok(node.quota_enforcer().usage(&scope)?.logical_bytes) };
