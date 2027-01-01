@@ -96,12 +96,7 @@ pub struct Gate {
 }
 
 impl Gate {
-    pub fn new(
-        turns: usize,
-        queue: usize,
-        wait: std::time::Duration,
-        busy: &'static [u8],
-    ) -> Self {
+    pub fn new(turns: usize, queue: usize, wait: std::time::Duration, busy: &'static [u8]) -> Self {
         Self {
             turns: Arc::new(tokio::sync::Semaphore::new(turns)),
             waiting: Arc::new(tokio::sync::Semaphore::new(turns + queue)),

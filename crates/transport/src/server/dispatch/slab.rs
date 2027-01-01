@@ -3,8 +3,8 @@
 use crate::{
     client::slab::{
         PATH_SLAB_APPEND_BATCH, PATH_SLAB_APPEND_STRIPE, PATH_SLAB_COPY_STRIPE,
-        PATH_SLAB_SURVEY_SLAB,
-        PATH_SLAB_DESCRIBE_SLAB, PATH_SLAB_LIST_SLABS, PATH_SLAB_READ_RANGE, PATH_SLAB_REPAIR_RANGE,
+        PATH_SLAB_DESCRIBE_SLAB, PATH_SLAB_LIST_SLABS, PATH_SLAB_READ_RANGE,
+        PATH_SLAB_REPAIR_RANGE, PATH_SLAB_SURVEY_SLAB,
     },
     rpc::frame::QosTier,
     server::{
@@ -12,8 +12,8 @@ use crate::{
         ExtensionRoute, Gate, MultiplexRouter, RpcServiceExtension,
     },
     wire::{
-        MAX_SLAB_STRIPE_HEADER_BYTES as MAX_STRIPE_HEADER_BYTES,
         MAX_SLAB_INLINE_STRIPE_BYTES as MAX_STRIPE_BODY_BYTES,
+        MAX_SLAB_STRIPE_HEADER_BYTES as MAX_STRIPE_HEADER_BYTES,
     },
 };
 use bytes::Bytes;
@@ -284,8 +284,10 @@ fn read_shard_target(r: &mut BinaryReader<'_>) -> Result<(ReplicaId, SlabRef, u8
 
 fn read_append_item<'a>(r: &mut BinaryReader<'a>) -> Result<SlabAppendItem<'a>> {
     let (replica, slab_id, shard_index) = read_shard_target(r)?;
-    let segment_header = r.read_bytes_u16(MAX_SEGMENT_HEADER_BYTES, "slab_segment_header", Endian::Big)?;
-    let stripe_header = r.read_bytes_u16(MAX_STRIPE_HEADER_BYTES, "slab_stripe_header", Endian::Big)?;
+    let segment_header =
+        r.read_bytes_u16(MAX_SEGMENT_HEADER_BYTES, "slab_segment_header", Endian::Big)?;
+    let stripe_header =
+        r.read_bytes_u16(MAX_STRIPE_HEADER_BYTES, "slab_stripe_header", Endian::Big)?;
     let data = r.read_bytes_u32(MAX_STRIPE_BODY_BYTES, "slab_stripe_data", Endian::Big)?;
     Ok(SlabAppendItem {
         replica,

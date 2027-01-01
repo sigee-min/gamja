@@ -12,8 +12,8 @@ use model::{
 };
 
 use crate::wire::{
-    MAX_MESSAGE as MAX_BATCH_RPC_BYTES, MAX_SLAB_STRIPE_HEADER_BYTES as MAX_STRIPE_HEADER_BYTES,
-    MAX_SLAB_INLINE_STRIPE_BYTES as MAX_INLINE_STRIPE_BYTES,
+    MAX_MESSAGE as MAX_BATCH_RPC_BYTES, MAX_SLAB_INLINE_STRIPE_BYTES as MAX_INLINE_STRIPE_BYTES,
+    MAX_SLAB_STRIPE_HEADER_BYTES as MAX_STRIPE_HEADER_BYTES,
 };
 
 pub(crate) const PATH_SLAB_APPEND_STRIPE: &str = "/v1/slab/append_stripe";
@@ -26,7 +26,6 @@ pub(crate) const PATH_SLAB_SURVEY_SLAB: &str = "/v1/slab/survey_slab";
 pub(crate) const PATH_SLAB_LIST_SLABS: &str = "/v1/slab/list_slabs";
 const MAX_DESCRIBE_REPLY_BYTES: usize = 2 * 1024 * 1024;
 
-/// Keep-alive RPC client targeting a single owning shard peer for `1-hop` slab operations.
 fn check_item(item: &SlabAppendItem<'_>) -> Result<()> {
     if item.segment_header.len() > MAX_SEGMENT_HEADER_BYTES
         || item.stripe_header.len() > MAX_STRIPE_HEADER_BYTES
@@ -43,6 +42,7 @@ fn check_item(item: &SlabAppendItem<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Keep-alive RPC client targeting a single owning shard peer for `1-hop` slab operations.
 #[derive(Clone)]
 pub struct SlabClient {
     connection: Connection,

@@ -33,8 +33,8 @@ pub use listener::{
 };
 pub use rbac::AuthMode;
 pub use registry::{
-    CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute, Gate,
-    MAX_EXTENSION_PATH_LEN, MultiplexRouter, RpcServiceExtension,
+    CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
+    Gate, MAX_EXTENSION_PATH_LEN, MultiplexRouter, RpcServiceExtension,
 };
 pub use services::{
     CatalogServices, ControlPlaneServices, DataPlaneServices, MultiplexServices,
