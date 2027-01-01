@@ -27,7 +27,7 @@ pub use quorum::{
 };
 pub use reconcile::{
     AutoSealStats, BrakeReason, PeerStatus, ReconcilePolicy, ReconcileReport, ReplicaRole,
-    ReplicationStatus, StripeHealth,
+    ReplicationStatus,
 };
 
 pub use crate::shared_ids::ReplicaGroupId;
