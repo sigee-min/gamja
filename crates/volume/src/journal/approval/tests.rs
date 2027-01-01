@@ -320,9 +320,8 @@ fn every_schedule_order_progresses_and_keeps_arrival_order() -> Result<()> {
         Running,
         Gone,
     }
-    fn replay(
-        path: &[Step],
-    ) -> Result<(Schedule<[Access<u64>; 1], usize, 8>, [At; 5], Vec<usize>)> {
+    type Small = Schedule<[Access<u64>; 1], usize, 8>;
+    fn replay(path: &[Step]) -> Result<(Small, [At; 5], Vec<usize>)> {
         let mut schedule = Schedule::new(0, 16)?;
         let (mut at, mut arrived) = ([At::Absent; 5], Vec::new());
         let mut receipts = [None; 5];
