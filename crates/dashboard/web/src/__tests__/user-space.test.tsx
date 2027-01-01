@@ -51,7 +51,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
     createUserVolumeSnapshot: vi.fn(),
     restoreUserVolumeSnapshot: vi.fn(),
     getUserWebhooks: vi.fn(),
-    upsertUserWebhook: vi.fn(),
     getUserWebhookDlq: vi.fn(),
     replayUserWebhookDlq: vi.fn(),
     issueUserStsCredentials: vi.fn(),
@@ -543,32 +542,15 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
     },
   );
 
-  it('6. UserWebhooksView: create webhook & DLQ replay', async () => {
+  it('6. UserWebhooksView: DLQ replay', async () => {
     const user = userEvent.setup();
     vi.mocked(api.getUserWebhooks).mockResolvedValue({ hooks: [] });
     vi.mocked(api.getUserWebhookDlq).mockResolvedValue({
       entries: [{ incarnation: 1, entry_id: 'udlq-1', hook_id: 'my-hook', attempts: 2, last_error: 'timeout', event: { type: 'object.created' } }],
     });
-    vi.mocked(api.upsertUserWebhook).mockResolvedValue({
-      id: 'my-hook',
-      name: 'My Hook',
-      preset: 'webhook',
-      url: 'https://hooks.example.com/events',
-      enabled: true,
-      dedup_window_secs: 30,
-      filter: { event_types: ['object.created'], min_severity: 'info', subjects: [] },
-    });
     vi.mocked(api.replayUserWebhookDlq).mockResolvedValue({ ok: true });
 
     wrap(<UserWebhooksView csrfToken="csrf-user" locale="en" />);
-
-    await user.click(await screen.findByRole('button', { name: 'Add webhook' }));
-    const sheet = await screen.findByRole('dialog');
-    await user.type(within(sheet).getByPlaceholderText('rag-ingest-hook'), 'my-hook');
-    await user.type(within(sheet).getByPlaceholderText('RAG Pipeline Trigger'), 'My Hook');
-    await user.type(within(sheet).getByPlaceholderText('https://hooks.example.com/events'), 'https://hooks.example.com/events');
-    await user.click(within(sheet).getByRole('button', { name: 'Save Webhook' }));
-    await waitFor(() => expect(api.upsertUserWebhook).toHaveBeenCalled());
 
     await user.click(screen.getByRole('tab', { name: 'Failed deliveries' }));
     await user.click(await screen.findByRole('button', { name: 'Replay' }));

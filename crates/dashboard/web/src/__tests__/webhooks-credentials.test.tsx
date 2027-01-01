@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
@@ -6,8 +6,10 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { setLocale, t } from '@/lib/i18n';
 import type { HookConfig, HookDlqEntry, Locale } from '@/lib/types';
+import { HooksCard, type FailedDeliveries } from '@/views/admin/automation/HooksCard';
 import { CredentialsView } from '@/views/user/CredentialsView';
 import { UserWebhooksView } from '@/views/user/UserWebhooksView';
+import { createDeferred } from './deferred';
 import { ADMIN_SESSION, USER_SESSION } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -15,6 +17,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return {
     ...actual,
     getUserWebhooks: vi.fn(),
+    upsertHook: vi.fn(),
     upsertUserWebhook: vi.fn(),
     testUserWebhook: vi.fn(),
     deleteUserWebhook: vi.fn(),
@@ -107,56 +110,6 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
     expect(await screen.findByRole('group', { name: 'Delete webhook: done' })).toHaveTextContent('Ingest Hook');
   });
 
-  it('toggles preset event chips in Create Sheet, preserves form on save error, and saves Slack preset', async () => {
-    const user = userEvent.setup();
-    vi.mocked(api.upsertUserWebhook)
-      .mockRejectedValueOnce(new api.ApiError(400))
-      .mockResolvedValueOnce(makeHook('slack-alerts', 'Slack Alerts', true));
-
-    wrap(<UserWebhooksView csrfToken="csrf-user" locale="en" />);
-
-    await user.click(await screen.findByRole('button', { name: 'Add webhook' }));
-    const sheet = await screen.findByRole('dialog');
-
-    await user.type(within(sheet).getByPlaceholderText('rag-ingest-hook'), 'slack-alerts');
-    await user.type(within(sheet).getByPlaceholderText('RAG Pipeline Trigger'), 'Slack Alerts');
-    await user.click(within(sheet).getByRole('combobox', { name: 'Provider Preset' }));
-    await user.click(await screen.findByRole('option', { name: 'Slack' }));
-    await user.type(
-      within(sheet).getByPlaceholderText('https://hooks.example.com/events'),
-      'https://hooks.slack.com/services/T/B/X',
-    );
-
-    // Toggle off object.deleted and toggle on table.item.*
-    await user.click(within(sheet).getByRole('button', { name: 'object.deleted' }));
-    await user.click(within(sheet).getByRole('button', { name: 'table.item.*' }));
-
-    // First submit is refused: the sheet stays open
-    await user.click(within(sheet).getByRole('button', { name: 'Save Webhook' }));
-    expect(await screen.findByRole('group', { name: 'Save Webhook: refused' })).toHaveTextContent('Slack Alerts');
-    expect(screen.getByRole('dialog')).toBeInTheDocument();
-
-    // Retry succeeds and sends exact preset + toggled events
-    await user.click(within(sheet).getByRole('button', { name: 'Save Webhook' }));
-    await waitFor(() =>
-      expect(api.upsertUserWebhook).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          id: 'slack-alerts',
-          name: 'Slack Alerts',
-          preset: 'slack',
-          url: 'https://hooks.slack.com/services/T/B/X',
-          filter: {
-            event_types: ['object.created', 'table.item.*'],
-            min_severity: 'info',
-            subjects: [],
-          },
-        }),
-        'csrf-user',
-      ),
-    );
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-  });
-
   it('paginates DLQ entries and aggregates mixed success/failure counts on Replay All', async () => {
     const user = userEvent.setup();
     const entries: HookDlqEntry[] = Array.from({ length: 6 }, (_, i) => ({
@@ -212,6 +165,163 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
 
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('Recovered Hook')).toBeInTheDocument();
+  });
+});
+
+// Every control of a form in its order: label, then value, native label and constraints, then hint.
+const FORMS = {
+  admin: {
+    texts: ['add_hook', 'add_hook_desc', 'save_hook'].map((key) => `deliverySecurity.${key}`),
+    upsert: api.upsertHook,
+    controls: [
+      ['deliverySecurity.hook_name', '|label|type=text|required=|maxlength=128|placeholder=Ops alerts'],
+      ['deliverySecurity.hook_id', '|label|type=text|required=|maxlength=128|placeholder=ops-alerts'],
+      ['deliverySecurity.receiver', 'Webhook (HMAC)'],
+      ['hooks.destination_url', '|label|type=url|required=|maxlength=2048|placeholder=https://hooks.example.com/services/...'],
+      ['deliverySecurity.hook_secret', '|label|type=password|maxlength=1024|autocomplete=new-password', 'deliverySecurity.hook_secret_hint'],
+      ['deliverySecurity.sends', 'deliverySecurity.sends_warning'],
+      ['deliverySecurity.hook_events', '|label|type=text|placeholder=io.gamja.node.fenced, io.gamja.scrub.mismatch', 'deliverySecurity.hook_events_hint'],
+      ['deliverySecurity.hook_dedup', '60|label|type=number|min=0|max=86400', 'deliverySecurity.hook_dedup_hint'],
+      ['deliverySecurity.hook_on', 'true'],
+    ],
+    options: ['Webhook (HMAC)', 'Slack', 'Discord', 'Teams', 'PagerDuty', 'Opsgenie'],
+    saved: { dedup_window_secs: 60, filter: { event_types: ['io.a', 'io.b'], min_severity: 'warning', subjects: [] } },
+    kept: '',
+  },
+  user: {
+    texts: ['add_title', 'add_desc', 'save'].map((key) => `webhooks.${key}`),
+    upsert: api.upsertUserWebhook,
+    controls: [
+      ['webhooks.field_id', '|label|type=text|required=|placeholder=rag-ingest-hook'],
+      ['webhooks.field_name', '|label|type=text|required=|placeholder=RAG Pipeline Trigger'],
+      ['webhooks.field_preset', 'webhooks.preset_webhook|label'],
+      ['webhooks.field_url', '|label|type=url|required=|placeholder=https://hooks.example.com/events'],
+      ['object.created', 'true'],
+      ['object.deleted', 'true'],
+      ['table.item.*', 'false'],
+      ['registry.image.pushed', 'false'],
+      ['webhooks.field_filter', 'object.created, object.deleted|label|type=text|placeholder=object.created, table.item.*'],
+      ['webhooks.field_dedup', '30|label|type=number|min=0|max=86400'],
+      ['webhooks.enabled', 'true|label'],
+      ['webhooks.field_secret', '|label|type=password|autocomplete=new-password|placeholder=webhooks.secret_ph'],
+    ],
+    options: ['webhooks.preset_webhook', 'Slack', 'Discord'],
+    saved: { dedup_window_secs: 30, filter: { event_types: ['object.created', 'table.item.*'], min_severity: 'info', subjects: [] } },
+    kept: 'object.created, table.item.*',
+  },
+} as const;
+const CONSTRAINTS = ['type', 'required', 'min', 'max', 'maxlength', 'autocomplete', 'placeholder'];
+
+describe.each(['admin', 'user'] as const)('%s webhook creation', (role) => {
+  const { texts: [title, desc, save], upsert, controls, options, saved, kept } = FORMS[role];
+  const user = userEvent.setup();
+  const failed = { status: 'ready', data: { entries: [] } } as unknown as FailedDeliveries;
+  const both = (locale: Locale) => (
+    <>
+      <div data-testid="admin">
+        <HooksCard hooks={[makeHook('taken', 'Taken')]} failed={failed} csrfToken="csrf" onHooksChange={vi.fn()} onReload={vi.fn()} />
+      </div>
+      <div data-testid="user"><UserWebhooksView csrfToken="csrf" locale={locale} /></div>
+    </>
+  );
+  const open = async (of: string = role, locale: Locale = 'en') => {
+    const name = t('webhooks.add', undefined, locale);
+    await user.click(await within(screen.getByTestId(of)).findByRole('button', { name }));
+    return screen.findByRole('dialog');
+  };
+  const button = (key: string) => screen.getByRole('button', { name: t(key) });
+  const field = (key: string) => screen.getByLabelText<HTMLInputElement>(t(key), { selector: 'input' });
+  const [NAME, ID, URL, SECRET, EVENTS] = role === 'admin'
+    ? [0, 1, 3, 4, 6].map((i) => controls[i][0])
+    : [1, 0, 3, 11, 8].map((i) => controls[i][0]);
+  const values = () => [ID, NAME, URL, SECRET, EVENTS].map((key) => field(key).value);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.getUserWebhooks).mockResolvedValue({ hooks: [] });
+    vi.mocked(api.getUserWebhookDlq).mockResolvedValue({ entries: [] });
+  });
+  afterEach(() => {
+    setLocale('en');
+    cleanup();
+    document.body.style.pointerEvents = ''; // Layers still open at the end leave the page locked.
+  });
+
+  it.each(['en', 'ko'] as const)('opens in %s with its own controls, defaults and constraints', async (locale) => {
+    setLocale(locale);
+    wrap(both(locale));
+    const sheet = await open(role, locale);
+    expect(sheet).toHaveAccessibleName(t(title));
+    expect(sheet).toHaveAccessibleDescription(t(desc));
+    if (role === 'user') expect(within(sheet).getByRole('group')).toHaveAccessibleName(t('webhooks.field_filter'));
+    const shown = [...sheet.querySelectorAll<HTMLInputElement>('form :is(input, button):not([aria-hidden])')];
+    for (const [i, [label, state, hint]] of (controls as readonly (readonly string[])[]).entries()) {
+      const [value, ...rules] = state.split('|').map((part) => part.replace(/(webhooks|deliverySecurity)\.\w+/, (key) => t(key)));
+      const { labels } = shown[i];
+      expect(shown[i]).toHaveAccessibleName(t(label));
+      expect(shown[i]).toHaveAccessibleDescription(hint ? t(hint) : '');
+      expect([
+        shown[i].ariaPressed ?? shown[i].ariaChecked ?? (shown[i].value || shown[i].textContent),
+        ...(labels?.length ? ['label'] : []),
+        ...CONSTRAINTS.filter((name) => name !== 'type' || shown[i].matches('input')).flatMap((name) => shown[i].getAttribute(name) === null ? [] : `${name}=${shown[i].getAttribute(name)}`),
+      ]).toEqual([value, ...rules]);
+    }
+    expect(shown.slice(controls.length).map((el) => el.textContent)).toEqual([t('op.cancel'), t(save)]);
+    await user.click(within(sheet).getAllByRole('combobox')[0]);
+    expect(screen.getAllByRole('option').map((el) => el.textContent)).toEqual(options.map((key) => t(key)));
+  });
+
+  it('keeps the draft until a save succeeds, then clears it, and shares no secret', async () => {
+    const answer = createDeferred<HookConfig>();
+    vi.mocked(upsert).mockRejectedValueOnce(new api.ApiError(400)).mockReturnValueOnce(answer.promise);
+    const { unmount } = wrap(both('en'));
+    const sheet = await open();
+    await user.click(button(save));
+    const draft = ['taken', 'Mine', 'https://x.test/h', 's3cret', role === 'admin' ? 'io.a, io.b' : kept];
+    for (const [i, key] of [ID, NAME, URL, SECRET].entries()) await user.type(field(key), draft[i]);
+    expect(within(sheet).queryAllByRole('alert')).toHaveLength(role === 'admin' ? 1 : 0);
+    if (role === 'admin') await user.type(field(EVENTS), draft[4]);
+    else for (const name of ['object.deleted', 'table.item.*']) await user.click(button(name));
+    await user.click(within(sheet).getAllByRole('combobox')[0]);
+    await user.click(screen.getByRole('option', { name: 'Slack' }));
+    await user.click(within(sheet).getByRole('switch'));
+    expect(upsert).not.toHaveBeenCalled();
+
+    await user.click(button(save));
+    await screen.findByRole('group', { name: `${t(save)}: refused` });
+    expect(values()).toEqual(draft);
+    await user.click(button(save));
+    expect(button(save)).toBeDisabled();
+    expect(button('op.cancel').matches(':disabled')).toBe(role === 'admin');
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await open();
+    expect(button(save)).toBeDisabled();
+    expect(values()).toEqual(draft);
+
+    answer.resolve(makeHook('taken', 'Mine'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const [id, name, url, secret] = draft;
+    const sent = [{ id, name, url, secret, preset: 'slack', enabled: false, ...saved }, 'csrf'];
+    expect(vi.mocked(upsert).mock.calls).toEqual([sent, sent]);
+    expect(role === 'admin' ? api.upsertUserWebhook : api.upsertHook).not.toHaveBeenCalled();
+    await open();
+    expect(values()).toEqual(['', '', '', '', kept]);
+    expect(screen.getAllByRole('combobox')[0]).toHaveTextContent('Slack');
+    expect(screen.getByRole('switch')).not.toBeChecked();
+
+    await user.type(field(SECRET), 's3cret');
+    await user.click(button('op.cancel'));
+    const other = await open(role === 'admin' ? 'user' : 'admin');
+    expect(other.querySelector('input[type=password]')).toHaveValue('');
+    await user.keyboard('{Escape}');
+    await open();
+    expect(field(SECRET)).toHaveValue('s3cret');
+    expect(JSON.stringify([{ ...localStorage }, { ...sessionStorage }])).not.toContain('s3cret');
+    unmount();
+    wrap(both('en'));
+    await open();
+    expect(field(SECRET)).toHaveValue('');
   });
 });
 
