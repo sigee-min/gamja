@@ -1,8 +1,8 @@
 import * as React from 'react';
+import { ConfirmationDialog } from '@/components/shared/ActionConfirmation';
 import { FormField } from '@/components/shared/FormField';
 import { validateBrowserFolderName } from '@/components/shared/browserFolderName';
 import type { Operation } from '@/components/shared/notifications';
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -74,7 +74,6 @@ export function FileActionDialogs({
     if (!deleteEntryTarget) return;
     void runAction({ action: t('user.delete', undefined, locale), target: deleteEntryTarget.name }, async () => {
       await storageCommand({ operation: 'delete', share: selectedShareId, path: joinPath(deleteEntryTarget.name), version: deleteEntryTarget.version }, csrfToken, 'files');
-      onDeleteEntryTargetChange(null);
     });
   }
 
@@ -113,18 +112,15 @@ export function FileActionDialogs({
         { placeholder: 'folder-name' },
         folder.kind === 'invalid' && t('files.folder_invalid', undefined, locale),
       )}
-      <AlertDialog open={Boolean(deleteEntryTarget)} onOpenChange={(open) => { if (!open) onDeleteEntryTargetChange(null); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('files.delete_item_title', undefined, locale)}</AlertDialogTitle>
-            <AlertDialogDescription className="wrap-anywhere">{t('files.delete_item_confirm', { name: deleteEntryTarget?.name ?? '' }, locale)}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('op.cancel', undefined, locale)}</AlertDialogCancel>
-            <AlertDialogAction variant="danger" onClick={handleDeleteEntry}>{t('user.delete', undefined, locale)}</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmationDialog
+        open={Boolean(deleteEntryTarget)}
+        onClose={() => onDeleteEntryTargetChange(null)}
+        title={t('files.delete_item_title', undefined, locale)}
+        description={t('files.delete_item_confirm', { name: deleteEntryTarget?.name ?? '' }, locale)}
+        actionLabel={t('user.delete', undefined, locale)}
+        locale={locale}
+        onConfirm={handleDeleteEntry}
+      />
     </>
   );
 }

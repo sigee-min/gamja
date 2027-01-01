@@ -1,14 +1,5 @@
 import * as React from 'react';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { ConfirmationDialog } from '@/components/shared/ActionConfirmation';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader } from '@/components/ui/card';
 import {
@@ -96,12 +87,6 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
     });
   }
 
-  async function handleDelete() {
-    if (!deleteTarget || !metadataReady) return;
-    const ok = await deleteBranch(deleteTarget.branch_id);
-    if (ok) setDeleteTarget(null);
-  }
-
   return (
     <Card className="overflow-hidden">
       <CardHeader>
@@ -184,32 +169,19 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
         onClose={closeMerge}
       />
 
-      <AlertDialog open={Boolean(deleteTarget)} onOpenChange={(o) => !o && setDeleteTarget(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {t('adminDataView.branches.delete_title', { id: deleteTarget?.branch_id ?? '' })}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {deleteTarget?.status === 'merged'
-                ? t('adminDataView.branches.delete_merged')
-                : t('adminDataView.branches.delete_open', {
-                    n: number(deleteTarget?.overlay_key_count),
-                  })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('op.cancel')}</AlertDialogCancel>
-            <AlertDialogAction
-              variant="danger"
-              disabled={busy || !metadataReady}
-              onClick={() => void handleDelete()}
-            >
-              {t('adminDataView.branches.delete')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmationDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        title={t('adminDataView.branches.delete_title', { id: deleteTarget?.branch_id ?? '' })}
+        description={
+          deleteTarget?.status === 'merged'
+            ? t('adminDataView.branches.delete_merged')
+            : t('adminDataView.branches.delete_open', { n: number(deleteTarget?.overlay_key_count) })
+        }
+        actionLabel={t('adminDataView.branches.delete')}
+        disabled={busy || !metadataReady}
+        onConfirm={() => deleteTarget && void deleteBranch(deleteTarget.branch_id)}
+      />
     </Card>
   );
 }

@@ -123,16 +123,14 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
   );
 
   const deleteBranch = React.useCallback(
-    async (branchId: string): Promise<boolean> => {
-      if (!metadataReady) return false;
+    async (branchId: string) => {
+      if (!metadataReady) return;
       const operation = { action: t('adminDataView.branches.delete'), target: branchId };
-      return (
-        await run(operation, async () => {
-          await deleteAdminBranch(branchId, csrfToken);
-          done(operation);
-          await loadBranches();
-        })
-      ).ok;
+      await run(operation, async () => {
+        await deleteAdminBranch(branchId, csrfToken);
+        done(operation);
+        await loadBranches();
+      });
     },
     [csrfToken, done, loadBranches, metadataReady, run],
   );

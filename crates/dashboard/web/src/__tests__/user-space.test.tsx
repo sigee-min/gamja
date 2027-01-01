@@ -1351,6 +1351,29 @@ describe('FilesView directory identity', () => {
     expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled();
   });
 
+  it.each(['team-files', null])('asks in the language of its view before it deletes (in %s)', async (share) => {
+    const [first, next] = share ? ['first', 'x'.repeat(200)] : ['team-files', 'other-files'];
+    const removal = deferred<unknown>();
+    const containers = [first, next].map((name) => ({ kind: 'share', name, can_delete: true }));
+    const command = share ? vi.mocked(api.storageCommand) : vi.mocked(api.containerCommand);
+    vi.mocked(api.containerCommand).mockResolvedValueOnce({ containers });
+    command.mockReturnValueOnce(removal.promise);
+    vi.mocked(api.listFiles).mockResolvedValue({ entries: [first, next].flatMap((name) => listing(name).entries) });
+    wrap(<FilesView csrfToken="csrf" locale="ko" selectedShareId={share} onSelectShareId={vi.fn()} />);
+    const opener = (name: string) => screen.findByRole('button', { name: new RegExp(`${name} 삭제$`) });
+    await userEvent.click(await opener(next));
+    expect(screen.getByRole('alertdialog')).toHaveTextContent(new RegExp(`${next}을\\(를\\).*취소삭제$`));
+    await userEvent.keyboard('{Enter}');
+    expect(await opener(next)).toHaveFocus();
+    await userEvent.click(await opener(first));
+    act(() => [1, 2].forEach(() => screen.getByRole('button', { name: '삭제' }).click()));
+    await userEvent.click(await opener(next));
+    await act(async () => removal.resolve({ ok: true }));
+    expect(screen.getByRole('alertdialog')).toHaveTextContent(next);
+    const sent = command.mock.calls.map(([body]) => body).filter(({ operation }) => operation === 'delete');
+    expect(sent).toEqual([expect.objectContaining(share ? { path: first } : { name: first })]);
+  });
+
   it.each(['mkdir', 'rename', 'delete'] as const)(
     'ignores a delayed %s completion without closing the next directory dialog',
     async (operation) => {
