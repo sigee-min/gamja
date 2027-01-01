@@ -5,6 +5,7 @@ import { act, renderHook, render, screen, waitFor, within } from '@testing-libra
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
+import { ShieldSection } from '@/components/admin/ShieldSection';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { SecurityView } from '@/views/admin/SecurityView';
@@ -151,9 +152,6 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
     );
 
     expect((await screen.findAllByText('worm-lock-42')).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('bucket:finance')).toBeInTheDocument();
-    expect(screen.getAllByText('user:mallory').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('inc-rw-1')).toBeInTheDocument();
 
     // View existing policy exemptions, edit them, update policy toggle, and save
     const exemptPrincipalsInput = screen.getByLabelText('Accounts that are never checked');
@@ -213,6 +211,68 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
         signal: expect.any(AbortSignal),
       }),
     );
+  });
+
+  it('orders, pages and refreshes both tables on their own and acts on the record of the row', async () => {
+    const status = await api.getShieldStatus();
+    const principals = [7, 3, 9, 1, 8, 2, 6].map((n) => ({
+      ...status.quarantined_principals[0]!, principal_id: `user:${n}`, incident_id: `inc-${n}`,
+    }));
+    const locks = ([['g', 1, true], ['b', 2], ['e', 4, true], ['c', 2], ['a', 3], ['d', 0], ['f', 4, true]] as const)
+      .map(([scope, age, scheduled], n) => ({
+        ...status.active_worm_locks[0]!, scope, lock_id: 'lock-1', base_generation: n, sealed_at_ms: 1_700_000_000_000 + age * 1_000,
+        retain_until_ms: 1_700_000_000_000, ...(scheduled && { sealed_by: 'gamja-snapshot-scheduler' }),
+      }));
+    const reply = { ...status, quarantined_principals: principals, active_worm_locks: locks };
+    vi.mocked(api.getShieldStatus).mockResolvedValueOnce(reply).mockResolvedValueOnce({ ...reply, quarantined_principals: principals.slice(0, 5) })
+      .mockResolvedValueOnce({ ...reply, quarantined_principals: [], active_worm_locks: [] });
+    const logged = vi.spyOn(console, 'error');
+    render(<ShieldSection csrfToken="c" signal={new AbortController().signal} />, {
+      wrapper: ({ children }) => <TooltipProvider><NotificationProvider>{children}</NotificationProvider></TooltipProvider>,
+    });
+    const cells = (table: number) => within(screen.getAllByRole('table')[table]!).getAllByRole('row')
+      .map((row) => [...(row as HTMLTableRowElement).cells].map((cell) => cell.textContent));
+    const names = (table: number) => cells(table).slice(1).map(([name]) => name);
+    const confirm = async (button: string, row: RegExp, impact: RegExp, typed: string) => {
+      await userEvent.click(screen.getByRole('button', { name: button, description: row }));
+      const dialog = await screen.findByRole('alertdialog');
+      expect(dialog).toHaveTextContent(impact);
+      await userEvent.type(within(dialog).getByLabelText(/Type target ID/i), typed);
+      await userEvent.click(within(dialog).getByRole('button', { name: new RegExp(`^${button}`) }));
+    };
+
+    expect(await screen.findByText('Blocked accounts: 7')).toBeInTheDocument();
+    expect(screen.getByText('Locked snapshots: 4 after a suspected attack, 3 by schedules')).toBeInTheDocument();
+    expect(cells(0).slice(0, 2)).toEqual([
+      ['Account', 'Why', 'Blocked since', 'Incident', 'Action'],
+      ['user:7', 'high-entropy overwrite burst', '2023-11-14 22:13:20 UTC', 'inc-7worm-lock-42', 'Release'],
+    ]);
+    expect([0, 1, 5].map((row) => cells(1)[row])).toEqual([
+      ['Data', 'Why it is locked', 'State of', 'Locked until', 'Action'],
+      ['alock-1', 'Suspected attackuser:mallory', '2023-11-14 22:13:23 UTCpre-attack-42', '2023-11-14 22:13:20 UTCTime is over', 'Restore'],
+      ['elock-1', 'Made by a snapshot schedule', '2023-11-14 22:13:24 UTCpre-attack-42', '2023-11-14 22:13:20 UTCTime is over', 'Restore'],
+    ]);
+    const next = (pages: string) => userEvent.click(
+      within(screen.getByRole('navigation', { name: pages })).getByRole('button', { name: 'Next page' }));
+    await next('Blocked account pages');
+    expect(names(0)).toEqual(['user:2', 'user:6']);
+    expect(names(1)).toEqual(['alock-1', 'block-1', 'clock-1', 'dlock-1', 'elock-1']);
+    await next('Locked snapshot pages');
+    expect(screen.getAllByRole('button', { name: /^(Release|Restore)$/ })
+      .map((button) => document.getElementById(button.getAttribute('aria-describedby')!)?.textContent))
+      .toEqual(['user:2', 'user:6', 'flock-1', 'glock-1']);
+
+    await confirm('Release', /user:2/, /user:2 .*inc-2/, 'user:2');
+    await waitFor(() => expect(names(0)).toEqual(['user:7', 'user:3', 'user:9', 'user:1', 'user:8']));
+    expect(names(1)).toEqual(['flock-1', 'glock-1']);
+    await confirm('Restore', /^f/, /f goes back .*generation 6/, 'lock-1');
+    expect(await screen.findByText('No account is blocked')).toBeInTheDocument();
+    expect(screen.getByText('No snapshot is locked')).toBeInTheDocument();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(vi.mocked(api.restoreShieldWorm).mock.lastCall?.[0])
+      .toEqual({ lock_id: 'lock-1', target_scope: 'f', target_generation: 6 });
+    expect(logged).not.toHaveBeenCalled();
+    logged.mockRestore();
   });
 
   it('asks for the newest audit entries and keeps the filter in the address', async () => {
