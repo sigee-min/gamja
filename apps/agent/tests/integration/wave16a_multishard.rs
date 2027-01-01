@@ -185,9 +185,14 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                 shards[0]
                     .raw_store()
                     .commit_kv_ops(&[KvOp::Put(&broken, b"x")], Duration::from_secs(5))?;
-                let collect = |until: &[usize]| -> Result<(usize, Duration, Duration)> {
+                // Passes, time, (mean, worst) write, the pass at which each shard
+                // had nothing left, and the worst held bytes, retained segments
+                // and horizon age seen between passes.
+                type Run = (usize, Duration, (Duration, Duration), [usize; 3], [u64; 3]);
+                let collect = |until: &[usize]| -> Result<Run> {
                     let started = Instant::now();
                     let (mut ticks, mut slowest) = (0, Duration::ZERO);
+                    let (mut writing, mut cleared, mut worst) = (Duration::ZERO, [0; 3], [0; 3]);
                     let objects = shards[1].runtime().user_objects();
                     loop {
                         // Foreground work beside the pass.
@@ -201,14 +206,28 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                             &[],
                         )?;
                         slowest = slowest.max(write.elapsed());
+                        writing += write.elapsed();
                         let _ = housekeeping.try_run_gc_once(request);
                         ticks += 1;
+                        let seen = housekeeping.online_gc_snapshot();
+                        if let Some(report) = &seen.last_report {
+                            let held = report.detail.split("held_bytes=").nth(1);
+                            let held = held.and_then(|v| v.split(' ').next()?.parse().ok());
+                            worst[0] = worst[0].max(held.unwrap_or(0));
+                            worst[1] = worst[1].max(report.retained_segments);
+                        }
+                        worst[2] = worst[2].max(seen.oldest_pinned_snapshot_age_secs);
                         let mut left = 0;
                         for &shard in until {
-                            left += manifests(shard)?;
+                            let remaining = manifests(shard)?;
+                            if remaining == 0 && cleared[shard] == 0 {
+                                cleared[shard] = ticks;
+                            }
+                            left += remaining;
                         }
                         if left == 0 {
-                            return Ok((ticks, started.elapsed(), slowest));
+                            let write = (writing / ticks as u32, slowest);
+                            return Ok((ticks, started.elapsed(), write, cleared, worst));
                         }
                         assert!(
                             started.elapsed() < Duration::from_secs(60),
@@ -218,7 +237,7 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                     }
                 };
                 // The same write with no collection beside it.
-                let mut idle = Duration::ZERO;
+                let (mut idle, mut idling) = (Duration::ZERO, Duration::ZERO);
                 for n in 0..16 {
                     let write = Instant::now();
                     shards[1].runtime().user_objects().put_object_bytes(
@@ -229,7 +248,9 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                         &[],
                     )?;
                     idle = idle.max(write.elapsed());
+                    idling += write.elapsed();
                 }
+                let idle = (idling / 16, idle);
                 let healthy = collect(&[1, 2])?;
                 // The short budget really is shorter than one mark.
                 assert!(rate.is_none() || healthy.0 > 3);
@@ -239,11 +260,11 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                     .raw_store()
                     .commit_kv_ops(&[KvOp::Delete(&broken)], Duration::from_secs(5))?;
                 let repaired = collect(&[0])?;
+                assert!(healthy.3[1] > 0 && healthy.3[2] > 0 && repaired.3[0] > 0);
                 let snapshot = housekeeping.online_gc_snapshot();
                 eprintln!(
                     "budget_ms={mark_timeout_ms} idle={idle:?} healthy={healthy:?} repaired={repaired:?} \
-                     oldest_pin_secs={} reclaimed={} last={:?}",
-                    snapshot.oldest_pinned_snapshot_age_secs,
+                     reclaimed={} last={:?}",
                     snapshot.reclaimed_bytes_total,
                     snapshot.last_report.map(|report| report.detail),
                 );
