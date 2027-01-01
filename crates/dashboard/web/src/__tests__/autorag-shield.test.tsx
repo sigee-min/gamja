@@ -380,6 +380,10 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       expect(screen.queryByText(empty)).not.toBeInTheDocument();
       expect(remove).toHaveBeenCalledTimes(1);
 
+      await user.click(screen.getByRole('combobox', { name: 'Auto-RAG mode filter' }));
+      await user.click(screen.getByRole('option', { name: 'Hybrid (BM25 + Vector)' }));
+      expect(screen.getByText('No Auto-RAG policy matches this mode.')).toBeInTheDocument();
+      expect(screen.getByText(/could not be refreshed/)).toBeInTheDocument();
       await user.click(screen.getByRole('button', { name: 'Try again' }));
       expect(await screen.findByText(empty)).toBeInTheDocument();
       expect(screen.queryByRole('cell', { name: /policy-stale/ })).not.toBeInTheDocument();
@@ -400,6 +404,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       vi.mocked(api.listAdminAutoRag)
         .mockReset()
         .mockResolvedValueOnce([old])
+        .mockRejectedValueOnce(new api.ApiError(503))
         .mockImplementationOnce(
           () =>
             new Promise((resolve) => {
@@ -419,11 +424,14 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       rerender(
         <AutoRagPanel scope="admin" csrfToken="csrf" defaultBucket="b1" refreshSignal={1} />,
       );
+      expect(await screen.findByText(/could not be refreshed/)).toBeInTheDocument();
       expect(screen.getByText('old-policy')).toBeInTheDocument();
+      rerender(<AutoRagPanel scope="admin" csrfToken="csrf" defaultBucket="b1" refreshSignal={2} />);
       rerender(
-        <AutoRagPanel scope={scope} csrfToken="csrf" defaultBucket={bucket} refreshSignal={1} />,
+        <AutoRagPanel scope={scope} csrfToken="csrf" defaultBucket={bucket} refreshSignal={2} />,
       );
       expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+      expect(screen.queryByText(/could not be refreshed/)).not.toBeInTheDocument();
       expect(screen.queryByText('old-policy')).not.toBeInTheDocument();
       await act(async () => resolveOld([old]));
       expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();

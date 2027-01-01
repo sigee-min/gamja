@@ -3,10 +3,15 @@ import userEvent from '@testing-library/user-event';
 import { useEffect, useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AdminApp } from '@/apps/AdminApp';
+import { BranchPanel } from '@/components/admin/BranchPanel';
+import { ProjectionPanel } from '@/components/admin/ProjectionPanel';
+import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
+import { NotificationProvider } from '@/components/shared/notifications';
+import { ProjectionStatusCard } from '@/components/shared/ProjectionStatusCard';
 import { ResourceView, TableStateRow } from '@/components/shared/state';
 import { Table, TableBody } from '@/components/ui/table';
 import { useResource, type Resource } from '@/hooks/useResource';
-import { ApiError, classifyLoadError, settle } from '@/lib/api';
+import { ApiError, classifyLoadError, getUserEndpoints, listUserProjections, settle } from '@/lib/api';
 import { setLocale, t } from '@/lib/i18n';
 import { ADMIN_SESSION, FULL_CLUSTER_SNAPSHOT } from './fixtures';
 
@@ -316,7 +321,13 @@ describe('load error helpers', () => {
   });
 });
 
-describe('admin panels keep a failed load apart from an empty result', () => {
+function UserProjections({ refreshSignal }: { refreshSignal: number }) {
+  const rows = useResource(() => listUserProjections(), [], { pollKey: refreshSignal });
+  const hints = useResource(getUserEndpoints, []);
+  return <ProjectionStatusCard locale="en" resource={rows} endpointHints={hints} busy={false} onUnmount={vi.fn()} />;
+}
+
+describe('tables keep a failed load apart from an empty result', () => {
   // page, endpoint, subject, empty message, empty reply, reply with one row, text of that row
   const panels = [
     ['automation', 'hooks', 'nav.hooks', 'deliverySecurity.hooks_none', { hooks: [] },
@@ -402,4 +413,54 @@ describe('admin panels keep a failed load apart from an empty result', () => {
       await waitFor(() => expect(stale()).not.toBeInTheDocument());
     },
   );
+
+  const row = (_: unknown, n: number) => ({
+    projection_id: `r${n}`, export_path: '/', source: {}, mode: {}, rbac: { owner_principal: 'o' },
+    branch_id: `r${n}`, status: 'active', scope: { kind: 'table', target: 'docs' },
+    policy: { policy_id: `r${n}`, source_bucket: 'b', target_table: 'docs' }, stats: { dlq_count: 0 }, dlq_entries: [],
+  });
+  // list, its field, table, empty message, control that keeps the focus, requests of other resources
+  it.each([
+    ['admin/projections', 'projections', ProjectionPanel, 'adminDataView.projections.empty', 'Copy export path r10', []],
+    ['admin/branches', 'branches', BranchPanel, 'adminDataView.branches.empty', 'More actions: r10', []],
+    ['user/projections', 'projections', UserProjections, 'projections.empty', 'Copy export path r9', ['user/endpoints']],
+    ['admin/autorag', 'policies', AutoRagPanel, 'autorag.empty', 'Previous page', []],
+  ] as const)('%s keeps rows, page and focus through a failed refresh', async (list, field, Panel, empty, control, others) => {
+    const calls: string[] = [];
+    let settleList!: (reply: Response) => void;
+    vi.stubGlobal('fetch', async (path: string) => {
+      calls.push(path.replace('/console/api/', ''));
+      if (calls.at(-1) !== list) return Response.json({}, { status: 503 });
+      return new Promise((resolve) => { settleList = resolve; });
+    });
+    const answer = (count: number, status = 200) =>
+      act(async () => settleList(Response.json({ [field]: Array.from({ length: count }, row) }, { status })));
+    const view = (step: number) => <Panel scope="admin" csrfToken="csrf" refreshSignal={step} />;
+    const stateCell = () => screen.getByRole('cell');
+    const notice = () => screen.queryByText(STALE)?.parentElement;
+    const retry = (place: HTMLElement) => userEvent.dblClick(within(place).getByRole('button', { name: 'Try again' }));
+    const { rerender } = render(view(0), { wrapper: NotificationProvider });
+    expect(stateCell()).toHaveAttribute('colspan', String(screen.getAllByRole('columnheader').length));
+    await answer(0, 503);
+    await retry(stateCell());
+    await answer(0);
+    rerender(view(1));
+    await answer(0, 503);
+    expect(stateCell()).toHaveTextContent(t(empty));
+    expect(notice()!.compareDocumentPosition(screen.getByRole('table'))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    await retry(notice()!);
+    await answer(11);
+    await userEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    const last = screen.getAllByRole('row').at(-1);
+    const focused = screen.getByRole('button', { name: control });
+    focused.focus();
+    rerender(view(2));
+    await answer(0, 503);
+    expect(focused).toHaveFocus();
+    await retry(notice()!);
+    await answer(11);
+    expect(notice()).toBeUndefined();
+    expect(screen.getAllByRole('row').at(-1)).toBe(last);
+    expect([list, ...others].map((path) => calls.filter((call) => call === path).length)).toEqual([6, ...others.map(() => 1)]);
+  });
 });

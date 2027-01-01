@@ -120,57 +120,43 @@ describe('Admin projection list resource states', () => {
     expect(api.listAdminProjections).toHaveBeenCalledTimes(2);
   });
 
-  it.each([
-    { label: 'populated', previous: [S3_PROJECTION] },
-    { label: 'empty', previous: [] },
-  ])('preserves a $label snapshot during a failed refresh and replaces it on retry', async ({ previous }) => {
+  it('preserves a populated snapshot during a failed refresh and replaces it on retry', async () => {
     const user = userEvent.setup();
     let rejectRefresh!: (error: Error) => void;
     vi.mocked(api.listAdminProjections)
-      .mockResolvedValueOnce(previous)
+      .mockResolvedValueOnce([S3_PROJECTION])
       .mockImplementationOnce(
         () => new Promise((_, reject) => { rejectRefresh = reject; }),
       )
-      .mockResolvedValueOnce(previous.length ? [] : [S3_PROJECTION]);
+      .mockResolvedValueOnce([]);
 
     const { rerender } = wrap(<ProjectionPanel csrfToken="csrf-admin" />);
-    const previousText = previous.length ? S3_PROJECTION.projection_id : EMPTY;
+    const previousText = S3_PROJECTION.projection_id;
     await screen.findByText(previousText);
-    if (previous.length) {
-      await user.click(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' }));
-      expect(screen.getByRole('button', { name: 'Unmount projection' })).toBeEnabled();
-    }
+    await user.click(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' }));
+    expect(screen.getByRole('button', { name: 'Unmount projection' })).toBeEnabled();
     rerender(<ProjectionPanel csrfToken="csrf-admin" refreshSignal={1} />);
     expect(screen.getByText(previousText)).toBeInTheDocument();
-    if (previous.length) {
-      expect(screen.getByRole('button', { name: 'Unmount projection' })).toBeDisabled();
-    }
+    expect(screen.getByRole('button', { name: 'Unmount projection' })).toBeDisabled();
     await act(async () => rejectRefresh(new api.ApiError(503, 'Unavailable')));
-    if (previous.length) {
-      expect(screen.getByRole('button', { name: 'Unmount projection' })).toBeDisabled();
-      await user.click(screen.getByRole('button', { name: 'Cancel' }));
-    }
+    expect(screen.getByRole('button', { name: 'Unmount projection' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
 
     expect(screen.getByText(/Projections could not be refreshed/)).toBeInTheDocument();
     expect(screen.getByText(previousText)).toBeInTheDocument();
-    if (previous.length) {
-      expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeDisabled();
-      expect(screen.getByRole('button', { name: 'Copy export path proj-s3-ml-data' })).toBeEnabled();
-      await user.click(screen.getByRole('combobox', { name: 'Kind of source' }));
-      await user.click(screen.getByRole('option', { name: 'Image registry' }));
-      expect(screen.getByText('Nothing of this kind is mounted.')).toBeInTheDocument();
-      expect(screen.getByText(/Projections could not be refreshed/)).toBeInTheDocument();
-      await user.click(screen.getByRole('combobox', { name: 'Kind of source' }));
-      await user.click(screen.getByRole('option', { name: 'All sources' }));
-      expect(screen.getByText(previousText)).toBeInTheDocument();
-    }
+    expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Copy export path proj-s3-ml-data' })).toBeEnabled();
+    await user.click(screen.getByRole('combobox', { name: 'Kind of source' }));
+    await user.click(screen.getByRole('option', { name: 'Image registry' }));
+    expect(screen.getByText('Nothing of this kind is mounted.')).toBeInTheDocument();
+    expect(screen.getByText(/Projections could not be refreshed/)).toBeInTheDocument();
+    await user.click(screen.getByRole('combobox', { name: 'Kind of source' }));
+    await user.click(screen.getByRole('option', { name: 'All sources' }));
+    expect(screen.getByText(previousText)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Try again' }));
-    await screen.findByText(previous.length ? EMPTY : S3_PROJECTION.projection_id);
+    await screen.findByText(EMPTY);
     expect(screen.queryByText(/Projections could not be refreshed/)).not.toBeInTheDocument();
-    if (!previous.length) {
-      expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeEnabled();
-    }
     expect(api.listAdminProjections).toHaveBeenCalledTimes(3);
     expect(api.deleteAdminProjection).not.toHaveBeenCalled();
   });
