@@ -9,15 +9,17 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import type { BranchRef, BranchScopeKind, MergeReport, MergeStrategy } from '@/lib/types';
+import type { BranchRef, BranchScopeKind } from '@/lib/types';
+import {
+  type BranchComparison,
+  BranchComparisonDialog,
+  type MergeComparison,
+} from './branches/BranchComparisonDialog';
 import { BranchCreateDialog } from './branches/BranchCreateDialog';
-import { BranchDiffDialog } from './branches/BranchDiffDialog';
 import { useSlicePagination } from '@/components/shared/PaginationBar';
 import { BranchListTable, sortBranches } from './branches/BranchListTable';
-import { BranchMergeDialog } from './branches/BranchMergeDialog';
 import { useAdminBranches } from './branches/useAdminBranches';
 
 export interface BranchPanelProps {
@@ -30,10 +32,8 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
     branchResource,
     metadataReady,
     busy,
-    diffEntries,
-    diffLoading,
     createBranch,
-    runDiff,
+    diffBranches,
     mergeBranch,
     deleteBranch,
   } = useAdminBranches(csrfToken, refreshSignal);
@@ -41,12 +41,7 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
   const [scopeFilter, setScopeFilter] = React.useState<'all' | BranchScopeKind>('all');
 
   const [createOpen, setCreateOpen] = React.useState(false);
-  const [diffSource, setDiffSource] = React.useState<BranchRef | null>(null);
-  const [diffTarget, setDiffTarget] = React.useState('main');
-  const [mergeSource, setMergeSource] = React.useState<BranchRef | null>(null);
-  const [mergeStrategy, setMergeStrategy] = React.useState<MergeStrategy>('fail_on_conflict');
-  const [mergeConflictReport, setMergeConflictReport] = React.useState<MergeReport | null>(null);
-  const { run: runMerge, reset: resetMerge } = useAsyncAction();
+  const [comparison, setComparison] = React.useState<BranchComparison | null>(null);
   const [deleteTarget, setDeleteTarget] = React.useState<BranchRef | null>(null);
 
   const branches = branchResource.data ?? [];
@@ -59,32 +54,34 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
   );
   const paged = useSlicePagination(filtered, 10);
 
-  const closeMerge = React.useCallback(() => {
-    resetMerge();
-    setMergeSource(null);
-    setMergeConflictReport(null);
-  }, [resetMerge]);
-
   // A failed refresh must expose the retry notice, even if a metadata-dependent
   // dialog was already open when the refresh started.
   React.useEffect(() => {
     if (branchResource.status !== 'error') return;
     setCreateOpen(false);
-    setDiffSource(null);
-    closeMerge();
+    setComparison(null);
     setDeleteTarget(null);
-  }, [branchResource.status, closeMerge]);
+  }, [branchResource.status]);
 
-  async function handleMerge(event: React.FormEvent) {
-    event.preventDefault();
-    if (!mergeSource || busy || !metadataReady) return;
-    setMergeConflictReport(null);
-    await runMerge(() => mergeBranch(mergeSource.branch_id, mergeStrategy), {
-      onSuccess: (outcome) => {
-        if (outcome.kind === 'committed') closeMerge();
-        if (outcome.kind === 'conflict') setMergeConflictReport(outcome.report);
-      },
-    });
+  /** An answer belongs to the selection that asked; any other one has taken its place since. */
+  function answer(asked: BranchComparison, next: BranchComparison | null) {
+    setComparison((current) => (current === asked ? next : current));
+  }
+
+  async function diff(source: BranchRef, target: string) {
+    if (!metadataReady) return;
+    const asked: BranchComparison = { mode: 'diff', source, target, entries: null };
+    setComparison(asked);
+    answer(asked, { ...asked, entries: await diffBranches(source.branch_id, target) });
+  }
+
+  async function merge(selected: MergeComparison) {
+    if (busy || !metadataReady) return;
+    const asked = { ...selected, conflicts: null };
+    setComparison(asked);
+    const outcome = await mergeBranch(asked.source.branch_id, asked.strategy);
+    if (outcome.kind === 'committed') answer(asked, null);
+    if (outcome.kind === 'conflict') answer(asked, { ...asked, conflicts: outcome.report });
   }
 
   return (
@@ -122,17 +119,10 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
             ? 'adminDataView.branches.empty'
             : 'adminDataView.branches.empty_kind',
         )}
-        onDiff={(b) => {
-          setDiffSource(b);
-          setDiffTarget('main');
-          void runDiff(b.branch_id, 'main');
-        }}
-        onMerge={(b) => {
-          resetMerge();
-          setMergeConflictReport(null);
-          setMergeSource(b);
-          setMergeStrategy('fail_on_conflict');
-        }}
+        onDiff={(source) => void diff(source, 'main')}
+        onMerge={(source) =>
+          setComparison({ mode: 'merge', source, strategy: 'fail_on_conflict', conflicts: null })
+        }
         onDelete={setDeleteTarget}
       />
 
@@ -145,28 +135,13 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
         onSubmit={createBranch}
       />
 
-      <BranchDiffDialog
-        source={diffSource}
-        target={diffTarget}
+      <BranchComparisonDialog
+        comparison={comparison}
         branches={branches}
-        entries={diffEntries}
-        loading={diffLoading}
-        onTargetChange={(val) => {
-          if (!metadataReady) return;
-          setDiffTarget(val);
-          if (diffSource) void runDiff(diffSource.branch_id, val);
-        }}
-        onClose={() => setDiffSource(null)}
-      />
-
-      <BranchMergeDialog
-        source={mergeSource}
-        strategy={mergeStrategy}
         busy={busy || !metadataReady}
-        conflictReport={mergeConflictReport}
-        onStrategyChange={setMergeStrategy}
-        onSubmit={handleMerge}
-        onClose={closeMerge}
+        onChange={setComparison}
+        onDiff={(source, target) => void diff(source, target)}
+        onMerge={(selected) => void merge(selected)}
       />
 
       <ConfirmationDialog

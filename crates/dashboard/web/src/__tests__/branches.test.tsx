@@ -2,10 +2,10 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BranchPanel } from '@/components/admin/BranchPanel';
-import { BranchDiffDialog } from '@/components/admin/branches/BranchDiffDialog';
-import { BranchMergeDialog } from '@/components/admin/branches/BranchMergeDialog';
+import { BranchComparisonDialog } from '@/components/admin/branches/BranchComparisonDialog';
 import { parseAsOfMs } from '@/lib/asOf';
 import { NotificationProvider } from '@/components/shared/notifications';
+import { MotionRoot } from '@/components/ui/motion';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { setLocale } from '@/lib/i18n';
@@ -404,6 +404,74 @@ describe('Admin branch diff outcomes', () => {
       expect(dialog.getByRole('status')).toHaveTextContent(warning);
     }
     expect(api.diffAdminBranches).toHaveBeenCalledTimes(1);
+
+    await user.click(dialog.getByRole('combobox', { name: 'Compare with' }));
+    expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['main', 'exp/target']);
+    await user.click(screen.getByRole('option', { name: 'exp/target' }));
+    expect(await dialog.findByText('docs/k-0000')).toBeInTheDocument();
+  });
+
+  it('gives a late answer only to the selection that asked for it', async () => {
+    const long: BranchRef = { ...SAMPLE_BRANCH, branch_id: 'l'.repeat(128), status: 'merging' };
+    vi.mocked(api.listAdminBranches)
+      .mockResolvedValueOnce([SAMPLE_BRANCH, long])
+      .mockResolvedValueOnce([SAMPLE_BRANCH])
+      .mockRejectedValueOnce(new Error('offline'));
+    const answers: ((value: never) => void)[] = [];
+    const pending = () => new Promise<never>((resolve) => answers.push(resolve));
+    vi.mocked(api.diffAdminBranches).mockImplementation(pending);
+    vi.mocked(api.mergeAdminBranch).mockReset().mockImplementation(pending);
+    const settle = (i: number, value: object) => act(async () => answers[i](value as never));
+    const { rerender } = wrap(<BranchPanel csrfToken="csrf-admin" />);
+    const open = async (name: string) => {
+      await userEvent.click(await screen.findByRole('button', { name }));
+      return screen.getByRole('dialog', { name });
+    };
+    const found = { entries: CONFLICT_REPORT.conflicts };
+
+    await open('Compare exp/rag-v2');
+    await userEvent.keyboard('{Escape}');
+    expect(screen.getByRole('button', { name: 'Compare exp/rag-v2' })).toHaveFocus();
+    const next = await open(`Compare ${long.branch_id}`);
+    await settle(0, found);
+    expect(next).toHaveTextContent('Comparing the branches…');
+    within(next).getByRole('combobox').focus();
+    await userEvent.keyboard('{Enter}');
+    await userEvent.click(screen.getByRole('option', { name: 'main' }));
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(api.mergeAdminBranch).not.toHaveBeenCalled();
+
+    const merge = await open(`Merge ${long.branch_id}`);
+    await settle(1, found);
+    expect(merge).toHaveTextContent('This merge started and did not finish.');
+    expect(within(merge).queryByRole('table')).toBeNull();
+    await userEvent.click(within(merge).getByRole('button', { name: 'Merge' }));
+    await userEvent.keyboard('{Escape}');
+    const last = await open('Compare exp/rag-v2');
+    await settle(2, { ...CONFLICT_REPORT, committed_generation: 8 });
+    expect(last).toHaveTextContent('Comparing the branches…');
+
+    rerender(<BranchPanel csrfToken="csrf-admin" refreshSignal={1} />);
+    expect(await screen.findByText(/Branches could not be refreshed/)).toBeInTheDocument();
+    await settle(3, found);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('closes with the texts and the result of its selection', async () => {
+    vi.stubGlobal('PerformanceObserver', vi.fn(function (report: (list: object) => void) {
+      queueMicrotask(() => report({ getEntriesByName: () => ['paint'] }));
+      return { observe() {}, disconnect() {} };
+    }));
+    vi.mocked(api.diffAdminBranches).mockResolvedValue({ entries: [] } as never);
+    wrap(<MotionRoot><BranchPanel csrfToken="csrf-admin" /></MotionRoot>);
+    await userEvent.click(await screen.findByRole('button', { name: 'Compare exp/rag-v2' }));
+    await screen.findByText('Both branches have the same data.');
+    await userEvent.keyboard('{Escape}');
+    expect(document.querySelector('[inert]:has(h2)')).toHaveTextContent(
+      /Compare exp\/rag-v2.*Both branches have the same data/,
+    );
+    vi.unstubAllGlobals();
   });
 });
 
@@ -435,17 +503,14 @@ describe('Branch comparison table', () => {
     ['conflicts', 'ko', [...KO, '브랜치 이전 버전'], ['변경', '삭제', '추가']],
   ] as const)('shows the same entries as %s in %s', (mode, locale, headings, changes) => {
     setLocale(locale);
-    const shared = { source: SAMPLE_BRANCH, onClose: vi.fn() };
-    const diff = { target: 'exp/b', branches: [], loading: false, onTargetChange: vi.fn() };
-    const merge = { strategy: 'fail_on_conflict', busy: false, onStrategyChange: vi.fn() } as const;
-    const report = { ...CONFLICT_REPORT, target_branch: 'exp/b', conflicts: ENTRIES };
-    wrap(
-      mode === 'diff' ? (
-        <BranchDiffDialog {...shared} {...diff} entries={{ ok: true, value: ENTRIES }} />
-      ) : (
-        <BranchMergeDialog {...shared} {...merge} conflictReport={report} onSubmit={vi.fn()} />
-      ),
-    );
+    const conflicts = { ...CONFLICT_REPORT, target_branch: 'exp/b', conflicts: ENTRIES };
+    const source = SAMPLE_BRANCH;
+    const comparison =
+      mode === 'diff'
+        ? ({ mode, source, target: 'exp/b', entries: { ok: true, value: ENTRIES } } as const)
+        : ({ mode: 'merge', source, strategy: 'fail_on_conflict', conflicts } as const);
+    const shared = { branches: [], busy: false, onChange: vi.fn(), onDiff: vi.fn(), onMerge: vi.fn() };
+    wrap(<BranchComparisonDialog {...shared} comparison={comparison} />);
     const [head, ...rows] = within(screen.getByRole('table')).getAllByRole('row');
     expect([...head.children].map((cell) => cell.textContent)).toEqual(headings);
     rows.forEach((row, i) => {

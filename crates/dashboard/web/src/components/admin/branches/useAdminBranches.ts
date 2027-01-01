@@ -1,7 +1,7 @@
 import { t } from '@/lib/i18n';
 import * as React from 'react';
 import { parseAsOfMs } from '@/lib/asOf';
-import { useAsyncAction, useNotifiedAction } from '@/hooks/useAsyncAction';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { useResource } from '@/hooks/useResource';
 import {
   createAdminBranch,
@@ -9,15 +9,9 @@ import {
   diffAdminBranches,
   listAdminBranches,
   mergeAdminBranch,
-  toError,
-  type Settled,
+  settle,
 } from '@/lib/api';
-import type {
-  BranchDiffEntry,
-  BranchScopeKind,
-  MergeReport,
-  MergeStrategy,
-} from '@/lib/types';
+import type { BranchScopeKind, MergeReport, MergeStrategy } from '@/lib/types';
 
 export interface CreateBranchInput {
   branchId: string;
@@ -43,8 +37,6 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
   const { reload: loadBranches } = branchResource;
   const metadataReady = branchResource.status === 'ready' && !branchResource.refreshing;
   const { loading: busy, run, done, failed } = useNotifiedAction();
-  const [diffEntries, setDiffEntries] = React.useState<Settled<BranchDiffEntry[]> | null>(null);
-  const { loading: diffLoading, run: runDiffAction } = useAsyncAction();
 
   const createBranch = React.useCallback(
     async (input: CreateBranchInput): Promise<boolean> => {
@@ -76,23 +68,15 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
     [csrfToken, done, loadBranches, metadataReady, run],
   );
 
-  const runDiff = React.useCallback(
-    async (source: string, target: string) => {
-      if (!metadataReady) return;
-      setDiffEntries(null);
-      await runDiffAction(
-        () =>
-          diffAdminBranches(
-            { source_branch: source, target_branch: target, limit: BRANCH_DIFF_REQUEST_LIMIT },
-            csrfToken,
-          ),
-        {
-          onSuccess: (res) => setDiffEntries({ ok: true, value: res.entries }),
-          onError: (err) => setDiffEntries({ ok: false, error: toError(err) }),
-        },
-      );
-    },
-    [csrfToken, metadataReady, runDiffAction],
+  const diffBranches = React.useCallback(
+    (source: string, target: string) =>
+      settle(
+        diffAdminBranches(
+          { source_branch: source, target_branch: target, limit: BRANCH_DIFF_REQUEST_LIMIT },
+          csrfToken,
+        ).then((response) => response.entries),
+      ),
+    [csrfToken],
   );
 
   const mergeBranch = React.useCallback(
@@ -139,10 +123,8 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
     branchResource,
     metadataReady,
     busy,
-    diffEntries,
-    diffLoading,
     createBranch,
-    runDiff,
+    diffBranches,
     mergeBranch,
     deleteBranch,
   };
