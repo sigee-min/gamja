@@ -4,9 +4,6 @@
 pub(crate) mod allocation;
 pub(crate) use allocation::PageFloors;
 #[forbid(unsafe_code)]
-mod scratch;
-pub(crate) use scratch::scratch_read;
-#[forbid(unsafe_code)]
 mod append;
 #[forbid(unsafe_code)]
 mod backing;
@@ -65,7 +62,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -153,7 +150,6 @@ struct ReaderState {
     #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for snapshot reader.
     reader: Mutex<Option<SnapshotReader>>,
     pins: Arc<AtomicUsize>,
-    scratch_serial: Arc<AtomicU64>,
 }
 
 impl ReaderState {
@@ -162,7 +158,6 @@ impl ReaderState {
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for snapshot reader.
             reader: Mutex::new(None),
             pins: Arc::new(AtomicUsize::new(0)),
-            scratch_serial: Arc::new(AtomicU64::new(1)),
         }
     }
 }

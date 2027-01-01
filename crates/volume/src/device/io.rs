@@ -318,7 +318,7 @@ fn geometry(file: &File) -> Result<(bool, u64, u32, u32)> {
         "only regular images and Linux block devices are supported".into(),
     ))
 }
-pub(super) fn read(file: &IoFile, mut offset: u64, mut output: &mut [u8]) -> Result<()> {
+pub(crate) fn read(file: &IoFile, mut offset: u64, mut output: &mut [u8]) -> Result<()> {
     #[cfg(unix)]
     {
         while !output.is_empty() {
