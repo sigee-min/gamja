@@ -1,21 +1,21 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AdminApp } from '@/apps/AdminApp';
 import { UserApp } from '@/apps/UserApp';
-import type { AdminOverlayController } from '@/components/modals/diagnostics/types';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
 import {
   ADMIN_HOME_PAGE,
   ADMIN_PAGES,
   type AdminPage,
   findPage,
+  type PageDef,
   pageLabel,
   pageSearchValue,
   USER_HOME_PAGE,
   USER_PAGES,
   type UserPage,
 } from '@/components/layout/consoleNav';
-import { DiagnosticsModals } from '@/components/modals/DiagnosticsModals';
 import { StatusLabel } from '@/components/shared/StatusLabel';
 import { ADMIN_ROUTES, formatHashRoute, parseHashRoute, USER_ROUTES } from '@/lib/hashRoute';
 import { DICT, setLocale } from '@/lib/i18n';
@@ -142,7 +142,8 @@ function renderShell(locale: Locale, workspace: 'admin' | 'user') {
       locale={locale}
       onLocaleChange={vi.fn()}
       onSignOut={vi.fn()}
-      onOpenQuickOpen={vi.fn()}
+      onOpenPage={vi.fn()}
+      quickOpenCommands={() => []}
     >
       <div />
     </ConsoleShell>,
@@ -169,58 +170,39 @@ describe('header, sidebar and Quick Open render the same localized label', () =>
     }
   }
 
-  it('renders admin Quick Open page commands in Korean and still matches English search', async () => {
-    setLocale('ko');
-    const user = userEvent.setup();
-    const onSelectNav = vi.fn();
-    render(
-      <DiagnosticsModals
-        session={USER_SESSION}
-        clusterSnapshot={null}
-        autopilotStatus={null}
-        overlays={{ quickOpen: true, setQuickOpen: vi.fn() } as unknown as AdminOverlayController}
-        onNavigate={onSelectNav}
-        onRefreshAdminState={vi.fn()}
-      />,
-    );
-    const dialog = await screen.findByRole('dialog');
-    for (const page of ADMIN_PAGES) {
-      expect(within(dialog).getByText(pageLabel(page, 'ko'))).toBeInTheDocument();
-    }
-    expect(within(dialog).queryByText('Nodes')).toBeNull();
-    expect(within(dialog).getAllByRole('group')).toHaveLength(2);
-
-    const search = within(dialog).getByRole('combobox');
-    await user.type(search, 'doctor');
-    expect(within(dialog).getAllByRole('option')).toHaveLength(1);
-    await user.clear(search);
-    await user.type(search, 'Nodes');
-    await user.click(within(dialog).getByText('노드'));
-    expect(onSelectNav).toHaveBeenCalledWith('topology');
-  });
-
-  it('renders user Quick Open page commands in both locales and matches keywords', async () => {
+  it.each([
+    [AdminApp, ADMIN_SESSION, ADMIN_PAGES, '#/admin/data/storage', 'pki', '#/admin/security/pki'],
+    [UserApp, USER_SESSION, USER_PAGES, '#/credentials', 'pvc', '#/volumes'],
+  ] as const)('lists the pages in both locales and matches keywords (%o)', async (App, session, pages, home, word, hash) => {
     vi.stubGlobal('fetch', async (url: string) =>
-      Response.json(url === '/auth/session' ? USER_SESSION : {}),
+      url === '/console/api/cluster/snapshot'
+        ? new Promise(() => {})
+        : Response.json(url === '/auth/session' ? session : {}),
     );
+    const user = userEvent.setup();
     for (const locale of LOCALES) {
       setLocale(locale);
-      window.location.hash = '#/credentials';
-      const user = userEvent.setup();
-      const { unmount } = render(<UserApp />);
+      window.location.hash = home;
+      const { unmount } = render(<App />);
       await screen.findByRole('navigation');
       await user.keyboard('{Control>}k{/Control}');
       const dialog = await screen.findByRole('dialog');
+      const [group] = within(dialog).getAllByRole('group');
       expect(
-        within(dialog)
+        within(group)
           .getAllByRole('option')
           .map((option) => option.textContent),
-      ).toEqual(USER_PAGES.map((page) => pageLabel(page, locale)));
-      await user.type(within(dialog).getByRole('combobox'), 'pvc');
-      const volumes = findPage(USER_PAGES, 'volumes')!;
-      await user.click(within(dialog).getByText(pageLabel(volumes, locale)));
+      ).toEqual(
+        pages.map((page: PageDef) => pageLabel(page, locale) + (page.groupKey ? DICT[locale][page.groupKey] : '')),
+      );
+      const search = within(dialog).getByRole('combobox');
+      // The English name finds a page in every locale.
+      await user.type(search, pageLabel(pages[1], 'en'));
+      expect(within(dialog).getByText(pageLabel(pages[1], locale))).toBeInTheDocument();
+      await user.clear(search);
+      await user.type(search, `${word}{Enter}`);
       await waitFor(() => expect(dialog).not.toBeInTheDocument());
-      expect(window.location.hash).toBe('#/volumes');
+      expect(window.location.hash).toBe(hash);
       unmount();
     }
   });

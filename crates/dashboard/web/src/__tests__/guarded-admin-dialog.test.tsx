@@ -360,7 +360,6 @@ function DiagnosticsHarness({ onSettled = vi.fn() }: { onSettled?: () => void })
         clusterSnapshot={FULL_CLUSTER_SNAPSHOT}
         autopilotStatus={null}
         overlays={overlays}
-        onNavigate={vi.fn()}
         onRefreshAdminState={onSettled}
       />
     </>

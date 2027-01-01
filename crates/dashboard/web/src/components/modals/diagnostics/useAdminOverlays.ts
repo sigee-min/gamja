@@ -50,7 +50,6 @@ export function useAdminOverlays({
   signal: AbortSignal;
 }): AdminOverlayController {
   const { failed } = useNotifications();
-  const [quickOpen, setQuickOpen] = React.useState(false);
   const [doctorOpen, setDoctorOpen] = React.useState(false);
   const [detailTarget, setDetailTarget] = React.useState<DetailTarget | null>(null);
   const [detailOpen, setDetailOpen] = React.useState(false);
@@ -76,18 +75,6 @@ export function useAdminOverlays({
     }
     knownClusterId.current = clusterId;
   }, [clusterId, resetPreview]);
-
-  React.useEffect(() => {
-    if (signal.aborted) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && (event.key ?? '').toLowerCase() === 'k') {
-        event.preventDefault();
-        setQuickOpen((prev) => !prev);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [signal]);
 
   const triggerAdminOp = React.useCallback(
     async (op: ConsoleAdminOp) => {
@@ -160,8 +147,6 @@ export function useAdminOverlays({
   const clearAttachedPilotTarget = React.useCallback(() => setAttachedPilotTarget(null), []);
 
   return {
-    quickOpen,
-    setQuickOpen,
     doctorOpen,
     setDoctorOpen,
     detailTarget,

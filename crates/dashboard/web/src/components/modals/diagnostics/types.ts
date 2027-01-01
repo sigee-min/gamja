@@ -8,8 +8,6 @@ import type {
 } from '@/lib/types';
 
 export interface AdminOverlayController {
-  quickOpen: boolean;
-  setQuickOpen: React.Dispatch<React.SetStateAction<boolean>>;
   doctorOpen: boolean;
   setDoctorOpen: React.Dispatch<React.SetStateAction<boolean>>;
   detailTarget: DetailTarget | null;

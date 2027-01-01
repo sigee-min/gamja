@@ -434,7 +434,7 @@ function Console({ cluster, ids = ['a', 'b'], state = 'active', page = 'topology
       {snapshot && page === 'topology' && (
         <ClusterHealthPanel health={computeClusterHealth(snapshot)} capturedAtMs={0} onOpenDetail={vi.fn()} onNavigate={vi.fn()} />
       )}
-      <DiagnosticsModals {...rest} overlays={overlays} clusterSnapshot={snapshot} onNavigate={vi.fn()} />
+      <DiagnosticsModals {...rest} overlays={overlays} clusterSnapshot={snapshot} />
     </>
   );
 }
