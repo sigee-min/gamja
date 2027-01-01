@@ -12,7 +12,7 @@ import type { ReadySession } from '@/hooks/useConsoleSession';
 import { SessionBoundary } from './SessionBoundary';
 import { type UserSelectionState, useUserInventory } from '@/hooks/useUserInventory';
 import { t } from '@/lib/i18n';
-import { formatUserHashRoute, parseUserHashRoute } from '@/lib/userRouting';
+import { formatHashRoute, USER_ROUTES, useHashRoute } from '@/lib/hashRoute';
 
 const FunctionsView = lazyView(() => import('@/views/user/functions'));
 const DataBrowser = lazyView(() => import('@/views/user/browser'));
@@ -34,7 +34,7 @@ const CredentialsView = lazyView(() =>
 );
 
 function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
-  const [activePage, setActivePage] = React.useState<UserPage>(parseUserHashRoute);
+  const [activePage, navigate] = useHashRoute(USER_ROUTES);
   const [quickOpen, setQuickOpen] = React.useState(false);
   const [selection, setSelection] = React.useState<UserSelectionState>({
     bucket: null,
@@ -57,13 +57,6 @@ function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
   });
 
   React.useEffect(() => {
-    if (phase !== 'ready' || !session) return;
-    const onHashChange = () => setActivePage(parseUserHashRoute());
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
-  }, [phase, session]);
-
-  React.useEffect(() => {
     if (phase !== 'ready') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -74,11 +67,6 @@ function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [phase]);
-
-  const navigate = React.useCallback((page: UserPage) => {
-    setActivePage(page);
-    window.location.hash = formatUserHashRoute(page);
-  }, []);
 
   const show = (page: UserPage, patch: Partial<UserSelectionState>) => {
     updateSelection(patch);
@@ -92,7 +80,7 @@ function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
         workspace="user"
         pages={USER_PAGES}
         activePage={activePage}
-        hrefFor={(page) => formatUserHashRoute(page as UserPage)}
+        hrefFor={(page) => formatHashRoute(USER_ROUTES, page as UserPage)}
         locale={sessionState.locale}
         onOpenCredentials={() => navigate('credentials')}
         onWorkspaceChange={

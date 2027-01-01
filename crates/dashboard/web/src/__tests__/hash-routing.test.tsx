@@ -3,9 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminApp } from '@/apps/AdminApp';
 import { UserApp } from '@/apps/UserApp';
-import { formatAdminHashRoute, parseAdminHashRoute } from '@/lib/adminRouting';
 import * as api from '@/lib/api';
-import { formatUserHashRoute, parseUserHashRoute } from '@/lib/userRouting';
 import {
   ADMIN_SESSION,
   CONFIGURED_AUTOPILOT_STATUS,
@@ -76,25 +74,6 @@ describe('Hash routing (#/user/*, #/credentials) & User/Admin app isolation', ()
     vi.mocked(api.getUserVolumes).mockResolvedValue({ volumes: [] });
   });
 
-  it('parses workspace-isolated admin and user hash routes accurately', () => {
-    expect(parseUserHashRoute('#/user/browser')).toBe('browser');
-    expect(parseUserHashRoute('#/user/credentials')).toBe('credentials');
-    expect(parseUserHashRoute('#/credentials')).toBe('credentials');
-    expect(parseUserHashRoute('#/user/account')).toBe('browser');
-    expect(parseUserHashRoute('#/account')).toBe('browser');
-    expect(parseUserHashRoute('#/user/webhooks')).toBe('webhooks');
-    expect(parseUserHashRoute('#/browser?stack=trial')).toBe('branches');
-    expect(formatUserHashRoute('credentials')).toBe('#/credentials');
-
-    expect(parseAdminHashRoute('')).toBe('overview');
-    expect(parseAdminHashRoute('#/admin/topology')).toBe('topology');
-    expect(parseAdminHashRoute('#/security')).toBe('security');
-    expect(parseAdminHashRoute('#/admin/data/branches')).toBe('data/branches');
-    expect(parseAdminHashRoute('#/credentials')).toBeNull();
-    expect(parseAdminHashRoute('#/user/browser')).toBeNull();
-    expect(formatAdminHashRoute('topology')).toBe('#/admin/topology');
-  });
-
   it('redirects non-admin sessions on AdminApp entry to /console/user/ preserving deep links', async () => {
     window.location.hash = '#/credentials';
     vi.mocked(api.getSession).mockResolvedValue({
@@ -146,12 +125,27 @@ describe('Hash routing (#/user/*, #/credentials) & User/Admin app isolation', ()
     expect(await screen.findByRole('navigation', {name:'Data sources'})).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Open Pilot' })).toBeNull();
     expect(screen.queryByRole('region', { name: /Pilot/i })).toBeNull();
+
+    const user = userEvent.setup();
+    const openCredentials = async () => {
+      await user.click(screen.getByRole('button', { name: /Account menu/i }));
+      await user.click(await screen.findByRole('menuitem', { name: 'Credentials' }));
+      expect(screen.getByRole('heading', { level: 1, name: 'Credentials' })).toBeInTheDocument();
+      expect(window.location.hash).toBe('#/credentials');
+    };
+    await openCredentials();
+    act(() => window.history.back());
+    expect(await screen.findByRole('heading', { level: 1, name: 'Data browser' })).toBeInTheDocument();
+    // The location already names the page, so no hashchange follows the action.
+    window.history.replaceState(null, '', '#/credentials');
+    await openCredentials();
     expect(api.getClusterSnapshot).not.toHaveBeenCalled();
   });
 
   it('routes AdminApp across admin pages and opens account menu without injecting <style> tags (strict CSP)', async () => {
     const user = userEvent.setup();
-    render(<AdminApp />);
+    const onPortalRedirect = vi.fn();
+    const { unmount } = render(<AdminApp onPortalRedirect={onPortalRedirect} />);
 
     expect(await screen.findByRole('heading', { level: 1, name: 'Status' })).toBeInTheDocument();
     expect(await screen.findByRole('button', { name: 'Open Pilot' })).toBeInTheDocument();
@@ -177,5 +171,17 @@ describe('Hash routing (#/user/*, #/credentials) & User/Admin app isolation', ()
     act(() => window.history.back());
     expect(await screen.findByRole('heading', { level: 1, name: 'Nodes' })).toBeInTheDocument();
     expect(screen.getByRole('link', { current: 'page' })).toHaveTextContent('Nodes');
+
+    // A foreign route is handed over once with its deep link, and never after the app is gone.
+    const leave = () => {
+      window.history.replaceState(null, '', '#/files?share=s1');
+      act(() => void window.dispatchEvent(new HashChangeEvent('hashchange')));
+    };
+    leave();
+    expect(onPortalRedirect.mock.calls).toEqual([['/console/user/#/files?share=s1']]);
+    expect(screen.getByRole('heading', { level: 1, name: 'Nodes' })).toBeInTheDocument();
+    unmount();
+    leave();
+    expect(onPortalRedirect).toHaveBeenCalledTimes(1);
   });
 });
