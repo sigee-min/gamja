@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
@@ -6,27 +6,20 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { setLocale, t } from '@/lib/i18n';
 import type { HookConfig, HookDlqEntry, Locale } from '@/lib/types';
+import { AutomationView } from '@/views/admin/AutomationView';
 import { HooksCard, type FailedDeliveries } from '@/views/admin/automation/HooksCard';
 import { CredentialsView } from '@/views/user/CredentialsView';
 import { UserWebhooksView } from '@/views/user/UserWebhooksView';
 import { createDeferred } from './deferred';
-import { ADMIN_SESSION, USER_SESSION } from './fixtures';
+import { ADMIN_SESSION, FULL_CLUSTER_SNAPSHOT, LIVE_SYNC, USER_SESSION } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/api')>();
-  return {
-    ...actual,
-    getUserWebhooks: vi.fn(),
-    upsertHook: vi.fn(),
-    upsertUserWebhook: vi.fn(),
-    testUserWebhook: vi.fn(),
-    deleteUserWebhook: vi.fn(),
-    getUserWebhookDlq: vi.fn(),
-    replayUserWebhookDlq: vi.fn(),
-    getUserUsage: vi.fn(),
-    getUserEndpoints: vi.fn(),
-    issueUserStsCredentials: vi.fn(),
-  };
+  const mocked = [
+    'getHooks', 'testHook', 'upsertHook', 'deleteHook', 'getHookDlq', 'getOutboxEvents', 'subscribeOutboxStream',
+    'getUserWebhooks', 'testUserWebhook', 'upsertUserWebhook', 'deleteUserWebhook', 'getUserWebhookDlq', 'replayUserWebhookDlq',
+    'getUserUsage', 'getUserEndpoints', 'issueUserStsCredentials',
+  ];
+  return { ...(await importOriginal<object>()), ...Object.fromEntries(mocked.map((name) => [name, vi.fn()])) };
 });
 
 function wrap(ui: React.ReactNode) {
@@ -38,6 +31,8 @@ function wrap(ui: React.ReactNode) {
     ),
   });
 }
+
+const NO_FAILURES = { status: 'ready', data: { entries: [] } } as unknown as FailedDeliveries;
 
 function makeHook(id: string, name: string, enabled = true): HookConfig {
   return {
@@ -215,11 +210,10 @@ const CONSTRAINTS = ['type', 'required', 'min', 'max', 'maxlength', 'autocomplet
 describe.each(['admin', 'user'] as const)('%s webhook creation', (role) => {
   const { texts: [title, desc, save], upsert, controls, options, saved, kept } = FORMS[role];
   const user = userEvent.setup();
-  const failed = { status: 'ready', data: { entries: [] } } as unknown as FailedDeliveries;
   const both = (locale: Locale) => (
     <>
       <div data-testid="admin">
-        <HooksCard hooks={[makeHook('taken', 'Taken')]} failed={failed} csrfToken="csrf" onHooksChange={vi.fn()} onReload={vi.fn()} />
+        <HooksCard hooks={[makeHook('taken', 'Taken')]} failed={NO_FAILURES} csrfToken="csrf" onHooksChange={vi.fn()} onReload={vi.fn()} />
       </div>
       <div data-testid="user"><UserWebhooksView csrfToken="csrf" locale={locale} /></div>
     </>
@@ -323,6 +317,76 @@ describe.each(['admin', 'user'] as const)('%s webhook creation', (role) => {
     await open();
     expect(field(SECRET)).toHaveValue('');
   });
+});
+
+it.each(['admin', 'user'] as const)('holds each %s webhook by itself from the first click to the end of its reload', async (role) => {
+  const calls = {
+    admin: [api.getHooks, api.testHook, api.upsertHook, api.deleteHook],
+    user: [api.getUserWebhooks, api.testUserWebhook, api.upsertUserWebhook, api.deleteUserWebhook],
+  } as const;
+  const [list, test, upsert, remove] = calls[role].map((call) => vi.mocked(call as (id?: string) => Promise<unknown>));
+  const user = userEvent.setup();
+  const row = (id: string) => within(screen.getByText(id).closest('tr')!);
+  const tester = (id: string) => row(id).getByRole('button', { name: /^Test/, hidden: true });
+  const confirm = () => screen.getByRole('button', { name: 'Delete webhook' });
+  const click = (...controls: HTMLElement[]) => act(async () => controls.forEach((control) => control.click()));
+  const ask = async () => {
+    await user.click(row('one').getByRole('button', { name: 'More actions: One' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Delete One' }));
+  };
+  const [One, Two] = [makeHook('one', 'One'), makeHook('two', 'Two')];
+  const answers = Array.from({ length: 5 }, () => createDeferred<unknown>());
+  const arrives = (i: number) => act(async () => answers[i].resolve({ ok: true }));
+  const reload = createDeferred<unknown>();
+  vi.clearAllMocks();
+  for (const load of [api.getHookDlq, api.getUserWebhookDlq]) vi.mocked(load).mockResolvedValue({ entries: [] });
+  vi.mocked(api.getOutboxEvents).mockResolvedValue({ events: [] });
+  list.mockReset().mockResolvedValueOnce({ hooks: [One, Two] });
+  answers.forEach(({ promise }) => test.mockReturnValueOnce(promise));
+  const shared = { csrfToken: 'csrf', telemetry: null, telemetrySync: LIVE_SYNC, snapshot: FULL_CLUSTER_SNAPSHOT };
+  const unused = { onOpenDetail: vi.fn(), onTriggerAdminOp: vi.fn(), onRefresh: vi.fn(), onNavigate: vi.fn() };
+  wrap(role === 'user' ? <UserWebhooksView csrfToken="csrf" locale="en" /> : <AutomationView page="automation" {...shared} {...unused} />);
+  await screen.findByText('One');
+
+  await ask();
+  await click(tester('one'), tester('one'), confirm(), row('one').getByRole('switch', { hidden: true }));
+  await click(tester('two'));
+  await click(tester('one'));
+  expect(test.mock.calls).toEqual([['one', 'csrf'], ['two', 'csrf']]);
+  for (const id of ['one', 'two']) expect(row(id).getByRole('switch')).toBeDisabled();
+
+  list.mockReturnValueOnce(reload.promise);
+  await arrives(1);
+  expect(tester('two')).toBeDisabled();
+  await act(async () => reload.resolve({ hooks: [Two] })); // Drops the row that still waits.
+  expect(tester('two')).toBeEnabled();
+  list.mockResolvedValueOnce({ hooks: [{ ...One, name: 'Renamed' }, Two] });
+  await click(tester('two'));
+  await arrives(2);
+  expect(tester('one')).toBeDisabled();
+  await act(async () => answers[0].reject(new api.ApiError(500)));
+  expect(tester('one')).toBeEnabled();
+
+  list.mockResolvedValueOnce({ hooks: [One, Two] }).mockRejectedValueOnce(new api.ApiError(500));
+  await click(tester('one'));
+  await arrives(3);
+  await ask();
+  await click(tester('one'));
+  expect(confirm()).toBeDisabled();
+  await arrives(4);
+  for (const call of [upsert, remove]) expect(call).not.toHaveBeenCalled();
+  await click(confirm());
+  expect(remove).toHaveBeenCalledExactlyOnceWith('one', 'csrf');
+  for (const call of calls[role === 'admin' ? 'user' : 'admin']) expect(call).not.toHaveBeenCalled();
+});
+
+it('frees an admin webhook when its reload rejects', async () => {
+  const onReload = vi.fn().mockRejectedValue(new api.ApiError(500));
+  vi.mocked(api.testHook).mockReset().mockResolvedValue({ ok: true });
+  wrap(<HooksCard hooks={[makeHook('one', 'One')]} failed={NO_FAILURES} csrfToken="csrf" onHooksChange={vi.fn()} onReload={onReload} />);
+  await act(async () => screen.getByRole('button', { name: 'Test One' }).click());
+  expect(onReload).toHaveBeenCalledOnce();
+  expect(screen.getByRole('button', { name: 'Test One' })).toBeEnabled();
 });
 
 describe('CredentialsView STS options, error paths, and usage pagination', () => {

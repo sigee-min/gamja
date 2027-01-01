@@ -60,7 +60,7 @@ export function useUserWebhooks(csrfToken: string) {
     await Promise.all([hooksResource.reload(), dlqResource.reload()]);
   }, [hooksResource.reload, dlqResource.reload]);
 
-  const { busyHookId, saveHook, toggleHook, testHook, deleteHook } = useHookActions({
+  const { saveHook, ...rowActions } = useHookActions({
     api: USER_HOOK_API,
     csrfToken,
     saveActionLabel: t('webhooks.save'),
@@ -109,14 +109,11 @@ export function useUserWebhooks(csrfToken: string) {
     dlqResource,
     cursor,
     setCursor,
-    busyHookId,
     busyDlqId,
     replayingAll,
     loadAll,
     saveHook,
-    toggleHook,
-    testHook,
-    deleteHook,
+    rowActions,
     replayOne,
     replayAll,
   };
