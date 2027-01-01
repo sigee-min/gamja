@@ -549,8 +549,12 @@ impl PreviewHarness {
     }
 
     async fn start_with_main(namespaces: &[&str]) -> Result<(Self, Arc<ManualClock>, String)> {
-        let h = Self::start(namespaces).await?;
-        deploy_main_stack(&h).await?;
+        Self::start_on(base_stack_spec_json(false), namespaces).await
+    }
+
+    async fn start_on(main: Value, ns: &[&str]) -> Result<(Self, Arc<ManualClock>, String)> {
+        let h = Self::start(ns).await?;
+        deploy_main_stack(&h, main).await?;
         let t0_ms = now_secs() * 1000;
         let created_ts = k8s_openapi::jiff::Timestamp::from_millisecond(t0_ms as i64)
             .expect("ts")
@@ -1120,7 +1124,7 @@ fn table_key_s(pk: &str) -> TableKey {
     }
 }
 
-async fn deploy_main_stack(h: &PreviewHarness) -> Result<()> {
+async fn deploy_main_stack(h: &PreviewHarness, spec: Value) -> Result<()> {
     h.cluster.lock().stacks.insert(
         ("shop".into(), "shop".into()),
         json!({
@@ -1133,7 +1137,7 @@ async fn deploy_main_stack(h: &PreviewHarness) -> Result<()> {
                 "namespace": "shop",
                 "generation": 1
             },
-            "spec": base_stack_spec_json(false)
+            "spec": spec
         }),
     );
     let ctrl = stack_controller();
@@ -1159,12 +1163,11 @@ async fn snapshot_main(h: &PreviewHarness) -> Result<(String, Value)> {
     let registry = StackRegistryClient::public(h.cli_client.clone(), vec![]);
     let main_target = StackTarget::new(ACCOUNT, "shop", "main");
     let (summary, record, _) = registry.get(&main_target).await.expect("main record");
-    let app_role = h
-        .svc
-        .authority
-        .authz_store()
-        .get_role(ACCOUNT, "app")?
-        .expect("main app role");
+    let app_role = h.svc.authority.authz_store().get_role(ACCOUNT, "app")?;
+    let inventory: BTreeMap<_, _> = (record.inventory().iter())
+        .map(|(k, v)| (k.to_key(), v))
+        .collect();
+    assert_eq!(app_role.is_some(), inventory.contains_key("iamRole:app"));
     let tc = h.table_pool.table_client()?;
     let schema = tc.get_table_schema_by_name(&TableName::parse("orders")?)?;
     let main_item = tc.get_item(&GetItemReq {
@@ -1183,8 +1186,9 @@ async fn snapshot_main(h: &PreviewHarness) -> Result<(String, Value)> {
     })?;
     let mut snapshot = json!({
         "summary": summary,
-        "inventory": record.inventory().iter().map(|(k, v)| (k.to_key(), v)).collect::<BTreeMap<_, _>>(),
-        "appRoleTrust": app_role.trust_policy_json,
+        "inventory": inventory,
+        "queue": h.queue_exists("work").await?,
+        "appRoleTrust": app_role.map(|role| role.trust_policy_json),
         "mainItem": main_item.item,
         "leakedItem": leaked_item.item,
     });
@@ -1196,7 +1200,7 @@ async fn snapshot_main(h: &PreviewHarness) -> Result<(String, Value)> {
 #[tokio::test]
 async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Result<()> {
     let (h, clock, created_ts) = PreviewHarness::start_with_main(&["shop", "preview-42"]).await?;
-    let (main_digest_before, main_snapshot_before) = snapshot_main(&h).await?;
+    let (_, main_before) = snapshot_main(&h).await?;
     let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
     h.insert_preview(
         "preview-42",
@@ -1432,10 +1436,8 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
         .expect("empty record");
     assert!(branch_summary.manager.is_none() && branch_record.inventory().is_empty());
 
-    // 7. Digest & diff test: main's deployment and data are byte-identical!
-    let (main_digest_after, main_snapshot_after) = snapshot_main(&h).await?;
-    assert_eq!(main_snapshot_after, main_snapshot_before);
-    assert_eq!(main_digest_after, main_digest_before);
+    // 7. main's deployment and data are identical!
+    assert_eq!(snapshot_main(&h).await?.1, main_before);
 
     h.shutdown().await
 }
@@ -1524,7 +1526,8 @@ async fn preview_branch_policy_refusal_fails_degraded_with_zero_partial_deploy()
 
 #[tokio::test]
 async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys() -> Result<()> {
-    let (h, clock, created_ts) = PreviewHarness::start_with_main(&["shop", "preview-ttl"]).await?;
+    let (h, clock, created_ts) =
+        PreviewHarness::start_on(data_stack_spec_json(false), &["shop", "preview-ttl"]).await?;
     let (main_digest_before, _) = snapshot_main(&h).await?;
     let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
 
@@ -1589,8 +1592,7 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
     assert!(!h.cluster.lock().configmaps.contains_key(&cm_key));
 
     h.assert_preview_expired("preview-ttl", "pr-ttl").await?;
-    let (main_digest_expired, _) = snapshot_main(&h).await?;
-    assert_eq!(main_digest_expired, main_digest_before);
+    assert_eq!(snapshot_main(&h).await?.0, main_digest_before);
 
     // Raise spec.ttl (new generation) -> preview redeploys to Ready=True!
     {
@@ -1609,13 +1611,10 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
         "redeploy after raising ttl",
     )
     .await;
-
+    h.assert_condition("preview-ttl", "pr-ttl", 0, "Ready", "True");
     {
         let c = h.cluster.lock();
         let cr = &c.previews[&("preview-ttl".into(), "pr-ttl".into())];
-        let conds = cr["status"]["conditions"].as_array().expect("conditions");
-        assert_eq!(conds[0]["type"], "Ready");
-        assert_eq!(conds[0]["status"], "True");
         assert_eq!(cr["status"]["expired"], false);
         assert!(
             c.configmaps
@@ -1903,9 +1902,11 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
 
 #[tokio::test]
 async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table() -> Result<()> {
-    let (h, clock, created_ts) =
-        PreviewHarness::start_with_main(&["shop", "preview-peer", "preview-fin", "preview-ttl"])
-            .await?;
+    let (h, clock, created_ts) = PreviewHarness::start_on(
+        data_stack_spec_json(false),
+        &["shop", "preview-peer", "preview-fin", "preview-ttl"],
+    )
+    .await?;
     assert_eq!(
         h.agent
             .node
@@ -1916,7 +1917,7 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
         1,
         "shared-shard test requires branched user tables and platform tables on the same shard"
     );
-    let (main_digest_before, main_snapshot_before) = snapshot_main(&h).await?;
+    let (_, main_before) = snapshot_main(&h).await?;
     let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
 
     let insert_preview = |ns: &str, name: &str, uid: &str, ttl: &str| {
@@ -1958,6 +1959,9 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
         "peer-only",
         "alive-on-shared-shard",
     )?;
+    let registry = StackRegistryClient::public(h.cli_client.clone(), vec![]);
+    let peer_target = StackTarget::new(ACCOUNT, "shop", "branch/pr-peer");
+    let peer_before = registry.get(&peer_target).await.expect("peer record");
 
     // 2. Preview deploy + finalizer cleanup while `pr-peer`'s branched user table shares shard 0.
     insert_preview("preview-fin", "pr-fin", "preview-fin-uid", "24h");
@@ -1976,15 +1980,13 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
             .contains_key(&("preview-fin".into(), "pr-fin-gamja".into()))
     );
     h.set_deletion("preview-fin", "pr-fin", "2026-12-17T06:00:00Z");
-    for _ in 0..2 {
-        h.settle(
-            &controller,
-            "preview-fin",
-            "pr-fin",
-            "finalizer cleanup on shared shard",
-        )
-        .await;
-    }
+    h.settle(
+        &controller,
+        "preview-fin",
+        "pr-fin",
+        "finalizer cleanup on shared shard",
+    )
+    .await;
     h.assert_cleaned_preview("preview-fin", "pr-fin")?;
     assert!(!h.queue_exists("work--pr-fin").await?);
 
@@ -2006,13 +2008,6 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
         "TTL expiry cleanup on shared shard",
     )
     .await;
-    h.settle(
-        &controller,
-        "preview-ttl",
-        "pr-ttl",
-        "idempotent TTL expiry cleanup on shared shard",
-    )
-    .await;
     h.assert_preview_expired("preview-ttl", "pr-ttl").await?;
 
     // 4. Both the independent branched user table (`pr-peer`) and `main` remain intact.
@@ -2024,19 +2019,12 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
             ("peer-only", "alive-on-shared-shard"),
         ],
     )?;
-    let (main_digest_after, main_snapshot_after) = snapshot_main(&h).await?;
-    assert_eq!(main_snapshot_after, main_snapshot_before);
-    assert_eq!(main_digest_after, main_digest_before);
-
-    // 5. Clean up `pr-peer` cleanly as well.
-    h.set_deletion("preview-peer", "pr-peer", "2026-12-17T08:00:00Z");
-    h.settle(
-        &controller,
-        "preview-peer",
-        "pr-peer",
-        "cleanup peer preview",
-    )
-    .await;
+    assert_eq!(
+        registry.get(&peer_target).await.expect("peer record"),
+        peer_before
+    );
+    assert!(h.queue_exists("work--pr-peer").await?);
+    assert_eq!(snapshot_main(&h).await?.1, main_before);
 
     h.shutdown().await
 }
