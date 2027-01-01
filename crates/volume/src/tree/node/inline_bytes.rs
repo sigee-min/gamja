@@ -46,14 +46,6 @@ impl<const N: usize> InlineBytes<N> {
             Self::Heap(bytes) => bytes,
         }
     }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Inline { len, .. } => usize::from(*len),
-            Self::Heap(bytes) => bytes.len(),
-        }
-    }
 }
 
 impl<const N: usize> PartialEq for InlineBytes<N> {
