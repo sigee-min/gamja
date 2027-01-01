@@ -222,7 +222,8 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
             && split.lower_partition.group_id != split.upper_partition.group_id
             && watcher.join().unwrap()?.revision > rev0
             && dst_m.0.lock().imported == 8
-            && dst_m.0.lock().sealed == [(t10, b"m".to_vec(), None)]
+            // The abandoned attempt cleaned its target before this one sealed it.
+            && dst_m.0.lock().sealed == vec![(t10, b"m".to_vec(), None); 2]
             && src_m.0.lock().purged == [(t10, vec![], Some(b"m".to_vec()))]
             && sdir.epoch == 2
             && sdir.locate(b"a")?.id == split.lower_partition.id

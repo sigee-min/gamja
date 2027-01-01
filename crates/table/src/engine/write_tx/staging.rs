@@ -1,6 +1,6 @@
-//! Shared staging for transaction chunks, split preflight and cold tiering.
+//! Shared staging for transaction chunks and cold tiering.
 use super::{ExtentPtr, StagedExtents, TableWriteTx};
-use crate::engine::{BridgeSlot, TableEngine};
+use crate::engine::BridgeSlot;
 use contracts::slab::acquisition::TableAcquisitions;
 use model::{Error, Result, cdc::Sketch};
 
@@ -8,16 +8,6 @@ pub(in crate::engine) struct Staging {
     pub(super) local: StagedExtents,
     pub(super) bridge: BridgeSlot,
     pub(super) groups: Vec<Box<dyn TableAcquisitions>>,
-}
-
-impl TableEngine {
-    pub(in crate::engine) fn slab_staging(&self) -> Staging {
-        Staging {
-            local: StagedExtents::new(self.cold_runtime.slab_port_cloned()),
-            bridge: self.bridge.clone(),
-            groups: Vec::new(),
-        }
-    }
 }
 
 impl Staging {
@@ -101,19 +91,5 @@ impl TableWriteTx {
             let items = contracts::slab::release_intent::decode_release_intent_items(key, value)?;
             self.slab_port().release_idempotent_batch(&items)
         }
-    }
-
-    pub(in crate::engine) fn adopt(&mut self, mut staged: Staging) -> Result<()> {
-        let target = &mut self.staged_extents;
-        if (!target.groups.is_empty() && !staged.local.is_empty())
-            || (!staged.groups.is_empty() && !target.local.is_empty())
-        {
-            return Err(Error::Conflict("table slab authority changed".into()));
-        }
-        target.groups.append(&mut staged.groups);
-        target
-            .local
-            .track_batch(&staged.local.disarm_after_kv_commit());
-        Ok(())
     }
 }

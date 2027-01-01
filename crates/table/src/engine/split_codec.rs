@@ -12,7 +12,6 @@ use model::{
 
 const SPLIT_SNAP_MAGIC: &[u8; 6] = &model::binary::Magic::TableSplitSnapshot.as_6();
 pub(super) const MAX_SPLIT_SNAPSHOT_BYTES: usize = MAX_WIRE_FRAME_BYTES;
-pub(super) const ROW_MODE_PINNED_SLAB_FLAG: u8 = 0x80;
 
 pub(super) type RowKeyRange = (Vec<u8>, Option<Vec<u8>>);
 
@@ -81,9 +80,9 @@ pub(super) fn split_purge_ranges(
     Ok(ranges)
 }
 
-pub(super) enum SplitSnapshotRow<P = Vec<contracts::slab::ExtentPtr>> {
-    InlineItem { key: TableKey, item: Item },
-    PinnedSlabRaw { key: TableKey, raw: Vec<u8>, pin: P },
+pub(super) struct SplitSnapshotRow {
+    pub(super) key: TableKey,
+    pub(super) item: Item,
 }
 
 pub(super) struct DecodedSplitSnapshot {
@@ -142,9 +141,9 @@ pub(super) fn begin_split_snapshot(
     Ok((out, is_final_pos, row_count_pos))
 }
 
-fn append_split_snapshot_key(out: &mut Vec<u8>, key: &TableKey, mode_flag: u8) -> Result<()> {
+fn append_split_snapshot_key(out: &mut Vec<u8>, key: &TableKey) -> Result<()> {
     append_key_bytes(out, &key.pk.encode_order_key()?, "pk")?;
-    out.push(mode_flag | u8::from(key.sk.is_some()));
+    out.push(u8::from(key.sk.is_some()));
     if let Some(sk) = &key.sk {
         append_key_bytes(out, &sk.encode_order_key()?, "sk")?;
     }
@@ -157,7 +156,7 @@ pub(super) fn append_split_snapshot_row(
     item: &Item,
     max_item_bytes: usize,
 ) -> Result<()> {
-    append_split_snapshot_key(out, key, 0)?;
+    append_split_snapshot_key(out, key)?;
     let len_pos = out.len();
     out.extend_from_slice(&[0u8; 4]);
     let item_start = out.len();
@@ -165,19 +164,6 @@ pub(super) fn append_split_snapshot_row(
     let item_len = u32::try_from(out.len() - item_start)
         .map_err(|_| Error::InvalidArgument("item exceeds u32".into()))?;
     out[len_pos..len_pos + 4].copy_from_slice(&item_len.to_be_bytes());
-    Ok(())
-}
-
-pub(super) fn append_split_snapshot_raw_row(
-    out: &mut Vec<u8>,
-    key: &TableKey,
-    raw: &[u8],
-) -> Result<()> {
-    append_split_snapshot_key(out, key, ROW_MODE_PINNED_SLAB_FLAG)?;
-    let raw_len = u32::try_from(raw.len())
-        .map_err(|_| Error::InvalidArgument("slab row descriptor exceeds u32".into()))?;
-    out.extend_from_slice(&raw_len.to_be_bytes());
-    out.extend_from_slice(raw);
     Ok(())
 }
 
@@ -270,9 +256,7 @@ pub(super) fn decode_split_snapshot(
     let mut rows = Vec::with_capacity(row_count.min(4096));
     for _ in 0..row_count {
         let pk = read_key(&mut cur, "pk")?;
-        let flag = cur.read_u8()?;
-        let is_pinned_raw = (flag & ROW_MODE_PINNED_SLAB_FLAG) != 0;
-        let sk = match flag & !ROW_MODE_PINNED_SLAB_FLAG {
+        let sk = match cur.read_u8()? {
             0 => None,
             1 => Some(read_key(&mut cur, "sk")?),
             _ => return Err(Error::corruption("invalid split row sk flag")),
@@ -280,24 +264,11 @@ pub(super) fn decode_split_snapshot(
         let payload_len = cur.read_u32_be()? as usize;
         let payload = cur.read_slice(payload_len)?;
         let key = TableKey { pk, sk };
-        if is_pinned_raw {
-            let pin = super::codec::decode_slab_row_ptrs(payload)?;
-            if super::codec::row_is_expired(payload) || pin.is_empty() {
-                return Err(Error::corruption("invalid pinned split row extents"));
-            }
-            rows.push(SplitSnapshotRow::PinnedSlabRaw {
-                pin,
-                key,
-                raw: payload.to_vec(),
-            });
-        } else {
-            let item = decode_item_with_limit(payload, schema.max_item_bytes())?;
-            let item_key = verified_split_key(&schema, &key, &item)?;
-            rows.push(SplitSnapshotRow::InlineItem {
-                key: item_key,
-                item,
-            });
-        }
+        let item = decode_item_with_limit(payload, schema.max_item_bytes())?;
+        rows.push(SplitSnapshotRow {
+            key: verified_split_key(&schema, &key, &item)?,
+            item,
+        });
     }
     cur.finish()?;
     Ok(DecodedSplitSnapshot {

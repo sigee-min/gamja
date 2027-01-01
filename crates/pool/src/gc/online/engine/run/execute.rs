@@ -288,6 +288,16 @@ pub(in crate::gc::online) fn mark_pending(
 }
 
 impl OnlineGcEngine {
+    /// A parked pass whose roots are marked, so its candidates are fixed.
+    #[cfg(test)]
+    pub(in crate::gc::online) fn parked_after_roots(&self) -> bool {
+        let state = self.state.lock();
+        matches!(
+            state.pass.as_ref().map(|pass| &pass.phase),
+            Some(Phase::Stages(..))
+        )
+    }
+
     /// Releases and compaction read the slab index, not the mark: both go on
     /// page by page until the tick ends, and always take at least one page.
     pub(super) fn run_compaction_phase(

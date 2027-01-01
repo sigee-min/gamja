@@ -2,15 +2,18 @@
 use super::*;
 use std::cell::Cell;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     Copy,
+    /// The source range has shrunk and the catch-up has not run.
+    Fenced,
     Sealed,
     Restored,
 }
 
 thread_local! {
     static STOP: Cell<Option<Stop>> = const { Cell::new(None) };
+    static REFUSE: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn page_bytes(normal: usize) -> usize {
@@ -24,7 +27,11 @@ pub(super) fn page_bytes(normal: usize) -> usize {
 pub(super) fn interrupt(point: Stop) -> Result<()> {
     if STOP.get() == Some(point) {
         STOP.set(None);
-        return Err(Error::outcome_unknown("interrupted split"));
+        return Err(if REFUSE.replace(false) {
+            Error::resource_exhausted("refused split")
+        } else {
+            Error::outcome_unknown("interrupted split")
+        });
     }
     Ok(())
 }
@@ -37,6 +44,11 @@ pub fn start(
 ) -> Result<SplitPartitionReply> {
     STOP.set(Some(stop));
     execute_split_partition(consensus, caller, req).map_err(Into::into)
+}
+
+/// The next stop is a refusal that a retry would meet again.
+pub fn refuse_next() {
+    REFUSE.set(true);
 }
 
 pub fn recover(consensus: &ConsensusEngine, stop: Option<Stop>) -> Result<usize> {

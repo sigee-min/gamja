@@ -7,6 +7,7 @@
 use super::{base_cfg, sign_leaf, test_pki};
 use contracts::{
     ObjectPublication, ObjectService,
+    agent::OnlineGcRequest,
     containers::Directory,
     controller::ControlDomainRevisions,
     ops::{QuotaRule, TenantQuota},
@@ -61,11 +62,13 @@ fn wait_until(timeout_secs: u64, mut pred: impl FnMut() -> bool) -> bool {
 fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("quota-objects.img");
-    drop(Pool::create_image(&img, 128 << 20, Limits::default())?);
+    drop(Pool::create_image(&img, 64 << 20, Limits::default())?);
 
     let mut cfg = base_cfg(&img, false);
     cfg.datasets.buckets_enabled = true;
     cfg.datasets.shares_enabled = true;
+    // The refill below waits on collection, not on its bandwidth limit.
+    cfg.gc.bandwidth_mib_s = 4_096;
     let node = AgentNode::start(cfg.clone())?;
 
     let ds = DatasetId(
@@ -289,11 +292,18 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
     // One request, over the limit with room and then within it without: two
     // answers, and neither books anything.
     let objs = test_pki().objects(node.rpc_addr(), 1, "user")?;
-    // Distinct bodies, so that each filler takes room of its own.
+    // 16 KiB of each body is its own and does not compress: the slots of this
+    // image end after a few hundred bodies, on any machine, long before the
+    // metadata ring does.
     let put = |key: &str, n: u16| {
         let mut body = vec![b'f'; 60 << 10];
-        body.chunks_mut(4096)
-            .for_each(|chunk| chunk[..2].copy_from_slice(&n.to_be_bytes()));
+        let mut x = u64::from(n) + 1;
+        for word in body[..16 << 10].chunks_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            word.copy_from_slice(&x.to_le_bytes());
+        }
         objs.put_object_bytes(ds, key, &body, ObjectCondition::Missing, b"")
     };
     let booked = || -> Result<u64> { Ok(node.quota_enforcer().usage(&scope)?.logical_bytes) };
@@ -308,12 +318,53 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
     let over_quota = refused()?;
     node.quota_runtime()
         .sync_from_quotas(&[quota("catalog-tenant", 0, 1 << 30)])?;
-    assert!((1..=2_048).any(|n| put(&format!("fill-{n}"), n).is_err()));
+    let filled = (1..=2_048)
+        .take_while(|&n| put(&format!("fill-{n}"), n).is_ok())
+        .count() as u16;
+    assert!(filled < 2_048, "the disk never filled");
     let full = refused()?;
     assert!(
-        over_quota.contains("quota") && !full.contains("quota"),
+        over_quota.contains("quota") && full.contains("no free slots"),
         "{over_quota} / {full}"
     );
+
+    // No slot is free: as many new bodies as were deleted fit in the room
+    // the old ones held, and then none is free again. Nothing else moves.
+    let filled = filled.min(64);
+    let kept = || -> Result<Vec<(String, Vec<u8>)>> {
+        let mut seen = Vec::new();
+        for object in objs.list_objects(ds, "k", None, 100)?.objects {
+            let mut body = Vec::new();
+            objs.get_range(&object, 0, object.size, &mut body)?;
+            seen.push((object.key, body));
+        }
+        Ok(seen)
+    };
+    let (names, usage) = (kept()?, booked()?);
+    assert!(!names.is_empty());
+    for n in 1..=filled {
+        objs.delete_object(ds, &format!("fill-{n}"), ObjectCondition::Any)?;
+    }
+    let admin = test_pki().admin(node.rpc_addr())?;
+    let mut again = 1;
+    let started = Instant::now();
+    while again <= filled {
+        match put(&format!("again-{again}"), filled + again) {
+            Ok(_) => again += 1,
+            Err(err) => {
+                assert!(started.elapsed().as_secs() < 30, "{again}/{filled}: {err}");
+                let mark_timeout_ms = 20_000;
+                admin.trigger_online_gc(OnlineGcRequest {
+                    mark_timeout_ms,
+                    dry_run: false,
+                })?;
+            }
+        }
+    }
+    let full = refused()?;
+    assert!(full.contains("no free slots"), "{full}");
+    assert_eq!(kept()?, names);
+    assert_eq!(booked()?, usage);
     node.shutdown()
 }
 

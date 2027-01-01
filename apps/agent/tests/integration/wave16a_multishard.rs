@@ -92,7 +92,10 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
     use contracts::controller::MediaClass;
     use gamja_agent::runtime::housekeeping::{NodeHousekeeping, NodeHousekeepingParams};
     use model::{DatasetId, ObjectCondition};
-    use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter, gc::OnlineGcConfig};
+    use pool::{
+        DiskSpec, MicroStoreConfig, MicroStoreRouter,
+        gc::{OnlineGcConfig, OnlineGcEngine},
+    };
     use std::{
         sync::{
             Arc,
@@ -125,7 +128,7 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
         }
         let housekeeping = NodeHousekeeping::new(NodeHousekeepingParams {
             router: router.clone(),
-            gc_config,
+            gc_config: gc_config.clone(),
             scrub_config: Default::default(),
             scrub_iops_limit: Default::default(),
         });
@@ -261,6 +264,81 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                     .commit_kv_ops(&[KvOp::Delete(&broken)], Duration::from_secs(5))?;
                 let repaired = collect(&[0])?;
                 assert!(healthy.3[1] > 0 && healthy.3[2] > 0 && repaired.3[0] > 0);
+                // Two different figures for a mark. The page limit is the
+                // smallest the bound estimate passes under; it is not what the
+                // mark holds. The held peak is what the node's memory budget
+                // charged beyond its idle level between the steps of a pass; the
+                // tables themselves are in an unlinked scratch file, which the
+                // budget does not see.
+                for (n, shard) in shards.iter().enumerate() {
+                    let marks = |pages: u64| -> Result<bool> {
+                        let config = OnlineGcConfig {
+                            max_mark_pages: pages,
+                            ..gc_config.clone()
+                        };
+                        let runtime = shard.runtime().clone();
+                        let engine = OnlineGcEngine::for_runtime(runtime, config)?;
+                        match engine.run_once(OnlineGcRequest {
+                            mark_timeout_ms: 30_000,
+                            dry_run: true,
+                        }) {
+                            Ok(_) => Ok(true),
+                            Err(model::Error::ResourceExhausted(why))
+                                if why.contains("scratch") =>
+                            {
+                                Ok(false)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    };
+                    let (mut short, mut enough) = (0, gc_config.max_mark_pages);
+                    assert!(marks(enough)?);
+                    while enough - short > 1 {
+                        let half = short + (enough - short) / 2;
+                        match marks(half)? {
+                            true => enough = half,
+                            false => short = half,
+                        }
+                    }
+                    let held = || -> usize {
+                        let stats = router.memory_budget().stats();
+                        stats.used_bytes - stats.cache_bytes
+                    };
+                    // A few KiB a step, so that the pass parks often.
+                    let parked = OnlineGcConfig {
+                        max_mark_pages: enough,
+                        max_bytes_per_sec: 4 << 20,
+                        ..gc_config.clone()
+                    };
+                    let runtime = shard.runtime().clone();
+                    let pass = OnlineGcEngine::for_runtime(runtime, parked)?;
+                    let (idle, mut peak) = (held(), 0);
+                    let started = std::time::Instant::now();
+                    let report = loop {
+                        let report = pass.run_once(OnlineGcRequest {
+                            mark_timeout_ms: 1,
+                            dry_run: false,
+                        })?;
+                        if report.ran {
+                            break report;
+                        }
+                        assert!(started.elapsed().as_secs() < 30, "shard={n} {peak}");
+                        peak = peak.max(held().saturating_sub(idle));
+                    };
+                    let scratch = report.detail.split("scratch_peak_bytes=").nth(1);
+                    let scratch: u64 = scratch.unwrap().parse().unwrap();
+                    assert!(
+                        0 < scratch && scratch <= enough * 4096,
+                        "shard={n} {scratch}"
+                    );
+                    assert!(peak >= 2 * 4096, "shard={n} {peak}");
+                    drop(pass);
+                    assert_eq!(held(), idle, "shard={n}");
+                    eprintln!(
+                        "budget_ms={mark_timeout_ms} shard={n} mark_page_limit={enough} \
+                         mark_held_peak_bytes={peak} mark_scratch_peak_bytes={scratch}"
+                    );
+                }
                 let snapshot = housekeeping.online_gc_snapshot();
                 eprintln!(
                     "budget_ms={mark_timeout_ms} idle={idle:?} healthy={healthy:?} repaired={repaired:?} \

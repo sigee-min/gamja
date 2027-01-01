@@ -197,25 +197,8 @@ pub(in crate::store) fn apply_split_transition(
             op.phase = TableSplitPhase::Sealing;
         }
         None if op.phase != TableSplitPhase::Purging => {
-            // Serialize the decision with FlipPartitionDirectory. A promotion alone
-            // is resumable and cannot authorize abandoning a replicated transfer.
-            if op.phase != TableSplitPhase::Aborting {
-                let groups = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
-                let target = REPLICA_GROUPS_TABLE
-                    .get_from(&groups, op.target_group.group_id.as_bytes().as_slice())?;
-                if target.is_none()
-                    && (op.source_group.members.len() != 1 || op.target_group.members.len() != 1)
-                {
-                    return Err(ApplyRejection::conflict("missing split target").into());
-                }
-                if target.is_some_and(|target| {
-                    crate::store::same_membership(&op.target_group.members, &target.members)
-                }) {
-                    return Err(
-                        ApplyRejection::conflict("split target membership unchanged").into(),
-                    );
-                }
-            }
+            // Serialized with FlipPartitionDirectory: after it the phase is
+            // Purging, and before it an abort leaves the directory as it was.
             op.phase = TableSplitPhase::Aborting;
         }
         _ => return Err(ApplyRejection::conflict("invalid split transition").into()),

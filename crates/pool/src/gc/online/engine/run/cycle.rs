@@ -29,6 +29,7 @@ struct CycleTelemetry {
     reclaimed_segments_total: u64,
     reclaimed_bytes_total: u64,
     expired_this_run: u64,
+    scratch_bytes: u64,
 }
 
 impl OnlineGcEngine {
@@ -115,6 +116,7 @@ impl OnlineGcEngine {
         // Phase 2: Safe Dead-Metadata Pruning + SlabFabric Compaction.
         self.update_pressure_state(disk_usage_pct, tier);
         pass.validate(self)?;
+        let scratch_bytes = marks.scratch_bytes();
         drop(marks);
         let (prune, plan) = pass.finish();
         let reclaim = self.reclaim_unreachable_segments(plan)?;
@@ -140,6 +142,7 @@ impl OnlineGcEngine {
             reclaimed_segments_total,
             reclaimed_bytes_total,
             expired_this_run,
+            scratch_bytes,
         }))
     }
 
@@ -184,10 +187,11 @@ impl OnlineGcEngine {
             retained_segments: retained,
             reclaimed_bytes: 0,
             detail: format!(
-                "dry_run: tier={} usage={}% threshold={}%",
+                "dry_run: tier={} usage={}% threshold={}% scratch_peak_bytes={}",
                 params.tier.as_str(),
                 params.disk_usage_pct,
                 params.threshold_pct,
+                marks.scratch_bytes(),
             ),
         })
     }
@@ -208,7 +212,7 @@ impl OnlineGcEngine {
             retained_segments: telemetry.reclaim.retained_segments,
             reclaimed_bytes: telemetry.reclaimed_bytes_total,
             detail: format!(
-                "online GC tier={} usage={}% threshold={}% compacted_slabs={} relocated_extents={} slab_reclaimed_bytes={} pruned_manifest_blocks={} released_slab_extents={} retired={} reclaimed_segments={} reclaimed_bytes={} cas_skipped={} partial_dead_bytes={} held_bytes={} expired_pins={} held_by={:?} unsized_slabs={:?} root_counts={:?}",
+                "online GC tier={} usage={}% threshold={}% compacted_slabs={} relocated_extents={} slab_reclaimed_bytes={} pruned_manifest_blocks={} released_slab_extents={} retired={} reclaimed_segments={} reclaimed_bytes={} cas_skipped={} partial_dead_bytes={} held_bytes={} expired_pins={} held_by={:?} unsized_slabs={:?} root_counts={:?} scratch_peak_bytes={}",
                 telemetry.tier.as_str(),
                 telemetry.disk_usage_pct,
                 telemetry.threshold_pct,
@@ -232,6 +236,7 @@ impl OnlineGcEngine {
                 telemetry.compact.held,
                 telemetry.compact.unsized_slabs,
                 telemetry.compact.roots,
+                telemetry.scratch_bytes,
             ),
         };
         self.state.lock().last_report = Some(report.clone());

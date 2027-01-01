@@ -5,12 +5,14 @@
 //! 2. Select an independent live target group for replicated sources (B6: fails closed if no independent
 //!    target exists outside the source group).
 //! 3. Persist `ControllerCommand::BeginTableSplit` in Raft BEFORE any fencing or target RPCs (B5).
-//! 4. Warm-copy `[split_key, end_key)` in `<= 4 MiB` pages through the target primary.
+//! 4. Warm-copy `[split_key, end_key)` in `<= 4 MiB` pages through the target primary. A resumed
+//!    split repeats it: the source range never shrinks before the target holds every body.
 //! 5. Conditionally fence source primary to `[start_key, split_key)` stamped with `op.owner_token`.
 //! 6. Stream authoritative post-fence catch-up pages (B4: reconciles deletions on target) and
 //!    verify the target group is sealed to `[split_key, end_key)` (B6).
 //! 7. Commit atomic `ControllerCommand::FlipPartitionDirectory` transitioning `TableSplitOp` to
 //!    `Purging`. On `OutcomeUnknown`, NEVER unfence source — defer to deterministic reconciliation.
+//!    A preparation that is refused commits `AbortTableSplit` before the source is restored.
 //! 8. Drain `purge_fenced_out_split_range` across write-budget continuation cursors until
 //!    `complete == true` (P2), clear source `owner_token`, and commit `CompleteTableSplit`.
 
@@ -23,8 +25,8 @@ pub mod test_support;
 use stream::stream_range_snapshot;
 
 pub(crate) use reconcile::{
-    InFlightSplitGuard, abort_and_unfence_split, reconcile_all_table_splits, reconcile_table_split,
-    resolve_target_primary,
+    InFlightSplitGuard, abort_and_unfence_split, abort_split, reconcile_all_table_splits,
+    reconcile_table_split, resolve_target_primary,
 };
 
 use crate::{
@@ -380,19 +382,15 @@ fn drive_split(
         check(&split_op)?;
         if split_op.phase == TableSplitPhase::Preparing {
             source_client.sync_table_schema(&schema)?;
-            // A recovering controller skips the mutable warm pass. The fenced
-            // authoritative stream replaces it and can resume from page receipts.
-            if caller.is_some() {
-                stream_range_snapshot(
-                    &source_client,
-                    &target_client,
-                    split_op.table_id,
-                    split_op.op_id,
-                    &split_key,
-                    source_range.end_key.as_deref(),
-                    || check(&split_op),
-                )?;
-            }
+            stream_range_snapshot(
+                &source_client,
+                &target_client,
+                split_op.table_id,
+                split_op.op_id,
+                &split_key,
+                source_range.end_key.as_deref(),
+                || check(&split_op),
+            )?;
             check(&split_op)?;
             // 2. Conditionally fence source primary to lower half [start_key, split_key).
             source_client.seal_split_range(
@@ -405,6 +403,8 @@ fn drive_split(
                 )
                 .with_op_id(split_op.op_id),
             )?;
+            #[cfg(feature = "test-support")]
+            test_support::interrupt(test_support::Stop::Fenced)?;
             // 3. Authoritative post-fence catch-up (B4: reconciles deletions on target) + seal targets (B6).
             stream_range_snapshot(
                 &source_client,
@@ -444,9 +444,10 @@ fn drive_split(
     })();
 
     if let Err(err) = prepare_res {
-        // FlipPartitionDirectory was never proposed: abort in Raft and conditionally unfence source.
-        if binding.is_none() {
-            let _ = abort_and_unfence_split(consensus, &split_op, &source_client);
+        // Nothing was published. A replicated split keeps an interruption for
+        // the reconciler and gives up only on what a retry would meet again.
+        if binding.is_none() || refused(&err) {
+            let _ = abort_split(consensus, &split_op);
         }
         return Err(err);
     }
@@ -537,6 +538,18 @@ fn drive_split(
             Err(err)
         }
     }
+}
+
+fn refused(err: &ProposeError) -> bool {
+    matches!(
+        err,
+        ProposeError::Other(
+            Error::NotFound
+                | Error::InvalidArgument(_)
+                | Error::Corruption(_)
+                | Error::ResourceExhausted(_)
+        )
+    )
 }
 
 pub(crate) fn build_split_directory(
