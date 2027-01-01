@@ -68,50 +68,6 @@ impl Config {
             connection_timeout: Duration::from_secs(30),
         }
     }
-    pub(crate) fn policy_digest(&self) -> [u8; 32] {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"gamja-nfs-handoff-policy-v1");
-        hash.update(&[u8::from(self.root_squash), u8::from(self.read_only)]);
-        hash.update(&(self.lease.as_nanos() as u64).to_be_bytes());
-        for value in [
-            self.max_record_bytes as u64,
-            self.max_reply_bytes as u64,
-            self.max_io_bytes as u64,
-        ] {
-            hash.update(&value.to_be_bytes());
-        }
-        let mut peers = self.allowed_peers.clone();
-        peers.sort_unstable();
-        peers.dedup();
-        for peer in peers {
-            match peer {
-                IpAddr::V4(ip) => {
-                    hash.update(&[4]);
-                    hash.update(&ip.octets());
-                }
-                IpAddr::V6(ip) => {
-                    hash.update(&[6]);
-                    hash.update(&ip.octets());
-                }
-            }
-        }
-        let mut cidrs = self.allowed_peer_cidrs.clone();
-        cidrs.sort_unstable();
-        cidrs.dedup();
-        for (net, prefix) in cidrs {
-            match net {
-                IpAddr::V4(ip) => {
-                    hash.update(&[14, prefix]);
-                    hash.update(&ip.octets());
-                }
-                IpAddr::V6(ip) => {
-                    hash.update(&[16, prefix]);
-                    hash.update(&ip.octets());
-                }
-            }
-        }
-        *hash.finalize().as_bytes()
-    }
     pub fn allows_peer(&self, peer: IpAddr) -> bool {
         if self.allowed_peers.contains(&peer) {
             return true;

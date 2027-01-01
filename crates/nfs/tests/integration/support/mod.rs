@@ -21,49 +21,14 @@ use std::{
     io::{Read, Write},
     net::TcpStream,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub fn mem_tables() -> PlatformTableClient {
     PlatformTableClient::from_unified(Arc::new(MemTable::new()))
-}
-
-#[derive(Default)]
-pub struct WriteGate {
-    state: Mutex<(bool, bool)>,
-    changed: Condvar,
-}
-impl WriteGate {
-    pub fn wait(&self) {
-        let mut s = self.state.lock().unwrap();
-        s.0 = true;
-        self.changed.notify_all();
-        while !s.1 {
-            s = self.changed.wait(s).unwrap();
-        }
-    }
-    pub fn release(&self) {
-        self.state.lock().unwrap().1 = true;
-        self.changed.notify_all();
-    }
-    pub fn wait_entered(&self) -> bool {
-        let dl = Instant::now() + Duration::from_secs(2);
-        let mut s = self.state.lock().unwrap();
-        while !s.0 {
-            let Some(rem) = dl.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            let (next, res) = self.changed.wait_timeout(s, rem).unwrap();
-            s = next;
-            if res.timed_out() {
-                break;
-            }
-        }
-        s.0
-    }
 }
 
 /// Thin fault-injection and observation wrapper over the real `pool::Files` engine via `RemoteExport`.
@@ -72,15 +37,7 @@ pub struct RealNfsFs {
     _pool: pool::Pool,
     inner: Arc<RemoteExport>,
     open_counts: Mutex<BTreeMap<u64, usize>>,
-    pub read_gate: Mutex<Option<Arc<WriteGate>>>,
     write_checked_calls: AtomicUsize,
-}
-
-fn wait_gate(gate: &Mutex<Option<Arc<WriteGate>>>) {
-    let g = gate.lock().unwrap().clone();
-    if let Some(g) = g {
-        g.wait();
-    }
 }
 
 impl Default for RealNfsFs {
@@ -118,7 +75,6 @@ impl RealNfsFs {
             _pool: pool,
             inner,
             open_counts: Mutex::new(BTreeMap::new()),
-            read_gate: Mutex::new(None),
             write_checked_calls: AtomicUsize::new(0),
         }
     }
@@ -205,7 +161,6 @@ impl FileSystem for RealNfsFs {
         self.inner.rename(from, src, to, dst)
     }
     fn read(&self, inode: u64, off: u64, out: &mut [u8]) -> Result<usize> {
-        wait_gate(&self.read_gate);
         self.inner.read(inode, off, out)
     }
     fn write_checked(

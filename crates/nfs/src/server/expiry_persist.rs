@@ -17,7 +17,6 @@ const MAX_PENDING_PERSIST_BATCHES: usize = 256;
 
 pub(super) enum ExpiryMsg {
     Persist(PendingExpiryPersist),
-    Flush(mpsc::SyncSender<()>),
     Stop,
 }
 
@@ -45,9 +44,6 @@ impl ExpiryPersister {
         while let Ok(msg) = rx.recv() {
             match msg {
                 ExpiryMsg::Persist(pending) => persist_or_fence(pending, &shared),
-                ExpiryMsg::Flush(ack) => {
-                    let _ = ack.send(());
-                }
                 ExpiryMsg::Stop => break,
             }
         }
@@ -71,16 +67,6 @@ impl ExpiryPersister {
             return;
         }
         persist_or_fence(pending, shared);
-    }
-
-    pub(super) fn flush(&self) {
-        let tx = self.tx.lock().clone();
-        if let Some(tx) = tx {
-            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-            if tx.send(ExpiryMsg::Flush(ack_tx)).is_ok() {
-                let _ = ack_rx.recv();
-            }
-        }
     }
 
     pub(super) fn stop(&self) {

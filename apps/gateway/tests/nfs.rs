@@ -288,17 +288,14 @@ fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> R
         mount_tables(&mem_tables),
         vec![share_container("dataset-20", 20, 0)],
     )?;
-    let gw = NfsGatewayNode::start(
-        gw_cfg(
-            agent.address(),
-            &client_tls_dir,
-            20,
-            Some(20),
-            "127.0.0.0/8",
-            true,
-        ),
-        None,
-    )?;
+    let gw = NfsGatewayNode::start(gw_cfg(
+        agent.address(),
+        &client_tls_dir,
+        20,
+        Some(20),
+        "127.0.0.0/8",
+        true,
+    ))?;
 
     let mut probe = TcpStream::connect(gw.metrics_addr().unwrap())?;
     probe.write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
@@ -333,19 +330,16 @@ fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> R
         rw.status == 0
             && matches!(&rw.results[2].data, ResOpData::Read { data, .. } if data == b"nfs-over-msa")
     );
-    let _handoff = gw.freeze_and_shutdown()?;
+    gw.shutdown()?;
 
-    let denied = NfsGatewayNode::start(
-        gw_cfg(
-            agent.address(),
-            &client_tls_dir,
-            20,
-            Some(20),
-            "10.250.0.0/16",
-            false,
-        ),
-        None,
-    )?;
+    let denied = NfsGatewayNode::start(gw_cfg(
+        agent.address(),
+        &client_tls_dir,
+        20,
+        Some(20),
+        "10.250.0.0/16",
+        false,
+    ))?;
     let mut blk = TcpStream::connect(denied.nfs_addr())?;
     blk.set_read_timeout(Some(Duration::from_secs(2)))?;
     assert_eq!(blk.read(&mut [0u8; 1]).unwrap_or(0), 0);
@@ -421,7 +415,6 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
             "127.0.0.1/32",
             false,
         ),
-        None,
         Some(ctx),
     )?;
     let mut rpc = Rpc::connect(gw.nfs_addr());
@@ -611,7 +604,6 @@ fn check_projection_mountpoint_collision(catalog_collision: bool) -> Result<()> 
             "127.0.0.1/32",
             false,
         ),
-        None,
         Some(projection),
     )?;
     let mut rpc = Rpc::connect(gw.nfs_addr());
@@ -739,17 +731,14 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
         mount_tables(&mem_tables),
         vec![share_container("team-share", 41, 1)],
     )?;
-    let gw = NfsGatewayNode::start(
-        gw_cfg(
-            agent.address(),
-            &client_tls_dir,
-            40,
-            Some(40),
-            "127.0.0.0/8",
-            false,
-        ),
-        None,
-    )?;
+    let gw = NfsGatewayNode::start(gw_cfg(
+        agent.address(),
+        &client_tls_dir,
+        40,
+        Some(40),
+        "127.0.0.0/8",
+        false,
+    ))?;
 
     let mut rpc = Rpc::connect(gw.nfs_addr());
     let cid = rpc.handshake(b"gw-nfs-standard-quarantine");
@@ -960,17 +949,14 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
         vec![share_container("team-share", 51, 1)],
     )?;
 
-    let gw = NfsGatewayNode::start(
-        gw_cfg(
-            agent.address(),
-            &client_tls_dir,
-            50,
-            Some(50),
-            "127.0.0.0/8",
-            false,
-        ),
-        None,
-    )?;
+    let gw = NfsGatewayNode::start(gw_cfg(
+        agent.address(),
+        &client_tls_dir,
+        50,
+        Some(50),
+        "127.0.0.0/8",
+        false,
+    ))?;
     assert!(!gw.security_synced());
 
     let mut rpc = Rpc::connect(gw.nfs_addr());

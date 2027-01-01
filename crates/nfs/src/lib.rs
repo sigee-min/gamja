@@ -10,5 +10,4 @@ pub mod wire;
 
 pub use filesystem::FileSystem;
 pub use server::{Config, RunningServer, Server};
-pub use state::HandoffToken;
 pub use wire::{NfsError, Result};

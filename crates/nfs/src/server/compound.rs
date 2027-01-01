@@ -210,10 +210,7 @@ impl CompoundExecutor<'_> {
         shared: &Shared,
         trace: Option<&Trace>,
     ) -> io::Result<Option<Vec<u8>>> {
-        if shared.admission.is_paused()
-            || shared.fenced.load(Ordering::Acquire)
-            || !shared.grace_cleared.load(Ordering::Acquire)
-        {
+        if shared.fenced.load(Ordering::Acquire) || !shared.grace_cleared.load(Ordering::Acquire) {
             return Ok(None);
         }
         let Ok(call) = rpc::decode_borrowed(bytes) else {
@@ -233,35 +230,6 @@ impl CompoundExecutor<'_> {
             .execute_with_expiry(call.body);
         Ok(Some(rpc::accepted(call.xid, 0, &reply)))
     }
-}
-
-pub(super) fn paused(bytes: &[u8]) -> Vec<u8> {
-    let mut input = Decoder::new(bytes);
-    let tag = match input.opaque(1024) {
-        Ok(tag) => tag,
-        Err(_) => return response(BADXDR, b"", 0, &[]),
-    };
-    if input.u32() != Ok(0) {
-        return response(MINOR_VERS_MISMATCH, tag, 0, &[]);
-    }
-    let count = match input.u32() {
-        Ok(n) if n <= 64 => n,
-        _ => return response(BADXDR, tag, 0, &[]),
-    };
-    if count == 0 {
-        return response(DELAY, tag, 0, &[]);
-    }
-    let op = match input.u32() {
-        Ok(n) => n,
-        Err(_) => return response(BADXDR, tag, 0, &[]),
-    };
-    let mut out = Encoder::default();
-    out.u32(op);
-    out.u32(DELAY);
-    if op == 34 {
-        out.bitmap(0);
-    }
-    response(DELAY, tag, 1, &out.bytes)
 }
 
 pub(super) fn response(status: u32, tag: &[u8], count: u32, results: &[u8]) -> Vec<u8> {

@@ -1,7 +1,6 @@
 //! Bounded lease state and durable restart identities. No inode/path catalog is cached here.
 mod client;
 mod control;
-pub(crate) mod handoff;
 mod lease;
 mod locks;
 pub mod persistence;
@@ -10,7 +9,6 @@ mod types;
 use crate::wire::*;
 use contracts::table::PlatformTableClient;
 use control::{Control, random, validate_limits};
-pub use handoff::HandoffToken;
 pub(crate) use lease::PendingExpiryPersist;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -23,17 +21,7 @@ pub use types::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ServingLifecycle {
     Active,
-    Frozen { id: [u8; 16], digest: [u8; 32] },
     Fenced,
-}
-
-impl ServingLifecycle {
-    pub(crate) fn frozen_id(self) -> Option<[u8; 16]> {
-        match self {
-            Self::Frozen { id, .. } => Some(id),
-            Self::Active | Self::Fenced => None,
-        }
-    }
 }
 
 pub struct State {
@@ -63,7 +51,6 @@ pub struct State {
     persistence: persistence::Persistence,
     export: [u8; 16],
     owner_instance: [u8; 16],
-    handoff_sequence: u64,
     lifecycle: ServingLifecycle,
 }
 
@@ -92,12 +79,11 @@ impl State {
         lease: Duration,
     ) -> Result<Self> {
         validate_limits(max_clients, max_states, lease)?;
-        let loaded = persistence.load_control_with_incarnations()?;
+        let loaded = persistence.load_control()?;
         let (record, recovery_incarnations) = match loaded {
             Some((bytes, incs)) => (Some(Control::decode(&bytes, export)?), incs),
             None => (None, HashMap::new()),
         };
-        let stale_handoff = record.as_ref().and_then(|record| record.frozen);
         let (secret, epoch, recovery) = if let Some(record) = record {
             (
                 record.secret,
@@ -140,13 +126,9 @@ impl State {
             persistence,
             export,
             owner_instance: random()?,
-            handoff_sequence: 0,
             lifecycle: ServingLifecycle::Active,
         };
         state.persist()?;
-        if let Some(id) = stale_handoff {
-            let _ = state.persistence.remove_handoff(id);
-        }
         Ok(state)
     }
 
@@ -155,9 +137,8 @@ impl State {
             export: self.export,
             secret: self.secret,
             epoch: self.epoch,
-            sequence: self.handoff_sequence,
+            sequence: 0,
             owner: self.owner_instance,
-            frozen: self.lifecycle.frozen_id(),
             identities: self.recovery.union(&self.confirmed).copied().collect(),
         }
     }
@@ -180,7 +161,6 @@ impl State {
     pub(crate) fn ensure_serving(&self) -> Result<()> {
         match self.lifecycle {
             ServingLifecycle::Active => Ok(()),
-            ServingLifecycle::Frozen { .. } => Err(NfsError(DELAY)),
             ServingLifecycle::Fenced => Err(NfsError(IO)),
         }
     }
