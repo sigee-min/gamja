@@ -14,7 +14,7 @@ mod throttle;
 
 use super::slab::{SlabFabric, StripeRecord};
 use contracts::{
-    replication::{BrakeReason, ReconcilePolicy, ReconcileReport, StripeHealth},
+    replication::{BrakeReason, ReconcilePolicy, ReconcileReport},
     slab::SlabRef,
 };
 use model::{BandwidthBucket, Result};
@@ -116,37 +116,6 @@ impl SelfHealer {
 
     pub fn last_report(&self) -> Option<ReconcileReport> {
         self.state.lock().last_report.clone()
-    }
-
-    /// Inspect one slab's current shard health without modifying any state.
-    pub fn inspect_slab_health(&self, slab_id: SlabRef) -> Result<StripeHealth> {
-        let stripes = self.fabric.directory().slab_stripes(slab_id);
-        let Some(first) = stripes.first() else {
-            return Err(model::Error::NotFound);
-        };
-        let snapshot = SweepSnapshot::capture(&self.fabric)?;
-        let probe = probe_slab(
-            &self.fabric,
-            slab_id,
-            &stripes,
-            &snapshot,
-            self.policy.verify_checksums_on_scrub,
-        )?;
-        if probe.corrupt_online.is_empty() && probe.missing_or_unreachable.is_empty() {
-            return Ok(StripeHealth::Healthy);
-        }
-        if first.header.profile.is_recoverable(&probe.present)? {
-            Ok(StripeHealth::Degraded {
-                missing_shards: probe.missing_or_unreachable,
-                corrupt_shards: probe.corrupt_online,
-                recoverable: true,
-            })
-        } else {
-            Ok(StripeHealth::Unrecoverable {
-                missing_shards: probe.missing_or_unreachable,
-                corrupt_shards: probe.corrupt_online,
-            })
-        }
     }
 
     /// Execute one bounded self-healing sweep tick against `self.fabric`.
