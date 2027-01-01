@@ -1,6 +1,5 @@
 import type * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
-import { Name } from '@/components/shared/Name';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -18,18 +17,10 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table';
 import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { BranchRef, MergeReport, MergeStrategy } from '@/lib/types';
-import { changeText, formatDiffKey, VersionText } from './BranchDiffDialog';
+import { BranchComparisonTable } from './BranchComparisonTable';
 
 export interface BranchMergeDialogProps {
   source: BranchRef | null;
@@ -120,41 +111,11 @@ function MergeConflictDetails({ report }: { report: MergeReport }) {
           aria-label={t('adminDataView.branches.conflicts', { n: number(report.conflicts.length) })}
           tabIndex={0}
         >
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t('adminDataView.branches.col_key')}</TableHead>
-                <TableHead>{t('adminDataView.branches.col_change')}</TableHead>
-                <TableHead>{t('adminDataView.branches.col_version_branch')}</TableHead>
-                <TableHead>
-                  {t('adminDataView.branches.col_version_in', { target: report.target_branch })}
-                </TableHead>
-                <TableHead>{t('adminDataView.branches.col_version_before')}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {report.conflicts.map((conflict) => {
-                const label = formatDiffKey(conflict.key);
-                return (
-                  <TableRow key={label}>
-                    <TableCell>
-                      <Name row>{label}</Name>
-                    </TableCell>
-                    <TableCell>{changeText(conflict.change)}</TableCell>
-                    <TableCell>
-                      <VersionText etag={conflict.branch_etag} />
-                    </TableCell>
-                    <TableCell>
-                      <VersionText etag={conflict.main_etag} />
-                    </TableCell>
-                    <TableCell>
-                      <VersionText etag={conflict.base_etag} />
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
+          <BranchComparisonTable
+            entries={report.conflicts}
+            target={report.target_branch}
+            mode="conflicts"
+          />
         </div>
       )}
     </div>

@@ -1,5 +1,4 @@
 import { ArrowRight } from 'lucide-react';
-import { Name } from '@/components/shared/Name';
 import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { ErrorState } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -18,45 +17,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table';
 import type { Settled } from '@/lib/api';
 import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import type { BranchDiffEntry, BranchDiffKind, BranchRef, DiffKey } from '@/lib/types';
+import type { BranchDiffEntry, BranchDiffKind, BranchRef } from '@/lib/types';
+import { BranchComparisonTable } from './BranchComparisonTable';
 import { BRANCH_DIFF_REQUEST_LIMIT } from './useAdminBranches';
-
-export function formatDiffKey(key: DiffKey): string {
-  switch (key.service) {
-    case 's3':
-      return key.version_id
-        ? `${key.bucket}/${key.key}@${key.version_id}`
-        : `${key.bucket}/${key.key}`;
-    case 'table':
-      return `${key.table}:${JSON.stringify(key.pk)}`;
-    case 'rdb':
-      return `${key.table}:${JSON.stringify(key.pk)}`;
-  }
-}
-
-export function changeText(change: BranchDiffKind): string {
-  return t(`adminDataView.branches.change_${change}`);
-}
-
-/** A content hash: enough of it to compare two cells, all of it on hover. */
-export function VersionText({ etag }: { etag: string | null | undefined }) {
-  return (
-    <span title={etag ?? undefined} className="block truncate font-code md:max-w-20">
-      {etag ?? '-'}
-    </span>
-  );
-}
 
 export interface BranchDiffDialogProps {
   source: BranchRef | null;
@@ -155,42 +121,7 @@ function BranchDiffResults({ entries, target }: { entries: BranchDiffEntry[]; ta
       )}
       <div className="overflow-hidden rounded-lg border border-line">
         <div className="@container max-h-[50dvh] overflow-y-auto">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t('adminDataView.branches.col_key')}</TableHead>
-                <TableHead>{t('adminDataView.branches.col_change')}</TableHead>
-                <TableHead>{t('adminDataView.branches.col_version_branch')}</TableHead>
-                <TableHead>{t('adminDataView.branches.col_version_in', { target })}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {paged.rows.map((entry) => {
-                const label = formatDiffKey(entry.key);
-                return (
-                  <TableRow key={label}>
-                    <TableCell>
-                      <Name row>{label}</Name>
-                    </TableCell>
-                    <TableCell>
-                      {changeText(entry.change)}
-                      {(entry.main_etag ?? null) !== (entry.base_etag ?? null) && (
-                        <div className="text-xs font-semibold">
-                          {t('adminDataView.branches.changed_too', { target })}
-                        </div>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      <VersionText etag={entry.branch_etag} />
-                    </TableCell>
-                    <TableCell>
-                      <VersionText etag={entry.main_etag} />
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
+          <BranchComparisonTable entries={paged.rows} target={target} mode="diff" />
         </div>
         <PaginationBar {...paged.barProps} />
       </div>
