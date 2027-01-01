@@ -4,7 +4,7 @@
 use super::{
     format::{SegmentHeader, SlabDescribePayload, SlabShardStripeFrame, SlabShardStripeLocation},
     store::{SlabConfig, SlabFabric},
-    transport::{LocalSlabShard, ShardTransport},
+    transport::{Answer, LocalSlabShard, ShardTransport, Survey},
 };
 use arc_swap::ArcSwap;
 use contracts::{
@@ -208,16 +208,19 @@ impl BlockTransport {
     /// delete a fragment between admission and the disk operation.
     fn while_open<T>(
         &self,
+        copy: bool,
         slabs: impl IntoIterator<Item = SlabRef>,
         write: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let state = self.allocations.load();
         let projected = state.as_ref().map(|cas| cas.forwards.read());
-        if projected
-            .as_ref()
-            .is_some_and(|order| slabs.into_iter().any(|slab| order.retired(slab)))
-        {
-            return Err(Error::conflict("retired slab"));
+        if projected.as_ref().is_some_and(|order| {
+            slabs.into_iter().any(|slab| match copy {
+                true => order.retired(slab),
+                false => order.sealed(slab),
+            })
+        }) {
+            return Err(Error::conflict("the slab takes no new stripe"));
         }
         write()
     }
@@ -239,6 +242,23 @@ impl BlockTransport {
     }
 }
 
+impl BlockTransport {
+    fn write_one(&self, copy: bool, item: SlabAppendItem<'_>) -> Result<u64> {
+        self.while_open(copy, [item.slab_id], || {
+            let entry = self.healthy_entry(item.replica)?;
+            self.run_disk_op(&entry, || {
+                entry.slab_region.append_stripe(
+                    item.slab_id,
+                    item.shard_index,
+                    item.segment_header,
+                    item.stripe_header,
+                    item.data,
+                )
+            })
+        })
+    }
+}
+
 impl SlabShardIo for BlockTransport {
     fn append_stripe(
         &self,
@@ -249,22 +269,39 @@ impl SlabShardIo for BlockTransport {
         stripe_header: &[u8],
         data: &[u8],
     ) -> Result<u64> {
-        self.while_open([slab_id], || {
-            let entry = self.healthy_entry(replica)?;
-            self.run_disk_op(&entry, || {
-                entry.slab_region.append_stripe(
-                    slab_id,
-                    shard_index,
-                    segment_header,
-                    stripe_header,
-                    data,
-                )
-            })
-        })
+        let item = SlabAppendItem {
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        };
+        self.write_one(false, item)
+    }
+
+    fn copy_stripe(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabRef,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        let item = SlabAppendItem {
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        };
+        self.write_one(true, item)
     }
 
     fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
-        self.while_open(items.iter().map(|item| item.slab_id), || {
+        self.while_open(false, items.iter().map(|item| item.slab_id), || {
             let mut grouped: BTreeMap<ReplicaId, Vec<(usize, &SlabAppendItem<'_>)>> =
                 BTreeMap::new();
             for (idx, item) in items.iter().enumerate() {
@@ -317,7 +354,7 @@ impl SlabShardIo for BlockTransport {
         offset: u64,
         data: &[u8],
     ) -> Result<()> {
-        self.while_open([slab_id], || {
+        self.while_open(true, [slab_id], || {
             let entry = self.healthy_entry(replica)?;
             self.run_disk_op(&entry, || {
                 entry
@@ -342,6 +379,17 @@ impl ShardTransport for BlockTransport {
 
     fn is_local_disk(&self, replica: ReplicaId) -> bool {
         self.owns_replica(replica)
+    }
+
+    fn survey_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Answer> {
+        // Read before the stripes: projecting a seal waits for every write that
+        // was admitted without it, and later ones are refused.
+        let state = self.allocations.load();
+        let sealed = state
+            .as_ref()
+            .is_some_and(|cas| cas.forwards.read().sealed(slab_id));
+        let found = self.describe_slab(replica, slab_id)?;
+        Ok(Answer::Held(Survey { sealed, found }))
     }
 
     fn describe_slab(

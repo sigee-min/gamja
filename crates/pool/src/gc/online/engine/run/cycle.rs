@@ -208,7 +208,7 @@ impl OnlineGcEngine {
             retained_segments: telemetry.reclaim.retained_segments,
             reclaimed_bytes: telemetry.reclaimed_bytes_total,
             detail: format!(
-                "online GC tier={} usage={}% threshold={}% compacted_slabs={} relocated_extents={} slab_reclaimed_bytes={} pruned_manifest_blocks={} released_slab_extents={} retired={} reclaimed_segments={} reclaimed_bytes={} cas_skipped={} partial_dead_bytes={} held_bytes={} expired_pins={} held_by={:?} root_counts={:?}",
+                "online GC tier={} usage={}% threshold={}% compacted_slabs={} relocated_extents={} slab_reclaimed_bytes={} pruned_manifest_blocks={} released_slab_extents={} retired={} reclaimed_segments={} reclaimed_bytes={} cas_skipped={} partial_dead_bytes={} held_bytes={} expired_pins={} held_by={:?} unsized_slabs={:?} root_counts={:?}",
                 telemetry.tier.as_str(),
                 telemetry.disk_usage_pct,
                 telemetry.threshold_pct,
@@ -230,6 +230,7 @@ impl OnlineGcEngine {
                     .fold(0u64, u64::saturating_add),
                 telemetry.expired_this_run,
                 telemetry.compact.held,
+                telemetry.compact.unsized_slabs,
                 telemetry.compact.roots,
             ),
         };

@@ -8,6 +8,7 @@ use super::{
     cas::CasIndex,
     cas_pins::SlabWritePinGuard,
     codec::DeltaIndex,
+    compaction::Listing,
     format::SlabBinding,
     packer::{PackedStripe, StripePacker, replica_slab_prefix},
     reader::{ReadOpts, ReadStats, Reader},
@@ -169,8 +170,8 @@ pub struct SlabFabric {
     pub(super) restore: Mutex<()>,
     /// Where the last pass over the shards of replaced disks stopped.
     pub(super) released_after: Mutex<Option<(ReplicaId, SlabRef, u8)>>,
-    /// Where the last pass over the slabs of the other members' disks stopped.
-    pub(super) listed_after: Mutex<Option<(ReplicaId, SlabRef)>>,
+    /// How far the slab lists of the other members' disks are read.
+    pub(super) listing: Mutex<Listing>,
     pub(super) cached_volume_capacity: AtomicU64,
     pub(super) replica_prefix: u32,
     pub(super) next_local_seq: Arc<AtomicU32>,
@@ -278,7 +279,7 @@ impl SlabFabric {
             config: shared_config,
             restore: Mutex::new(()),
             released_after: Mutex::default(),
-            listed_after: Mutex::default(),
+            listing: Mutex::default(),
             admission: RwLock::new(PlacementAdmission {
                 generation: PlacementGeneration::new(),
                 blocked: false,
@@ -308,6 +309,7 @@ impl SlabFabric {
             origin,
             metrics: WriteMetrics::default(),
         };
+        fabric.forget_listing();
         fabric.load_forwards()?;
         if fabric.wal.is_some() {
             fabric.nominate_unpublished_tails()?;
@@ -380,9 +382,25 @@ impl SlabFabric {
         }
         let cached_map = resolve_cluster_map(&targets, cluster_map)?;
         let fault_tolerance = usize::from(targets.len() >= 2);
+        // Each disk with whether it is silent; draining changes no content.
+        let health = |targets: &[ReplicaTarget]| -> BTreeMap<_, _> {
+            let disks = targets.iter();
+            disks.map(|t| (t.replica, t.unhealthy)).collect()
+        };
+        let before = health(&self.targets_snapshot());
+        let after = health(&targets);
         self.rotate_placement(|admission| {
             self.install_targets(admission, targets, cached_map, fault_tolerance, false);
         });
+        if before != after {
+            // A disk that is new or back may hold what no list showed.
+            let back: BTreeSet<_> = after
+                .iter()
+                .filter(|&(disk, &silent)| !silent && before.get(disk) != Some(&false))
+                .map(|(&disk, _)| disk)
+                .collect();
+            self.relist(&back);
+        }
         Ok(())
     }
 
@@ -531,6 +549,7 @@ impl SlabFabric {
             self.slab_plans.lock().clear();
             admission.advance(admission.blocked);
         });
+        self.forget_listing();
     }
 
     /// Held while new fragments on `disks` are published. A write placed on a

@@ -11,6 +11,7 @@ use gamja_agent::test_support::replicated_pair;
 use replicated_pair::{K4ReplicatedAgentPair, k4_storage};
 
 use contracts::{
+    agent::{AgentAdmin, OnlineGcRequest},
     headers,
     stack_rpc::mutation::{Action, MutationContext},
 };
@@ -201,6 +202,52 @@ fn sync_follower(pair: &K4ReplicatedAgentPair) -> model::Result<()> {
         assert!(replica.runtime().projected_order() >= committed);
     }
     Ok(())
+}
+
+/// The deletes give the datasets' bytes back at once; the bodies stay until a
+/// collection is asked for.
+fn delete_then_collect(
+    agents: &[&gamja_agent::AgentNode],
+    sync: impl Fn() -> model::Result<()>,
+) -> model::Result<()> {
+    sync()?;
+    for agent in agents {
+        // Branches and the per-dataset byte counters.
+        let prefixes = &k4_storage::AGENT_ZERO_RESIDUAL_PREFIXES[2..];
+        let owed = logical_bytes(agent)? + rows(agent, prefixes)?;
+        assert_eq!(owed, 0, "logical credit right after the deletes");
+    }
+    agents[0].retire_pending_datasets(256)?;
+    AgentAdmin::trigger_online_gc(&agents[0].agent_admin(), OnlineGcRequest::default())?;
+    sync()?;
+    for agent in agents {
+        let all = k4_storage::AGENT_ZERO_RESIDUAL_PREFIXES;
+        let live = agent.slab_fabric().cas_index().live_bytes();
+        let left = (rows(agent, all)?, live);
+        assert_eq!(left, (0, 0), "physical reclaim after the collection");
+        k4_storage::assert_zero_residual_storage(agent, all)?;
+    }
+    Ok(())
+}
+
+fn logical_bytes(agent: &gamja_agent::AgentNode) -> model::Result<u64> {
+    let mut bytes = 0;
+    for shard in agent.microstore_router().shards().iter() {
+        bytes += shard.durable_dataset_bytes_all()?.values().sum::<u64>();
+    }
+    Ok(bytes)
+}
+
+fn rows(agent: &gamja_agent::AgentNode, prefixes: &[&[u8]]) -> model::Result<u64> {
+    let mut rows = 0;
+    for shard in agent.microstore_router().shards().iter() {
+        let snapshot = shard.snapshot()?;
+        for prefix in prefixes {
+            let found = snapshot.scan_prefix_iter(prefix, volume::tree::MAX_SCAN);
+            rows += found.count() as u64;
+        }
+    }
+    Ok(rows)
 }
 
 async fn exercise(restart: Option<(&std::path::Path, bool)>, standalone: bool) -> TestResult {
@@ -590,9 +637,10 @@ async fn exercise(restart: Option<(&std::path::Path, bool)>, standalone: bool) -
         if clustered {
             // The lifecycle leaves no residue, and its exact request counts precede the restart.
             let agent = single.take().unwrap();
-            let agent =
-                tokio::task::spawn_blocking(move || assert_no_residue(&agent).map(|()| agent))
-                    .await??;
+            let agent = tokio::task::spawn_blocking(move || {
+                delete_then_collect(&[&agent], || Ok(())).map(|()| agent)
+            })
+            .await??;
             let table_arn =
                 |ns, name| contracts::authz::Arn::table(REGION, ns, name).to_gamja_arn();
             let acme_arn = table_arn("acme", ACME_TABLE);
@@ -653,18 +701,12 @@ async fn exercise(restart: Option<(&std::path::Path, bool)>, standalone: bool) -
         .await?;
         tokio::task::spawn_blocking(move || -> model::Result<()> {
             if let Some(pair) = pair {
-                pair.primary().retire_pending_datasets(256)?;
-                sync_follower(&pair)?;
-                for agent in [pair.primary(), pair.follower()] {
-                    k4_storage::assert_zero_residual_storage(
-                        agent,
-                        k4_storage::AGENT_ZERO_RESIDUAL_PREFIXES,
-                    )?;
-                }
+                let agents = [pair.primary(), pair.follower()];
+                delete_then_collect(&agents, || sync_follower(&pair))?;
                 pair.shutdown()?;
             } else if let Some(agent) = single {
                 if standalone {
-                    assert_no_residue(&agent)?;
+                    delete_then_collect(&[&agent], || Ok(()))?;
                 }
                 agent.shutdown()?;
             }
@@ -1272,11 +1314,6 @@ async fn dynamo_call(
         .body(Bytes::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
     api.call(service, req).await
-}
-
-fn assert_no_residue(agent: &gamja_agent::AgentNode) -> model::Result<()> {
-    agent.retire_pending_datasets(256)?;
-    k4_storage::assert_zero_residual_storage(agent, k4_storage::AGENT_ZERO_RESIDUAL_PREFIXES)
 }
 
 type Tenant = (Arc<PublicClient>, StackRegistryServer);

@@ -345,6 +345,7 @@ impl OnlineGcEngine {
                 }
             };
             self.state.lock().slab = slab;
+            summary.unsized_slabs = fabric.unsized_slabs();
             compacted?;
         }
         Ok(summary)

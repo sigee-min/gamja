@@ -36,7 +36,8 @@ impl CasIndex {
         for shard in &self.slabs {
             let guard = shard.read();
             for (&id, u) in guard.iter() {
-                if !u.retired.load(Ordering::Acquire) && u.total_stored_bytes > 0 {
+                let recorded = !u.listed && u.total_stored_bytes > 0;
+                if !u.retired.load(Ordering::Acquire) && recorded {
                     slab_totals.push((id, u.total_stored_bytes));
                 }
             }

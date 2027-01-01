@@ -34,6 +34,10 @@ impl Runtime {
     pub fn set_follower_mode(&self) {
         let _retention = retention_change();
         let _ = self.lane.send(Event::Follow);
+        // Another member writes now: what the lists showed proves nothing.
+        if let Some(fabric) = self.pool().blob.fabric() {
+            fabric.forget_listing();
+        }
     }
     pub fn attach_quorum(&self, coordinator: Arc<replication::QuorumCoordinator>) -> Result<()> {
         self.require_healthy()?;

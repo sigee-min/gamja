@@ -85,6 +85,43 @@ where
     }
 }
 
+/// Turns on a route, handed out in the order asked. A short queue and a finite
+/// wait; who gets neither is answered `busy`.
+#[derive(Clone)]
+pub struct Gate {
+    turns: Arc<tokio::sync::Semaphore>,
+    waiting: Arc<tokio::sync::Semaphore>,
+    wait: std::time::Duration,
+    busy: &'static [u8],
+}
+
+impl Gate {
+    pub fn new(
+        turns: usize,
+        queue: usize,
+        wait: std::time::Duration,
+        busy: &'static [u8],
+    ) -> Self {
+        Self {
+            turns: Arc::new(tokio::sync::Semaphore::new(turns)),
+            waiting: Arc::new(tokio::sync::Semaphore::new(turns + queue)),
+            wait,
+            busy,
+        }
+    }
+
+    /// The permits of one turn, or the busy reply.
+    pub async fn enter(&self) -> std::result::Result<impl Send + 'static, &'static [u8]> {
+        let place = self.waiting.clone().try_acquire_owned();
+        let place = place.map_err(|_| self.busy)?;
+        let turn = tokio::time::timeout(self.wait, self.turns.clone().acquire_owned()).await;
+        match turn {
+            Ok(Ok(turn)) => Ok((place, turn)),
+            _ => Err(self.busy),
+        }
+    }
+}
+
 /// Declarative specification for one dynamically registered `:7000` RPC route.
 #[derive(Clone)]
 pub struct ExtensionRoute {
@@ -94,6 +131,7 @@ pub struct ExtensionRoute {
     rbac: ExtensionRbacPolicy,
     max_body_bytes: usize,
     blocking_polls: Option<fn() -> Error>,
+    gate: Option<Gate>,
     handler: Arc<dyn CustomRouteHandler>,
 }
 
@@ -112,8 +150,20 @@ impl ExtensionRoute {
             rbac,
             max_body_bytes: wire::MAX_MESSAGE,
             blocking_polls: None,
+            gate: None,
             handler,
         }
+    }
+
+    /// Serve only `gate`'s turns at once, taken before a request is admitted,
+    /// so one that waits holds no worker.
+    pub fn with_gate(mut self, gate: Gate) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    pub(crate) fn gate(&self) -> Option<&Gate> {
+        self.gate.as_ref()
     }
 
     /// Override the route's declared [`QosTier`] (`P0`, `P1`, or `P2`).

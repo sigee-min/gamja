@@ -6,7 +6,7 @@ use contracts::{
     replication::{Disks, ReplicaId},
     slab::{SlabRef, SlabShardIo},
 };
-use model::Result;
+use model::{Error, Result};
 use std::{collections::BTreeMap, path::PathBuf};
 
 pub use contracts::slab::SlabAppendItem as ShardAppendItem;
@@ -20,6 +20,55 @@ pub struct LocalSlabShard {
     pub path: PathBuf,
     pub size_bytes: u64,
 }
+
+/// What one disk says about a slab to a background asker.
+#[derive(Clone, Debug)]
+pub struct Survey {
+    /// The node has projected the seal: no stripe can be added on it any more.
+    pub sealed: bool,
+    pub found: Option<SlabDescribePayload>,
+}
+
+#[derive(Clone, Debug)]
+#[expect(clippy::large_enum_variant, reason = "a reply, moved once")]
+pub enum Answer {
+    /// The node serves as many background describes as it takes at once. It
+    /// says nothing about the disk or the slab.
+    Busy,
+    Held(Survey),
+}
+
+impl Answer {
+    /// The wire reply: one state byte, then the description if there is one.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let Self::Held(survey) = self else {
+            return Ok(vec![0]);
+        };
+        let mut out = vec![1 + u8::from(survey.sealed)];
+        if let Some(found) = &survey.found {
+            out.extend(found.encode()?);
+        }
+        Ok(out)
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let bad = || Error::corruption("bad slab survey reply");
+        let (&state, rest) = raw.split_first().ok_or_else(bad)?;
+        let sealed = match state {
+            0 if rest.is_empty() => return Ok(Self::Busy),
+            1 => false,
+            2 => true,
+            _ => return Err(bad()),
+        };
+        let found = (!rest.is_empty())
+            .then(|| SlabDescribePayload::decode(rest))
+            .transpose()?;
+        Ok(Self::Held(Survey { sealed, found }))
+    }
+}
+
+/// A member proof that met a busy node: it is tried again, not refused.
+pub(super) const BUSY: &str = "a holder is busy; retry";
 
 /// Transport abstraction for appending and `1-hop` range-reading slab shards.
 ///
@@ -51,6 +100,32 @@ pub trait ShardTransport: SlabShardIo {
     ) -> Result<Option<SlabDescribePayload>> {
         let _ = (replica, slab_id);
         Ok(None)
+    }
+
+    /// [`Self::describe_slab`] for background work, which a busy node turns away
+    /// and which also learns whether the slab is sealed there. A transport that
+    /// cannot tell answers unsealed.
+    fn survey_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Answer> {
+        let found = self.describe_slab(replica, slab_id)?;
+        let sealed = false;
+        Ok(Answer::Held(Survey { sealed, found }))
+    }
+
+    /// What `replica` holds of the slab, asked by the background route when
+    /// `background` is set: a busy node is then an error to retry.
+    fn described(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabRef,
+        background: bool,
+    ) -> Result<Option<SlabDescribePayload>> {
+        if !background {
+            return self.describe_slab(replica, slab_id);
+        }
+        match self.survey_slab(replica, slab_id)? {
+            Answer::Held(survey) => Ok(survey.found),
+            Answer::Busy => Err(Error::Conflict(BUSY.into())),
+        }
     }
 
     /// The slabs `replica` holds a fragment of, above `after` in ascending order, at

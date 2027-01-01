@@ -3,11 +3,11 @@
 #![forbid(unsafe_code)]
 
 use crate::slab::{cas_pins::BasePinTable, dir::StripeDir, format::SlabBinding, forward::Forwards};
-use contracts::slab::{BasePtr, Codec, ContentId, ExtentPtr, SlabRef};
+use contracts::slab::{BasePtr, Codec, ContentId, ExtentPtr, SLAB_BYTES, SlabRef};
 use model::{CachePadded, Error, Result};
 use parking_lot::{Mutex, RwLock};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -68,6 +68,9 @@ fn sub_sat(atom: &AtomicU64, delta: u64) {
 pub(super) struct SlabUsage {
     pub(super) total_stored_bytes: u64,
     pub(super) unpublished_tail: bool,
+    /// Known only from a peer's slab list: never recorded, rebuilt at any time.
+    /// Its size is 0 until every holder answered.
+    pub(super) listed: bool,
     pub(super) live_stored_bytes: AtomicU64,
     pub(super) live_extents: AtomicU64,
     pub(super) draining: AtomicBool,
@@ -114,6 +117,9 @@ pub struct CasIndex {
     pub(super) epoch: CachePadded<AtomicU64>,
     dedup_hits: CachePadded<AtomicU64>,
     total_stored_bytes: CachePadded<AtomicU64>,
+    listed_bytes: AtomicU64,
+    /// A peer's slab list is not read to its end.
+    pub(super) unproven: AtomicBool,
     pub(super) live_stored_bytes: CachePadded<AtomicU64>,
     pub(super) entries: [CachePadded<RwLock<EntryShard>>; CAS_SHARDS],
     pub(super) slabs: [CachePadded<RwLock<BTreeMap<SlabRef, SlabUsage>>>; SLAB_SHARDS],
@@ -136,6 +142,8 @@ impl CasIndex {
             epoch: CachePadded::new(AtomicU64::new(1)),
             dedup_hits: CachePadded::new(AtomicU64::new(0)),
             total_stored_bytes: CachePadded::new(AtomicU64::new(0)),
+            listed_bytes: AtomicU64::new(0),
+            unproven: AtomicBool::new(false),
             live_stored_bytes: CachePadded::new(AtomicU64::new(0)),
             entries: std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))),
             slabs: std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))),
@@ -252,6 +260,12 @@ impl CasIndex {
         }
         let mut slabs = self.slabs[slab_shard(slab_id)].write();
         let usage = slabs.entry(slab_id).or_default();
+        if std::mem::take(&mut usage.listed) {
+            sub_sat(
+                &self.listed_bytes,
+                std::mem::take(&mut usage.total_stored_bytes),
+            );
+        }
         usage.total_stored_bytes = usage.total_stored_bytes.saturating_add(stored_bytes);
         self.total_stored_bytes
             .fetch_add(stored_bytes, Ordering::AcqRel);
@@ -620,8 +634,9 @@ impl CasIndex {
         usage.retired.store(true, Ordering::Release);
         let rem_total = usage.total_stored_bytes;
         let rem_live = usage.live_stored_bytes.load(Ordering::Acquire);
-        if rem_total > 0 {
-            sub_sat(&self.total_stored_bytes, rem_total);
+        match usage.listed {
+            true => sub_sat(&self.listed_bytes, rem_total),
+            false => sub_sat(&self.total_stored_bytes, rem_total),
         }
         if rem_live > 0 {
             sub_sat(&self.live_stored_bytes, rem_live);
@@ -638,19 +653,86 @@ impl CasIndex {
         self.live_stored_bytes.load(Ordering::Acquire)
     }
 
-    /// Stored bytes of the slabs whose stripes are recorded here, in `O(1)`.
-    pub(super) fn recorded_bytes(&self) -> u64 {
-        self.total_stored_bytes.load(Ordering::Acquire)
+    /// Stored bytes of the recorded slabs and of the sized listed ones, in `O(1)`.
+    pub(super) fn occupied_bytes(&self) -> u64 {
+        let recorded = self.total_stored_bytes.load(Ordering::Acquire);
+        recorded.saturating_add(self.listed_bytes.load(Ordering::Acquire))
     }
 
-    /// Stored bytes of all slabs counted here; `None` while the size of one is
-    /// not known, because its writer's stripes are not recorded here yet.
+    /// Stored bytes of all slabs counted here; `None` while a peer's list is
+    /// not read to its end or the size of one slab is not known.
     pub fn total_bytes(&self) -> Option<u64> {
         let known = |usage: &SlabUsage| usage.total_stored_bytes > 0;
         let mut shards = self.slabs.iter();
+        let all = !self.unproven.load(Ordering::Acquire)
+            && shards.all(|shard| shard.read().values().all(known));
+        all.then(|| self.occupied_bytes())
+    }
+
+    /// The most the counted slabs can occupy: one of unknown size holds up to
+    /// a whole slab. `None` while a list may still name slabs not counted.
+    pub(super) fn occupied_bound(&self) -> Option<u64> {
+        if self.unproven.load(Ordering::Acquire) {
+            return None;
+        }
+        let shards = self.slabs.iter();
+        let unsized_slabs: usize = shards
+            .map(|shard| {
+                let held = shard.read();
+                held.values().filter(|u| u.total_stored_bytes == 0).count()
+            })
+            .sum();
+        let rest = (unsized_slabs as u64).saturating_mul(u64::from(SLAB_BYTES));
+        Some(self.occupied_bytes().saturating_add(rest))
+    }
+
+    /// Counted slabs that `keep` picks.
+    pub(super) fn counted_where(&self, keep: impl Fn(SlabRef) -> bool) -> Vec<SlabRef> {
+        let shards = self.slabs.iter();
         shards
-            .all(|shard| shard.read().values().all(known))
-            .then(|| self.recorded_bytes())
+            .flat_map(|shard| {
+                let held = shard.read();
+                held.keys()
+                    .copied()
+                    .filter(|&id| keep(id))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Enter a slab a peer lists, unless it is counted already.
+    pub(super) fn list_slab(&self, slab_id: SlabRef) {
+        let mut slabs = self.slabs[slab_shard(slab_id)].write();
+        slabs.entry(slab_id).or_insert_with(|| SlabUsage {
+            listed: true,
+            ..Default::default()
+        });
+    }
+
+    /// The size the holders of a listed slab show.
+    pub(super) fn size_listed(&self, slab_id: SlabRef, bytes: u64) {
+        let mut slabs = self.slabs[slab_shard(slab_id)].write();
+        if let Some(usage) = slabs.get_mut(&slab_id)
+            && (usage.listed || usage.total_stored_bytes == 0)
+        {
+            usage.listed = true;
+            let old = std::mem::replace(&mut usage.total_stored_bytes, bytes);
+            sub_sat(&self.listed_bytes, old);
+            self.listed_bytes.fetch_add(bytes, Ordering::AcqRel);
+        }
+    }
+
+    /// Every holder says it does not have this unrecorded slab.
+    pub(super) fn drop_listed(&self, slab_id: SlabRef) {
+        let mut slabs = self.slabs[slab_shard(slab_id)].write();
+        let unrecorded = |usage: &SlabUsage| {
+            (usage.listed || usage.total_stored_bytes == 0) && usage.extents.is_empty()
+        };
+        if slabs.get(&slab_id).is_some_and(unrecorded)
+            && let Some(usage) = slabs.remove(&slab_id)
+        {
+            sub_sat(&self.listed_bytes, usage.total_stored_bytes);
+        }
     }
 
     /// Slabs counted here, in order.
@@ -671,7 +753,7 @@ impl CasIndex {
     /// Resume after the last inspected identity, including rejected nominations.
     pub(super) fn compaction_page(
         &self,
-        active: Option<SlabRef>,
+        (active, idle): (Option<SlabRef>, &BTreeSet<SlabRef>),
         cursor: &mut (usize, Option<SlabRef>),
         limit: usize,
         held: &mut BTreeMap<&'static str, u64>,
@@ -700,7 +782,10 @@ impl CasIndex {
                         let bytes = held.entry("active").or_default();
                         *bytes = bytes.saturating_add(dead);
                     }
-                } else if usage.unpublished_tail || (total > 0 && usage.live_ratio_pct() < 50) {
+                } else if usage.unpublished_tail
+                    || (total > 0 && usage.live_ratio_pct() < 50)
+                    || (total == 0 && usage.extents.is_empty() && idle.contains(&id))
+                {
                     eligible.push((live, id));
                 } else {
                     partial = partial.saturating_add(dead);

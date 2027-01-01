@@ -3,7 +3,12 @@ use crate::test_support::rep_id;
 use contracts::slab::SlabRef;
 #[cfg(feature = "tier2-slab")]
 use contracts::slab::forward::{MoveLedger, Plan, Write};
+#[cfg(feature = "tier2-slab")]
+use model::Error;
 use std::sync::Arc;
+
+#[cfg(all(feature = "tier2-slab", debug_assertions, feature = "test-diagnostics"))]
+mod slab_schedule;
 
 /// Bytes no codec shortens.
 #[cfg(feature = "tier2-slab")]
@@ -440,7 +445,13 @@ struct OwnOrder {
     members: Vec<std::sync::Weak<crate::SlabFabric>>,
     cut: parking_lot::Mutex<Option<usize>>,
     owners: Vec<contracts::slab::ExtentPtr>,
+    shard: u32,
+    unled: std::sync::atomic::AtomicBool,
+    /// Decisions made whole before `cut` applies.
+    skip: parking_lot::Mutex<usize>,
     decided: parking_lot::Mutex<Vec<Row>>,
+    /// Runs once, while a retirement is being decided.
+    retiring: Hook,
 }
 
 #[cfg(feature = "tier2-slab")]
@@ -470,8 +481,11 @@ impl MoveLedger for OwnOrder {
     }
 
     fn plan(&self) -> Result<Option<Plan>> {
+        if self.unled.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(None);
+        }
         let epoch = contracts::slab::publication::Epoch {
-            shard: 0,
+            shard: self.shard,
             term: None,
         };
         Ok(Some(Plan {
@@ -480,7 +494,22 @@ impl MoveLedger for OwnOrder {
         }))
     }
     fn decide(&self, _: &Plan, rows: &[Write]) -> Result<()> {
-        let cut = self.cut.lock().take();
+        if rows
+            .iter()
+            .any(|row| row.key == contracts::slab::forward::RETIRED_KEY)
+            && let Some(hook) = self.retiring.lock().take()
+        {
+            hook();
+        }
+        let mut skip = self.skip.lock();
+        let cut = match *skip {
+            0 => self.cut.lock().take(),
+            _ => {
+                *skip -= 1;
+                None
+            }
+        };
+        drop(skip);
         let rows = rows.iter().map(|r| (r.key.clone(), r.after.clone()));
         let rows: Vec<_> = rows.take(cut.unwrap_or(usize::MAX)).collect();
         self.decided.lock().extend(rows.iter().cloned());
@@ -521,6 +550,27 @@ struct Lies {
     silent: bool,
     hidden: Vec<SlabRef>,
     rebound: Option<SlabRef>,
+    long: Option<Long>,
+    /// The peer has not projected any seal.
+    unsealed: bool,
+    /// The peer serves as many surveys as it takes.
+    busy: bool,
+}
+
+/// More slabs than a disk here can hold, each shown as one real slab is.
+#[cfg(feature = "tier2-slab")]
+struct Long {
+    shown: crate::slab::format::SlabDescribePayload,
+    ids: std::collections::BTreeSet<SlabRef>,
+    /// Pages still answered before the list goes silent.
+    pages: Option<usize>,
+    /// A slab no holder answers for.
+    mute: Option<SlabRef>,
+    /// A slab shown with two lines of one stripe that differ.
+    torn: Option<SlabRef>,
+    described: std::collections::BTreeMap<SlabRef, u32>,
+    /// What one disk says instead; `false` is no answer.
+    answer: fn(ReplicaId, &mut crate::slab::format::SlabDescribePayload) -> bool,
 }
 
 #[cfg(feature = "tier2-slab")]
@@ -612,6 +662,30 @@ impl crate::ShardTransport for Newcomer {
         slab: SlabRef,
     ) -> Result<Option<crate::slab::format::SlabDescribePayload>> {
         let lies = replica == rep_id(3);
+        let away = replica != rep_id(self.id);
+        if let Some(long) = &mut self.lies.lock().long
+            && away
+            && long.ids.contains(&slab)
+        {
+            if long.mute == Some(slab) {
+                return Err(model::Error::Io(std::io::Error::other("refused")));
+            }
+            *long.described.entry(slab).or_default() += 1;
+            let mut found = long.shown.clone();
+            found.location.slab_id = slab;
+            for stripe in &mut found.stripes {
+                stripe.frame.header.slab_id = slab;
+            }
+            if long.torn == Some(slab) {
+                let mut other = found.stripes[0].clone();
+                other.frame.header.payload_bytes += 1;
+                found.stripes.push(other);
+            }
+            if !(long.answer)(replica, &mut found) {
+                return Err(model::Error::Io(std::io::Error::other("refused")));
+            }
+            return Ok(Some(found));
+        }
         let (disk, replica) = self.route(replica);
         let mut found = disk.describe_slab(replica, slab)?;
         if let Some(found) = &mut found
@@ -622,10 +696,43 @@ impl crate::ShardTransport for Newcomer {
         }
         Ok(found)
     }
+    fn survey_slab(&self, replica: ReplicaId, slab: SlabRef) -> Result<crate::slab::Answer> {
+        let away = replica != rep_id(self.id);
+        if away && self.lies.lock().busy {
+            return Ok(crate::slab::Answer::Busy);
+        }
+        let sealed = if !away {
+            let (disk, replica) = self.route(replica);
+            let crate::slab::Answer::Held(held) = disk.survey_slab(replica, slab)? else {
+                return Ok(crate::slab::Answer::Busy);
+            };
+            held.sealed
+        } else {
+            !self.lies.lock().unsealed
+        };
+        let found = self.describe_slab(replica, slab)?;
+        Ok(crate::slab::Answer::Held(crate::slab::Survey {
+            sealed,
+            found,
+        }))
+    }
     /// One entry a page, always beside one the last page ended with.
     fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {
         let (disk, replica) = self.route(replica);
-        let lies = self.lies.lock();
+        let mut lies = self.lies.lock();
+        if let Some(long) = &mut lies.long {
+            use std::ops::Bound::{Excluded, Unbounded};
+            if long.pages == Some(0) {
+                return Err(model::Error::Io(std::io::Error::other("refused")));
+            }
+            let above = long.ids.range((Excluded(after), Unbounded));
+            let page: Vec<_> = above
+                .take(contracts::slab::SLAB_LIST_PAGE)
+                .copied()
+                .collect();
+            long.pages = long.pages.map(|left| left - usize::from(!page.is_empty()));
+            return Ok(page);
+        }
         if lies.silent {
             return Err(model::Error::Io(std::io::Error::other("refused")));
         }
@@ -1078,6 +1185,9 @@ fn a_new_primary_moves_each_slab_only_under_its_own_binding() -> Result<()> {
     let slabs = at(&node).into_iter().map(|p| p.slab_id);
     let left: BTreeMap<_, _> = slabs.zip([2, 2, 3]).collect();
     assert_eq!((left.len(), slots()?), (3, left));
+    // Proven only once the new primary has read the lists again.
+    assert_eq!(index(&node), (3, None, 9000));
+    sweep(&node)?;
     assert_eq!(index(&node), (3, Some(9000), 9000));
     assert_eq!(bound(&node), bindings);
     shared(&node)?;
@@ -1124,5 +1234,637 @@ fn a_new_primary_moves_each_slab_only_under_its_own_binding() -> Result<()> {
     ring.append_frame(&other.unwrap())?;
     let refused = open(&targets, &own.1, joined).err().unwrap().to_string();
     assert!(refused.contains("under two bindings"), "{refused}");
+    Ok(())
+}
+
+/// A new primary with its own disk, beside a peer whose list is as long as asked.
+#[cfg(feature = "tier2-slab")]
+struct Rig {
+    _dir: tempfile::TempDir,
+    own: Disk,
+    targets: Vec<placement::replication::ReplicaTarget>,
+    lies: Arc<parking_lot::Mutex<Lies>>,
+    peer: Disk,
+    /// A pointer into the one real slab every listed one is shown as.
+    ptr: contracts::slab::ExtentPtr,
+}
+
+#[cfg(feature = "tier2-slab")]
+type Disk = (
+    Arc<dyn crate::ShardTransport>,
+    (
+        Arc<volume::block_container::RingWal>,
+        contracts::slab::StoreId,
+    ),
+    Arc<volume::Store>,
+);
+
+/// Stored bytes each listed slab shows.
+#[cfg(feature = "tier2-slab")]
+const SHOWN: u64 = 700;
+
+#[cfg(feature = "tier2-slab")]
+impl Rig {
+    fn new(count: u64, shown: u64) -> Result<Self> {
+        use crate::{BlockTransport, SlabFabric};
+        use contracts::slab::SlabPort;
+        use volume::block_container::{MIN_CONTAINER_CAPACITY, RingLane};
+
+        let dir = tempfile::tempdir()?;
+        let disk = |name: &str, n: u8, size: u64| -> Result<Disk> {
+            let limits = volume::Limits::default();
+            let store = crate::test_support::create_store(dir.path(), name, size, limits)?;
+            let transport = BlockTransport::new();
+            transport.register_container(rep_id(n), store.block_container());
+            let container = store.block_container();
+            let ring = Arc::clone(container.ring_wal(RingLane::MetaWal));
+            let log = (ring, container.store_id());
+            Ok((Arc::new(transport), log, store))
+        };
+        let (own, peer) = (disk("own.img", 1, 4 << 30)?, disk("peer.img", 2, 1 << 30)?);
+        let image = dir.path().join("target.img");
+        let image = SlabFabric::open_embedded_image(image, MIN_CONTAINER_CAPACITY, None)?;
+        let targets: Vec<_> = [1u8, 2]
+            .map(|i| {
+                let mut target = image.targets_snapshot()[0].clone();
+                (target.replica, target.node) = (rep_id(i), format!("n{i}"));
+                (target.pool, target.backing_devices) =
+                    (i.to_string().repeat(32), vec![format!("d{i}")]);
+                target
+            })
+            .into();
+        let mut config = crate::SlabConfig::new(targets[1..].to_vec());
+        config.meta_ring = Some(peer.1.clone());
+        let writer = SlabFabric::new(config, Arc::clone(&peer.0))?;
+        let ptr = writer.put(&noise(9, SHOWN as usize))?;
+        writer.seal_active_slab()?;
+        let mut held = writer.transport().describe_slab(rep_id(2), ptr.slab_id)?;
+        let held = held.as_mut().ok_or(model::Error::NotFound)?;
+        for stripe in &mut held.stripes {
+            stripe.frame.header.payload_bytes = shown as u32;
+        }
+        let long = Long {
+            shown: held.clone(),
+            ids: Default::default(),
+            pages: None,
+            mute: None,
+            torn: None,
+            described: Default::default(),
+            answer: |_, _| true,
+        };
+        let lies = Lies {
+            long: Some(long),
+            ..Default::default()
+        };
+        let rig = Self {
+            _dir: dir,
+            own,
+            targets,
+            lies: Arc::new(parking_lot::Mutex::new(lies)),
+            peer,
+            ptr,
+        };
+        rig.lengthen(count);
+        Ok(rig)
+    }
+
+    fn id(&self, index: u64) -> SlabRef {
+        SlabRef {
+            slot: contracts::slab::SlabId(self.ptr.slab_id.slot.0 + 1000 + index),
+            ..self.ptr.slab_id
+        }
+    }
+
+    /// The peer lists `count` slabs.
+    fn lengthen(&self, count: u64) {
+        let ids = (0..count).map(|i| self.id(i));
+        self.long(|long| long.ids.extend(ids));
+    }
+
+    fn open(&self, change: impl FnOnce(&mut crate::SlabConfig)) -> Result<Arc<crate::SlabFabric>> {
+        let mut node = Newcomer::new(1, &self.own.0, Arc::clone(&self.peer.0));
+        node.lies = Arc::clone(&self.lies);
+        let mut config = crate::SlabConfig::new(self.targets.clone());
+        config.meta_ring = Some(self.own.1.clone());
+        change(&mut config);
+        Ok(Arc::new(crate::SlabFabric::new(config, Arc::new(node))?))
+    }
+
+    /// Opened and taken over, going on with what `decided` holds.
+    fn lead(
+        &self,
+        change: impl FnOnce(&mut crate::SlabConfig),
+        decided: Vec<Row>,
+    ) -> Result<(Arc<crate::SlabFabric>, Arc<OwnOrder>)> {
+        let node = self.open(change)?;
+        let order = OwnOrder {
+            decided: decided.into(),
+            ..Default::default()
+        };
+        let order = OwnOrder::led_by(&node, order);
+        node.restore_body_counts()?;
+        Ok((node, order))
+    }
+
+    fn long<T>(&self, with: impl FnOnce(&mut Long) -> T) -> T {
+        with(self.lies.lock().long.as_mut().expect("a long list"))
+    }
+
+    /// A pointer into the `index`th listed slab.
+    fn listed(&self, index: u64) -> contracts::slab::ExtentPtr {
+        contracts::slab::ExtentPtr {
+            slab_id: self.id(index),
+            ..self.ptr
+        }
+    }
+}
+
+/// A pass that reads the lists and weighs no slab.
+#[cfg(feature = "tier2-slab")]
+fn looked(node: &crate::SlabFabric) -> Result<Option<u64>> {
+    node.compact_page(&mut Default::default(), 0, &mut Default::default())?;
+    Ok(node.cas_index().total_bytes())
+}
+
+/// Put one body into its own slab: the pointer and the bytes it recorded.
+#[cfg(feature = "tier2-slab")]
+fn own_put(node: &crate::SlabFabric, seed: u8) -> Result<(contracts::slab::ExtentPtr, u64)> {
+    use contracts::slab::SlabPort;
+    let ptr = node.put(&noise(seed, SHOWN as usize))?;
+    node.seal_active_slab()?;
+    let stripes = node.directory().slab_stripes(ptr.slab_id);
+    let bytes = stripes.iter().map(|s| u64::from(s.header.payload_bytes));
+    Ok((ptr, bytes.sum()))
+}
+
+#[cfg(feature = "tier2-slab")]
+#[test]
+fn a_long_peer_list_takes_no_log_room_and_proves_usage_only_when_read() -> Result<()> {
+    use contracts::slab::SlabPort;
+
+    let rig = Rig::new(43_780, SHOWN)?;
+    let (node, order) = rig.lead(|_| {}, Vec::new())?;
+    let total = |node: &crate::SlabFabric| node.cas_index().total_bytes();
+    let sum = || rig.long(|long| long.described.values().sum::<u32>());
+    let unlogged = |node: &crate::SlabFabric| -> Result<_> {
+        let used = node.meta_wal_used_bytes();
+        loop {
+            let before = sum();
+            looked(node)?;
+            assert!(sum() - before <= 512, "a page asks about a bounded number");
+            if sum() == before {
+                break;
+            }
+        }
+        assert_eq!(node.meta_wal_used_bytes(), used, "a list takes no log room");
+        Ok(node.cas_index().total_bytes())
+    };
+    let asked = |times| rig.long(|long| long.described.values().filter(|&&n| n == times).count());
+    assert_eq!(total(&node), None, "before the first pass");
+    let (held, mut own) = own_put(&node, 1)?;
+    // Silent part way: nothing is proven, and writes and reads go on.
+    rig.long(|long| long.pages = Some(3));
+    assert_eq!(unlogged(&node)?, None);
+    let (other, more) = own_put(&node, 2)?;
+    own += more;
+    assert_eq!(node.get_extent_bypass_cache(&held)?.len(), SHOWN as usize);
+    rig.long(|long| long.pages = None);
+    assert_eq!(
+        unlogged(&node)?,
+        Some(43_780 * SHOWN + own),
+        "resumed after the last entry"
+    );
+    let mut collected = 0;
+    for count in [43_780, 43_781, 65_537] {
+        rig.lengthen(count);
+        // Another takeover proves it again from the start; 65 pages are one more
+        // than a pass reads.
+        node.restore_body_counts()?;
+        assert_eq!(total(&node), None);
+        let all = Some((count - collected) * SHOWN + own);
+        assert_eq!(unlogged(&node)?, all);
+        assert_eq!(asked(1) as u64, count, "none skipped, none asked twice");
+        // Collection goes on beside writes.
+        let (report, _) =
+            node.compact_page(&mut Default::default(), 64, &mut Default::default())?;
+        assert_eq!(report.compacted_slabs, 64);
+        collected += 64;
+        assert_eq!(total(&node), Some((count - collected) * SHOWN + own));
+    }
+    // The next snapshot of the log holds no candidate either.
+    let many = vec![held; 256];
+    loop {
+        let used = node.meta_wal_used_bytes();
+        node.pin_batch(&many)?;
+        node.release_batch(&many)?;
+        if node.meta_wal_used_bytes() < used {
+            break;
+        }
+    }
+    assert!(node.meta_wal_used_bytes() < node.meta_wal_capacity_bytes() / 16);
+    // A restart keeps no candidate.
+    drop(node);
+    assert_eq!(total(&*rig.open(|_| {})?), None, "nor before a takeover");
+    let decided = order.decided.lock().clone();
+    let (node, order) = rig.lead(|_| {}, decided)?;
+    assert_eq!(total(&node), None);
+    assert_eq!(unlogged(&node)?, Some((65_537 - collected) * SHOWN + own));
+    assert_eq!(asked(2) as u64, 65_537 - collected);
+    let (last, _) = own_put(&node, 3)?;
+    node.release_batch(&[held, other, last])?;
+    drop(order);
+    Ok(())
+}
+
+#[cfg(feature = "tier2-slab")]
+#[test]
+fn a_listed_slab_is_retired_only_when_sized_and_named_nowhere() -> Result<()> {
+    use contracts::slab::SlabPort;
+
+    let rig = Rig::new(40, SHOWN)?;
+    let (node, order) = rig.lead(|_| {}, Vec::new())?;
+    let kept = |node: &crate::SlabFabric, index| {
+        node.cas_index().slab_live_extents(rig.id(index)).is_some()
+    };
+    let total = |node: &crate::SlabFabric| node.cas_index().total_bytes();
+    // A second lane names slab 2 and is not led yet: nothing is retired.
+    let second = Arc::new(OwnOrder {
+        shard: 1,
+        owners: vec![rig.listed(2)],
+        unled: true.into(),
+        ..Default::default()
+    });
+    let lane: Arc<dyn MoveLedger> = second.clone();
+    node.install_ledger(1, Arc::downgrade(&lane));
+    node.restore_body_counts()?;
+    assert_eq!(compacted(&node)?, 0);
+    assert!(order.decided.lock().is_empty());
+    second
+        .unled
+        .store(false, std::sync::atomic::Ordering::Release);
+    // Slab 0 has no answering holder. Slab 1 takes a reference after the takeover
+    // and the list, in the frame a lane's acquisition receipt projects.
+    rig.long(|long| (long.mute, long.torn) = (Some(rig.id(0)), Some(rig.id(4))));
+    assert_eq!(looked(&node)?, None);
+    // Its own content: a shared copy elsewhere would take the pin instead.
+    let content_id = contracts::slab::ContentId::from_bytes(b"pinned");
+    let acquired = contracts::slab::ExtentPtr {
+        content_id,
+        ..rig.listed(1)
+    };
+    node.apply_acquisition([1; 32], acquired)?;
+    // Only the size of slab 0 is unknown and nothing names it: it goes with the
+    // others. Slab 4, whose lines contradict each other, stays.
+    assert_eq!(compacted(&node)?, 37);
+    assert!(!kept(&node, 0) && kept(&node, 1) && kept(&node, 2) && !kept(&node, 3));
+    assert!(kept(&node, 4));
+    assert_eq!(node.unsized_slabs(), [("contradiction", 1)].into());
+    assert_eq!(total(&node), None, "slab 4 is not sized");
+    // The reference alone holds its slab over a restart, before any list.
+    drop(node);
+    let decided = order.decided.lock().clone();
+    let (node, order) = rig.lead(|_| {}, decided)?;
+    assert!(kept(&node, 1));
+    assert_eq!(node.cas_index().refcount_of(content_id), Some(1));
+    rig.long(|long| (long.mute, long.torn) = (None, None));
+    // The reference confirms slab 1, which is recorded and counted once. Slab 2
+    // keeps the count the second lane's owner put into this store's log.
+    assert_eq!(looked(&node)?, Some(3 * SHOWN));
+    assert_eq!(node.directory().slab_stripes(rig.id(1)).len(), 1);
+    assert_eq!(compacted(&node)?, 1);
+    assert_eq!(total(&node), Some(2 * SHOWN));
+    assert!(kept(&node, 1) && kept(&node, 2) && !kept(&node, 0));
+    // A drain changes nothing; a disk that goes silent, comes back or leaves
+    // ends the proof at once.
+    let mut targets = rig.targets.clone();
+    targets[1].draining = true;
+    node.update_targets(targets.clone(), None)?;
+    assert_eq!(total(&node), Some(2 * SHOWN));
+    targets[1].unhealthy = true;
+    node.update_targets(targets, None)?;
+    assert_eq!(total(&node), None);
+    node.update_targets(rig.targets.clone(), None)?;
+    assert_eq!(total(&node), None);
+    assert_eq!(looked(&node)?, Some(2 * SHOWN));
+    node.leave_disks([rep_id(2)].into(), Default::default());
+    assert_eq!(total(&node), None);
+    drop(order);
+    Ok(())
+}
+
+/// The shown slab also has a fragment on disk 3, which alone holds one more
+/// stripe; `speaks` is whether disk 3 answers.
+#[cfg(feature = "tier2-slab")]
+fn longer_copy(
+    disk: ReplicaId,
+    found: &mut crate::slab::format::SlabDescribePayload,
+    speaks: bool,
+) -> bool {
+    let mut other = found.location.shards[0].clone();
+    (other.index, other.replica) = (1, rep_id(3).0);
+    found.location.shards.push(other);
+    for stripe in &mut found.stripes {
+        stripe.frame.header.profile = crate::slab::format::ErasureProfile::RS_1_1;
+        stripe
+            .frame
+            .shard_digests
+            .push(stripe.frame.shard_digests[0]);
+    }
+    if disk == rep_id(3) {
+        let mut more = found.stripes[0].clone();
+        more.shard_index = 1;
+        more.frame.header.stripe_index += 1;
+        more.frame.header.logical_offset += more.frame.header.payload_bytes;
+        found.stripes[0].shard_index = 1;
+        found.stripes.push(more);
+    }
+    disk != rep_id(3) || speaks
+}
+
+/// A listed slab is sized from every holder or not at all.
+#[cfg(feature = "tier2-slab")]
+#[test]
+fn a_listed_slab_is_sized_from_every_holder() -> Result<()> {
+    type Answer = fn(ReplicaId, &mut crate::slab::format::SlabDescribePayload) -> bool;
+    let cases: [(&str, Answer, Option<u64>); 7] = [
+        ("all answer", |_, _| true, Some(SHOWN)),
+        ("silent", |_, _| false, None),
+        (
+            "a line repeated",
+            |_, found| {
+                found.stripes.push(found.stripes[0].clone());
+                true
+            },
+            Some(SHOWN),
+        ),
+        (
+            "two lines of one stripe differ",
+            |_, found| {
+                let mut other = found.stripes[0].clone();
+                other.frame.header.payload_bytes += 1;
+                found.stripes.push(other);
+                true
+            },
+            None,
+        ),
+        (
+            "not the fragment count of the profile",
+            |_, found| {
+                let first = found.location.shards[0].clone();
+                found.location.shards.push(first);
+                for stripe in &mut found.stripes {
+                    let digest = stripe.frame.shard_digests[0];
+                    stripe.frame.shard_digests.push(digest);
+                }
+                true
+            },
+            None,
+        ),
+        (
+            "the other copy is longer",
+            |disk, found| longer_copy(disk, found, true),
+            Some(2 * SHOWN),
+        ),
+        (
+            "a named holder is silent",
+            |disk, found| longer_copy(disk, found, false),
+            None,
+        ),
+    ];
+    let rig = Rig::new(1, SHOWN)?;
+    for (case, answer, total) in cases {
+        rig.long(|long| long.answer = answer);
+        let (node, order) = rig.lead(|_| {}, Vec::new())?;
+        assert_eq!(looked(&node)?, total, "{case}");
+        drop(order);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "tier2-slab")]
+#[test]
+fn listed_bytes_hold_the_capacity_limit_as_recorded_ones_do() -> Result<()> {
+    use contracts::slab::{SLAB_BYTES, SlabPort};
+
+    let rig = Rig::new(10, SHOWN)?;
+    let (node, order) = rig.lead(|_| {}, Vec::new())?;
+    let (first, own) = own_put(&node, 1)?;
+    node.release(&first)?;
+    drop((node, order));
+    let limit = |rig: &Rig, most| {
+        rig.lead(
+            |config: &mut crate::SlabConfig| config.max_slab_bytes = Some(most),
+            Vec::new(),
+        )
+    };
+    let refused = |result: Result<_>| matches!(result, Err(Error::ResourceExhausted(_)));
+    // Room for two more bodies: below, at and over the limit.
+    let (node, order) = limit(&rig, 10 * SHOWN + 3 * own)?;
+    assert!(refused(own_put(&node, 2)), "lists unread: no bound");
+    looked(&node)?;
+    let (second, _) = own_put(&node, 2)?;
+    own_put(&node, 3)?;
+    assert!(refused(own_put(&node, 4)));
+    assert_eq!(node.get_extent_bypass_cache(&second)?.len(), SHOWN as usize);
+    node.release(&second)?;
+    drop((node, order));
+    // A slab of unknown size counts as a whole one.
+    rig.long(|long| long.mute = Some(rig.id(0)));
+    let (node, order) = limit(&rig, 9 * SHOWN + u64::from(SLAB_BYTES) + 4 * own)?;
+    looked(&node)?;
+    own_put(&node, 5)?;
+    assert!(refused(own_put(&node, 6)));
+    drop((node, order));
+    rig.long(|long| long.mute = None);
+    // Remote disks and no move lane: no list is ever read, a set limit takes nothing.
+    let node = rig.open(|config| config.max_slab_bytes = Some(u64::MAX))?;
+    looked(&node)?;
+    assert!(refused(own_put(&node, 7)));
+    drop(node);
+    // No logical limit: the image's own allocator refuses once no slot is free,
+    // and what it holds stays.
+    let node = rig.open(|config| {
+        config.max_slab_bytes = Some(0);
+        config.targets.truncate(1);
+    })?;
+    let mut bodies = Vec::new();
+    let (live, refusal) = loop {
+        let live = node.cas_index().live_bytes();
+        match own_put(&node, 100 + bodies.len() as u8) {
+            Ok((ptr, _)) => bodies.push(ptr),
+            Err(error) => break (live, error.to_string()),
+        }
+    };
+    assert!(refusal.contains("no free slots"), "{refusal}");
+    assert_eq!(node.cas_index().live_bytes(), live);
+    for body in &bodies {
+        assert_eq!(node.get_extent_bypass_cache(body)?.len(), SHOWN as usize);
+    }
+    node.release_batch(&bodies)?;
+    drop(node);
+    // The logical check against the store's size: looser until the lists are
+    // read, then refused.
+    let rig = Rig::new(200, 32 << 20)?;
+    let store = Arc::clone(&rig.own.2);
+    let (node, order) = rig.lead(|config| config.volume_store = Some(store), Vec::new())?;
+    let (held, _) = own_put(&node, 1)?;
+    looked(&node)?;
+    assert!(refused(own_put(&node, 2)));
+    assert_eq!(node.get_extent_bypass_cache(&held)?.len(), SHOWN as usize);
+    node.release(&held)?;
+    drop(order);
+    Ok(())
+}
+
+/// A reference that comes in while its slab's retirement is being decided is
+/// refused, never accepted and then lost.
+#[cfg(feature = "tier2-slab")]
+#[test]
+fn a_late_reference_is_refused_before_it_is_decided() -> Result<()> {
+    use contracts::slab::SlabPort;
+
+    let rig = Rig::new(1, SHOWN)?;
+    let (node, order) = rig.lead(|_| {}, Vec::new())?;
+    assert_eq!(looked(&node)?, Some(SHOWN));
+    let late = Arc::new(parking_lot::Mutex::new(None));
+    let (seen, writer, ptr) = (late.clone(), node.clone(), rig.listed(0));
+    *order.retiring.lock() = Some(Box::new(move || {
+        *seen.lock() = Some(writer.pin_batch(&[ptr]).map(|_| ()));
+    }));
+    assert_eq!(compacted(&node)?, 1);
+    assert!(matches!(late.lock().take(), Some(Err(Error::Conflict(_)))));
+    assert!(node.cas_index().slab_live_extents(rig.id(0)).is_none());
+    // The same slot in its next generation is another slab.
+    let mut next = rig.id(0);
+    next.generation = next.generation.next()?;
+    rig.long(|long| long.ids.insert(next));
+    assert_eq!(looked(&node)?, Some(SHOWN));
+    assert!(node.cas_index().slab_live_extents(next).is_some());
+    assert!(node.cas_index().slab_live_extents(rig.id(0)).is_none());
+    Ok(())
+}
+
+#[cfg(feature = "tier2-slab")]
+#[test]
+fn a_reference_let_go_after_retirement_is_dropped_by_the_next_pass() -> Result<()> {
+    use contracts::slab::SlabPort;
+
+    let rig = Rig::new(0, SHOWN)?;
+    let writer = rig.open(|_| {})?;
+    let mut config = crate::SlabConfig::new(rig.targets.clone());
+    config.meta_ring = Some(rig.peer.1.clone());
+    let follower = Arc::new(crate::SlabFabric::new(config, Arc::clone(&rig.peer.0))?);
+    let order = OwnOrder {
+        members: vec![Arc::downgrade(&follower)],
+        ..Default::default()
+    };
+    let order = OwnOrder::led_by(&writer, order);
+    let (stays, goes) = (noise(1, 500), noise(2, 6000));
+    let ptrs = writer.put_batch(&[&stays, &goes].map(|b| (&b[..], Default::default())))?;
+    writer.seal_active_slab()?;
+    let slab = ptrs[0].slab_id;
+    follower.pin_batch(&ptrs)?;
+    writer.release(&ptrs[1])?;
+    assert_eq!(compacted(&writer)?, 1);
+    let held = || -> Result<bool> {
+        let shards = follower.transport().list_local_shards()?;
+        Ok(shards.iter().any(|shard| shard.slab_id == slab))
+    };
+    assert!(held()?, "the late reference holds the retired slab");
+    follower.release(&ptrs[1])?;
+    let decided = order.decided.lock().len();
+    compacted(&follower)?;
+    assert!(!held()?);
+    assert_eq!(
+        order.decided.lock().len(),
+        decided,
+        "no other move followed"
+    );
+    Ok(())
+}
+
+/// A busy holder and one behind on the seal give no size, and once they answer
+/// every slab gets one.
+#[cfg(feature = "tier2-slab")]
+#[test]
+fn a_holder_that_is_busy_or_behind_only_delays_the_size() -> Result<()> {
+    let rig = Rig::new(3, SHOWN)?;
+    let (node, order) = rig.lead(|_| {}, Vec::new())?;
+    rig.lies.lock().busy = true;
+    assert_eq!(looked(&node)?, None);
+    assert!(node.unsized_slabs().is_empty(), "busy concludes nothing");
+    assert_eq!(compacted(&node)?, 0);
+    (rig.lies.lock().busy, rig.lies.lock().unsealed) = (false, true);
+    assert_eq!(looked(&node)?, None);
+    assert_eq!(node.unsized_slabs(), [("silent_holder", 3)].into());
+    rig.lies.lock().unsealed = false;
+    assert_eq!(looked(&node)?, Some(3 * SHOWN));
+    assert!(node.unsized_slabs().is_empty());
+    drop(order);
+    Ok(())
+}
+
+#[cfg(feature = "tier2-slab")]
+#[test]
+fn a_slab_with_more_holders_than_a_page_is_sized_over_pages_and_anew_on_takeover() -> Result<()> {
+    let mut rig = Rig::new(1, SHOWN)?;
+    for i in 0..600u16 {
+        let mut target = rig.targets[1].clone();
+        let mut replica = [1; 16];
+        replica[14..].copy_from_slice(&i.to_be_bytes());
+        (target.replica, target.node) = (ReplicaId(replica), format!("m{i}"));
+        (target.pool, target.backing_devices) =
+            (format!("{:032x}", 256 + i), vec![format!("e{i}")]);
+        rig.targets.push(target);
+    }
+    let (node, order) = rig.lead(|_| {}, Vec::new())?;
+    let asked = || rig.long(|long| long.described.values().sum::<u32>());
+    let (mut taken_over, mut size) = (false, None);
+    for _ in 0..40 {
+        let before = asked();
+        size = looked(&node)?;
+        let page = asked() - before;
+        assert!(page <= 512, "{page}");
+        if size.is_some() {
+            break;
+        }
+        // Part way through the slab: a takeover keeps none of it.
+        if page == 512 && !taken_over {
+            taken_over = true;
+            node.restore_body_counts()?;
+        }
+    }
+    assert!(taken_over);
+    assert_eq!(size, Some(SHOWN));
+    assert!(asked() >= 512 + 601, "{}", asked());
+    drop(order);
+    Ok(())
+}
+
+/// Retiring a slab of unknown size, cut after any row of any step and reopened,
+/// is completed.
+#[cfg(feature = "tier2-slab")]
+#[test]
+fn an_unsized_retirement_cut_after_any_row_is_completed_after_reopen() -> Result<()> {
+    let mut fired = 0;
+    for (step, rows) in (0..4).flat_map(|step| (0..3).map(move |rows| (step, rows))) {
+        let rig = Rig::new(1, SHOWN)?;
+        rig.long(|long| long.mute = Some(rig.id(0)));
+        let (node, order) = rig.lead(|_| {}, Vec::new())?;
+        (*order.skip.lock(), *order.cut.lock()) = (step, Some(rows));
+        let _ = compacted(&node);
+        fired += u32::from(order.cut.lock().is_none());
+        drop(node);
+        let decided = order.decided.lock().clone();
+        let (node, order) = rig.lead(|_| {}, decided)?;
+        let kept = || node.cas_index().slab_live_extents(rig.id(0)).is_some();
+        for _ in 0..3 {
+            compacted(&node)?;
+        }
+        assert!(!kept(), "step {step} rows {rows}");
+        assert_eq!(looked(&node)?, Some(0), "step {step} rows {rows}");
+        drop(order);
+    }
+    assert!(fired >= 6, "{fired}");
     Ok(())
 }

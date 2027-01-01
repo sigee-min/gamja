@@ -21,10 +21,28 @@ pub(crate) const PATH_SLAB_APPEND_BATCH: &str = "/v1/slab/append_batch";
 pub(crate) const PATH_SLAB_READ_RANGE: &str = "/v1/slab/read_range";
 pub(crate) const PATH_SLAB_REPAIR_RANGE: &str = "/v1/slab/repair_range";
 pub(crate) const PATH_SLAB_DESCRIBE_SLAB: &str = "/v1/slab/describe_slab";
+pub(crate) const PATH_SLAB_COPY_STRIPE: &str = "/v1/slab/copy_stripe";
+pub(crate) const PATH_SLAB_SURVEY_SLAB: &str = "/v1/slab/survey_slab";
 pub(crate) const PATH_SLAB_LIST_SLABS: &str = "/v1/slab/list_slabs";
 const MAX_DESCRIBE_REPLY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Keep-alive RPC client targeting a single owning shard peer for `1-hop` slab operations.
+fn check_item(item: &SlabAppendItem<'_>) -> Result<()> {
+    if item.segment_header.len() > MAX_SEGMENT_HEADER_BYTES
+        || item.stripe_header.len() > MAX_STRIPE_HEADER_BYTES
+    {
+        return Err(Error::InvalidArgument(
+            "slab segment/stripe header exceeds its RPC bound".into(),
+        ));
+    }
+    if item.data.len() > MAX_INLINE_STRIPE_BYTES {
+        return Err(Error::InvalidArgument(
+            "slab stripe append exceeds single RPC frame limit".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct SlabClient {
     connection: Connection,
@@ -65,38 +83,32 @@ impl SlabClient {
             .ok_or_else(|| Error::Corruption("slab append returned empty reply".into()))
     }
 
+    /// A copy of a stripe the slab already holds, which a sealed slab takes too.
+    pub fn copy_stripe(&self, item: &SlabAppendItem<'_>) -> Result<u64> {
+        check_item(item)?;
+        self.post_item(PATH_SLAB_COPY_STRIPE, item)
+    }
+
+    fn post_item(&self, path: &str, item: &SlabAppendItem<'_>) -> Result<u64> {
+        let mut w = BinaryWriter::with_capacity(
+            35 + item.segment_header.len() + item.stripe_header.len() + item.data.len(),
+        );
+        encode_append_item(&mut w, item)?;
+        let reply = self.connection.raw_binary(path, w.into_bytes(), 16)?;
+        let mut r = BinaryReader::new(&reply, "slab_append_reply");
+        let offset = r.read_u64_be()?;
+        r.finish()?;
+        Ok(offset)
+    }
+
     /// Coalesced 1-RPC batch shard append, automatically splitting only when payload > 1 MiB.
     pub fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        for item in items {
-            if item.segment_header.len() > MAX_SEGMENT_HEADER_BYTES
-                || item.stripe_header.len() > MAX_STRIPE_HEADER_BYTES
-            {
-                return Err(Error::InvalidArgument(
-                    "slab segment/stripe header exceeds its RPC bound".into(),
-                ));
-            }
-            if item.data.len() > MAX_INLINE_STRIPE_BYTES {
-                return Err(Error::InvalidArgument(
-                    "slab stripe append exceeds single RPC frame limit".into(),
-                ));
-            }
-        }
+        items.iter().try_for_each(check_item)?;
         if items.len() == 1 {
-            let item = &items[0];
-            let mut w = BinaryWriter::with_capacity(
-                35 + item.segment_header.len() + item.stripe_header.len() + item.data.len(),
-            );
-            encode_append_item(&mut w, item)?;
-            let reply = self
-                .connection
-                .raw_binary(PATH_SLAB_APPEND_STRIPE, w.into_bytes(), 16)?;
-            let mut r = BinaryReader::new(&reply, "slab_append_reply");
-            let offset = r.read_u64_be()?;
-            r.finish()?;
-            return Ok(vec![offset]);
+            return Ok(vec![self.post_item(PATH_SLAB_APPEND_STRIPE, &items[0])?]);
         }
 
         let mut all_offsets = Vec::with_capacity(items.len());
@@ -193,6 +205,16 @@ impl SlabClient {
             PATH_SLAB_DESCRIBE_SLAB,
             w.into_bytes(),
             MAX_DESCRIBE_REPLY_BYTES,
+        )
+    }
+
+    /// An encoded survey: a state byte, then the description if there is one.
+    pub fn survey_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Vec<u8>> {
+        let w = slab_prefix(24, replica, slab_id, None);
+        self.connection.raw_binary(
+            PATH_SLAB_SURVEY_SLAB,
+            w.into_bytes(),
+            MAX_DESCRIBE_REPLY_BYTES + 1,
         )
     }
 

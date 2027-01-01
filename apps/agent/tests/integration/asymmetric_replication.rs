@@ -306,6 +306,9 @@ impl SlabRpcHandler for CountingSlabHandler {
     fn describe_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Vec<u8>> {
         self.inner.describe_slab(replica, slab_id)
     }
+    fn survey_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Vec<u8>> {
+        self.inner.survey_slab(replica, slab_id)
+    }
     fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {
         self.inner.list_slabs(replica, after)
     }

@@ -740,13 +740,16 @@ fn a_new_primary_returns_dropped_rows_and_keeps_shared_ones() -> Result<()> {
     for restart in [false, true] {
         if restart {
             pair.restart(false)?;
+            // Proven again only once the lists are read.
+            collect(&pair)?;
         }
         assert_eq!(disks(&pair), [0; 2], "held before the takeover: {held:?}");
-        for node in [pair.primary(), pair.follower()] {
+        // A member that does not decide moves reads no list and proves no total.
+        for (node, total) in [(pair.primary(), Some(0)), (pair.follower(), None)] {
             let cas = node.slab_fabric();
             assert_eq!(
                 (cas.cas_index().total_bytes(), cas.cas_index().live_bytes()),
-                (Some(0), 0)
+                (total, 0)
             );
         }
     }

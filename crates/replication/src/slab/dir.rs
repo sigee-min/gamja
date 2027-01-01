@@ -40,6 +40,8 @@ struct SlabDirEntry {
     location: Arc<SlabLoc>,
     binding: Arc<SlabBinding>,
     stripes: Vec<Arc<StripeRecord>>,
+    /// Offsets a read brought, whose sizes are not counted.
+    discovered: std::collections::BTreeSet<u32>,
 }
 
 #[inline]
@@ -66,11 +68,30 @@ impl StripeDir {
         self.place(record).0
     }
 
-    /// A stripe enters with its size, once, whoever brings it: the slab's size
-    /// is what this directory holds of it.
+    /// A record a read found on the holders it could reach. It says where the
+    /// bytes lie, never how large the slab is.
+    pub(super) fn discover(&self, record: StripeRecord) {
+        let slab_id = record.header.slab_id;
+        let offset = record.header.logical_offset;
+        if self.place(Arc::new(record)).1 {
+            let mut guard = self.shards[dir_shard(slab_id)].write();
+            if let Some(entry) = guard.get_mut(&slab_id) {
+                entry.discovered.insert(offset);
+            }
+        }
+    }
+
+    /// A stripe a write, the log or a complete weighing brings enters with its
+    /// size, once: the slab's size is what those brought.
     pub(super) fn enter(&self, record: Arc<StripeRecord>, cas: &CasIndex) -> Arc<StripeRecord> {
         let (record, fresh) = self.place(record);
-        if fresh {
+        let slab = record.header.slab_id;
+        let discovered = {
+            let mut guard = self.shards[dir_shard(slab)].write();
+            let entry = guard.get_mut(&slab);
+            entry.is_some_and(|e| e.discovered.remove(&record.header.logical_offset))
+        };
+        if fresh || discovered {
             let bytes = u64::from(record.header.payload_bytes);
             cas.register_slab_bytes(record.header.slab_id, bytes);
         }
@@ -86,6 +107,7 @@ impl StripeDir {
             location: Arc::clone(&record.location),
             binding: Arc::clone(&record.binding),
             stripes: Vec::new(),
+            discovered: Default::default(),
         });
         let arc_rec = if entry.location != record.location {
             entry.location = Arc::clone(&record.location);

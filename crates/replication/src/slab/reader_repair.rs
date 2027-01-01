@@ -5,6 +5,7 @@ use super::{
     codec::{DeltaDict, decode_chunk_bytes},
     format::{ErasureProfile, SlabDescribePayload},
     reader::{Reader, borrowed_delta_dict},
+    transport::BUSY,
     writer::{StripeRecord, get_lrc_codec, get_rs_codec},
 };
 use bytes::Bytes;
@@ -15,7 +16,7 @@ use contracts::{
 use erasure::reconstruct_verified;
 use model::{ChunkId, Error, Result, exec::global_fanout_pool};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
@@ -243,10 +244,12 @@ impl Reader {
         &self,
         slab_id: SlabRef,
         proof: Option<(ReplicaId, Vec<ReplicaId>)>,
+        background: bool,
     ) -> Result<(SlabLoc, Vec<StripeRecord>)> {
         let (without, members) = proof.unzip();
         // Absent only if every holder asked says so; a silent one may have it.
         let mut silent = false;
+        let mut busy = false;
         let initial_replicas: Vec<ReplicaId> = {
             let cfg = self.config.read();
             let mut reps = Vec::with_capacity(cfg.targets.len());
@@ -274,12 +277,16 @@ impl Reader {
         let mut ask = |replicas: Vec<ReplicaId>| -> Result<Vec<(ReplicaId, SlabDescribePayload)>> {
             let transport = Arc::clone(&self.transport);
             let replies = global_fanout_pool().map(replicas, move |rep| {
-                (rep, transport.describe_slab(rep, slab_id))
+                (rep, transport.described(rep, slab_id, background))
             })?;
             Ok(replies
                 .into_iter()
                 .filter_map(|(rep, reply)| {
-                    let found = reply.inspect_err(|_| silent = true).ok().flatten();
+                    let refused = |error: &Error| {
+                        silent = true;
+                        busy |= matches!(error, Error::Conflict(message) if message == BUSY);
+                    };
+                    let found = reply.inspect_err(refused).ok().flatten();
                     found.map(|found| (rep, found))
                 })
                 .collect())
@@ -301,7 +308,9 @@ impl Reader {
                 payloads.extend(ask(extra_replicas)?);
             }
         }
-
+        if busy {
+            return Err(Error::Conflict(BUSY.into()));
+        }
         // Every answer is about this slab, or none of them is taken: one that
         // does not fit is never an absence.
         let absent = || {
@@ -311,11 +320,21 @@ impl Reader {
                 Error::NotFound
             }
         };
+        self.assemble(slab_id, payloads)?.ok_or_else(absent)
+    }
+
+    /// The written location and the stripes the replies agree on; `None` when
+    /// they show no stripe.
+    pub(super) fn assemble(
+        &self,
+        slab_id: SlabRef,
+        payloads: Vec<(ReplicaId, SlabDescribePayload)>,
+    ) -> Result<Option<(SlabLoc, Vec<StripeRecord>)>> {
         let Some((written, binding)) = payloads
             .first()
             .map(|(_, p)| (p.location.clone(), Arc::new(p.binding.clone())))
         else {
-            return Err(absent());
+            return Ok(None);
         };
         let total = written.shards.len();
         let fits = |p: &SlabDescribePayload| {
@@ -338,7 +357,9 @@ impl Reader {
             let holder = payloads.iter().map(|(disk, p)| {
                 let stripes = p.stripes.iter();
                 let held = stripes.filter(|s| usize::from(s.shard_index) == index);
-                (held.count(), disk.0 == named, disk.0)
+                let offsets = held.map(|s| s.frame.header.logical_offset);
+                let distinct = offsets.collect::<BTreeSet<_>>().len();
+                (distinct, disk.0 == named, disk.0)
             });
             if let Some((1.., _, disk)) = holder.max() {
                 shard.replica = disk;
@@ -373,15 +394,15 @@ impl Reader {
         }
 
         if by_offset.is_empty() {
-            return Err(absent());
+            return Ok(None);
         }
-        Ok((written, by_offset.into_values().collect()))
+        Ok(Some((written, by_offset.into_values().collect())))
     }
 
     /// Reconstruct `StripeDir` entries for `slab_id` across surviving cluster peers (`SF-27`).
     pub(super) fn discover_slab_directory(&self, slab_id: SlabRef) -> Result<()> {
-        for record in self.held_stripes(slab_id, None)?.1 {
-            self.directory.enter(Arc::new(record), &self.cas);
+        for record in self.held_stripes(slab_id, None, false)?.1 {
+            self.directory.discover(record);
         }
         Ok(())
     }
@@ -392,7 +413,7 @@ impl Reader {
         let Some(named) = self.directory.locate_arc(slab_id) else {
             return false;
         };
-        let Ok((_, held)) = self.held_stripes(slab_id, None) else {
+        let Ok((_, held)) = self.held_stripes(slab_id, None, false) else {
             return false;
         };
         let location = Arc::clone(&held[0].location);

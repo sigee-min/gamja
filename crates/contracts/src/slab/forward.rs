@@ -8,6 +8,9 @@ pub const PREFIX: &[u8] = b"\x80repl/slab/forward/v1/";
 pub const RETIRED_KEY: &[u8] = b"\x80repl/slab/retired/v1";
 /// An absent page or a set bit means open or unknown. Only a decision can clear a bit.
 pub const OPEN_PREFIX: &[u8] = b"\x80repl/slab/open/";
+/// Pages of the same shape as the open pages. A cleared bit orders the slab
+/// sealed: its bytes take no new stripe, only copies of the ones it holds.
+pub const SEALED_PREFIX: &[u8] = b"\x80repl/slab/sealed/";
 pub const PAGE_BYTES: usize = 512;
 
 pub fn open_bit(slab: SlabRef) -> (SlabRef, usize) {
@@ -22,7 +25,19 @@ pub fn open_key(page: SlabRef) -> Vec<u8> {
 }
 
 pub fn open_page(key: &[u8]) -> Option<SlabRef> {
-    let page = SlabRef::from_bytes(key.strip_prefix(OPEN_PREFIX)?.try_into().ok()?).ok()?;
+    page_of(OPEN_PREFIX, key)
+}
+
+pub fn sealed_key(page: SlabRef) -> Vec<u8> {
+    [SEALED_PREFIX, &page.to_bytes()].concat()
+}
+
+pub fn sealed_page(key: &[u8]) -> Option<SlabRef> {
+    page_of(SEALED_PREFIX, key)
+}
+
+fn page_of(prefix: &[u8], key: &[u8]) -> Option<SlabRef> {
+    let page = SlabRef::from_bytes(key.strip_prefix(prefix)?.try_into().ok()?).ok()?;
     (page.store.0 != [0; 16] && open_bit(page).1 == 0).then_some(page)
 }
 

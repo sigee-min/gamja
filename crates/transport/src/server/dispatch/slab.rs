@@ -2,13 +2,14 @@
 
 use crate::{
     client::slab::{
-        PATH_SLAB_APPEND_BATCH, PATH_SLAB_APPEND_STRIPE,
+        PATH_SLAB_APPEND_BATCH, PATH_SLAB_APPEND_STRIPE, PATH_SLAB_COPY_STRIPE,
+        PATH_SLAB_SURVEY_SLAB,
         PATH_SLAB_DESCRIBE_SLAB, PATH_SLAB_LIST_SLABS, PATH_SLAB_READ_RANGE, PATH_SLAB_REPAIR_RANGE,
     },
     rpc::frame::QosTier,
     server::{
         CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy,
-        ExtensionRoute, MultiplexRouter, RpcServiceExtension,
+        ExtensionRoute, Gate, MultiplexRouter, RpcServiceExtension,
     },
     wire::{
         MAX_SLAB_STRIPE_HEADER_BYTES as MAX_STRIPE_HEADER_BYTES,
@@ -30,9 +31,19 @@ use std::sync::Arc;
 
 const MAX_BATCH_ITEMS: usize = 4096;
 
+/// Background describes one node serves at once, of its eight RPC workers.
+const SURVEYS: usize = 2;
+/// Askers that wait for one of those turns, served in the order they came.
+const SURVEY_QUEUE: usize = 32;
+/// Below the shortest request limit a caller can be configured with.
+const SURVEY_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Storage-agnostic server handler implemented by `gamja-agent` over `BlockTransport`.
 pub trait SlabRpcHandler: SlabShardIo + 'static {
     fn describe_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Vec<u8>>;
+
+    /// The survey reply: a state byte, then the description if there is one.
+    fn survey_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Vec<u8>>;
 
     /// One ascending page of the slabs a disk of this node holds, above `after`.
     fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>>;
@@ -127,6 +138,26 @@ impl RpcServiceExtension for SlabRpcExtension {
                 },
             ),
             mount(
+                PATH_SLAB_COPY_STRIPE,
+                QosTier::P1,
+                Class::Background,
+                max_msg,
+                |handler, body| {
+                    let mut r = BinaryReader::new(body, "slab_copy_stripe");
+                    let item = read_append_item(&mut r)?;
+                    r.finish()?;
+                    let offset = handler.copy_stripe(
+                        item.replica,
+                        item.slab_id,
+                        item.shard_index,
+                        item.segment_header,
+                        item.stripe_header,
+                        item.data,
+                    )?;
+                    Ok(Bytes::copy_from_slice(&offset.to_be_bytes()))
+                },
+            ),
+            mount(
                 PATH_SLAB_APPEND_BATCH,
                 QosTier::P1,
                 Class::Other,
@@ -207,6 +238,21 @@ impl RpcServiceExtension for SlabRpcExtension {
                     Ok(Bytes::from(handler.describe_slab(replica, slab_id)?))
                 },
             ),
+            mount(
+                PATH_SLAB_SURVEY_SLAB,
+                QosTier::P2,
+                Class::Background,
+                256,
+                |handler, body| {
+                    let mut r = BinaryReader::new(body, "slab_survey_slab");
+                    let replica = ReplicaId(r.read_bytes::<16>()?);
+                    let slab_id = SlabRef::from_bytes(r.read_bytes()?)?;
+                    r.finish()?;
+                    Ok(Bytes::from(handler.survey_slab(replica, slab_id)?))
+                },
+            )
+            // A turned-away asker hears the busy state byte, not an error.
+            .with_gate(Gate::new(SURVEYS, SURVEY_QUEUE, SURVEY_WAIT, &[0])),
             mount(
                 PATH_SLAB_LIST_SLABS,
                 QosTier::P1,

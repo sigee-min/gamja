@@ -73,6 +73,28 @@ pub trait SlabShardIo: Send + Sync {
         data: &[u8],
     ) -> Result<u64>;
 
+    /// [`Self::append_stripe`] for a stripe the slab already holds elsewhere, as
+    /// a repair or a member taking a fragment over writes it. A sealed slab takes
+    /// these and no new stripe.
+    fn copy_stripe(
+        &self,
+        replica: crate::replication::ReplicaId,
+        slab_id: SlabRef,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        self.append_stripe(
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        )
+    }
+
     /// Coalesced batch append of shard stripes, returning `data` byte offsets in input order.
     fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
         let mut out = Vec::with_capacity(items.len());

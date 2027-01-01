@@ -4,9 +4,11 @@
 
 use super::{
     format::SlabBinding,
+    format::SlabDescribePayload,
     forward::Lanes,
     member::covers,
     packer::{StagedChunk, StripePacker},
+    sizing::{ABSENT, CONTRADICTION, Gathered, LONGER, SILENT, Weighing, union_bytes},
     store::SlabFabric,
     transport::LocalSlabShard,
     writer::StripeRecord,
@@ -20,12 +22,63 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, atomic::Ordering},
 };
 
 /// Pages of other members' slabs one pass reads.
 const LIST_PAGES: usize = 64;
+
+/// Requests one collection page sends to holders of other stores' slabs.
+const PAGE_LOOKUPS: usize = 512;
+
+/// Slabs sealed in one decision, ahead of being weighed.
+const SEAL_PAGE: usize = 256;
+
+/// How far the slab lists of the other members' disks are read.
+#[derive(Default)]
+pub(super) struct Listing {
+    /// Which start this is; a page read for an earlier one is dropped.
+    start: u64,
+    disks: BTreeSet<ReplicaId>,
+    /// The last entry entered from each disk not read to its end.
+    after: BTreeMap<ReplicaId, SlabRef>,
+    done: BTreeSet<ReplicaId>,
+    /// The disks whose lists named each slab; kept when the lists start over.
+    holders: BTreeMap<SlabRef, BTreeSet<ReplicaId>>,
+    /// Slabs still to be weighed, each with what is gathered of it.
+    unweighed: VecDeque<Weighing>,
+    /// Why each slab weighed without a size has none.
+    unsized_slabs: BTreeMap<SlabRef, &'static str>,
+    /// The counts of `unsized_slabs` last warned about.
+    warned: BTreeMap<&'static str, u64>,
+}
+
+impl Listing {
+    fn counts(&self) -> BTreeMap<&'static str, u64> {
+        let mut counts = BTreeMap::new();
+        for reason in self.unsized_slabs.values() {
+            *counts.entry(*reason).or_default() += 1;
+        }
+        counts
+    }
+
+    /// Warn once for each change of how many slabs have no size, by reason.
+    fn warn_unsized(&mut self) {
+        let counts = self.counts();
+        if counts == self.warned {
+            return;
+        }
+        let of = |reason| counts.get(reason).copied().unwrap_or(0);
+        model::log::warn(
+            "replication",
+            "slabs of unknown size count as whole ones",
+            &[SILENT, ABSENT, LONGER, CONTRADICTION]
+                .map(|reason| model::log::Field::u64(reason, of(reason))),
+        );
+        self.warned = counts;
+    }
+}
 
 struct ClearCompactionPacker<'a>(&'a SlabFabric);
 
@@ -58,103 +111,308 @@ fn written_end(records: &[Arc<StripeRecord>], index: u8) -> Option<u64> {
 
 impl SlabFabric {
     /// Of a slab another store wrote, a member logs no stripe: it holds a
-    /// fragment, counts references, or finds it only on another holder. The
-    /// writer made the fragments durable before any pointer into them was
-    /// decided, so the records, and with them the slab's size and binding, are
-    /// read from there and logged as the writer logged them. Evidence that is
-    /// short of a holder, of what a disk here holds or of a reference leaves the
-    /// slab for a later pass.
-    fn record_held_slabs(&self, membership: Option<&[u8]>) -> Result<()> {
+    /// fragment, counts references, or finds it only on another holder. These are
+    /// queued here and weighed over the following pages. The queue is filled
+    /// again only once it is empty, so one that fails waits for all others.
+    fn queue_held_slabs(&self, membership: Option<&[u8]>) -> Result<()> {
         // A holder is reached at the disks the ordered membership lists.
         if let Some(held) = membership {
             self.name_disks(&Configuration::decode(held)?.disks);
         }
-        let Some(wal) = &self.wal else {
+        if self.wal.is_none() {
             return Ok(());
-        };
+        }
         let _pass = self.passes.lock();
+        self.read_lists();
+        if !self.listing.lock().unweighed.is_empty() {
+            return Ok(());
+        }
         let mut held = BTreeMap::<SlabRef, Vec<LocalSlabShard>>::new();
         for shard in self.transport.list_local_shards()? {
             held.entry(shard.slab_id).or_default().push(shard);
         }
-        for slab in self
-            .cas
-            .counted_slabs()
-            .into_iter()
-            .chain(self.listed_slabs())
-        {
+        for slab in self.cas.counted_slabs() {
             held.entry(slab).or_default();
         }
-        held.retain(|slab, _| !slab.is_zero() && slab.store != self.origin.0);
-        for (id, shards) in held {
-            let reaches = |records: &[Arc<StripeRecord>]| {
-                !records.is_empty()
-                    && shards.iter().all(|shard| {
-                        written_end(records, shard.shard_index) >= Some(shard.size_bytes)
-                    })
-            };
-            if self.cas.forwards.read().retired(id)
-                || self.pending_deletes.lock().contains_key(&id)
-                || reaches(&self.directory.slab_stripes(id))
-            {
-                continue;
-            }
-            let Ok((_, records)) = self.reader.held_stripes(id, None) else {
-                continue;
-            };
-            let records: Vec<_> = records.into_iter().map(Arc::new).collect();
-            // A holder that did not answer shows no stripe of its fragment.
-            let answered = records.first().is_some_and(|first| {
-                (0..first.shard_disk_offsets.len()).all(|index| {
-                    records
-                        .iter()
-                        .any(|record| record.shard_disk_offsets[index].is_some())
-                })
-            });
-            let referred = self.cas.slab_pointers(id);
-            let covered = referred
-                .iter()
-                .all(|&ptr| records.iter().any(|record| covers(&record.header, ptr)));
-            if !(answered && covered && reaches(&records)) {
-                continue;
-            }
-            for page in records.chunks(256) {
-                self.checkpoint_wal_if_needed()?;
-                wal.apply_stripes(&self.directory, &self.cas, page)?;
+        held.retain(|&slab, shards| {
+            !slab.is_zero() && slab.store != self.origin.0 && self.unweighed(slab, shards)
+        });
+        // Counted as unknown from now on, not as nothing, until it is weighed.
+        for (&slab, shards) in &held {
+            if !shards.is_empty() {
+                self.cas.list_slab(slab);
             }
         }
+        let queued = held
+            .into_iter()
+            .map(|(slab, shards)| Weighing::new(slab, shards));
+        self.listing.lock().unweighed = queued.collect();
         Ok(())
     }
 
-    /// Slabs the other members' disks hold, a bounded number of pages from where
-    /// the last pass stopped. They are candidates only: a disk that does not
-    /// answer, or an entry it leaves out, says nothing about a slab.
-    fn listed_slabs(&self) -> BTreeSet<SlabRef> {
-        let mut disks: Vec<ReplicaId> = self.targets_snapshot().iter().map(|t| t.replica).collect();
-        disks.retain(|disk| !self.transport.is_local_disk(*disk));
-        disks.sort_unstable();
-        let mut resume = self.listed_after.lock();
-        let first = resume.map_or(0, |(disk, _)| disks.partition_point(|d| *d < disk));
-        let mut found = BTreeSet::new();
-        let mut pages = LIST_PAGES;
-        for &disk in disks.iter().cycle().skip(first).take(disks.len()) {
-            let held = resume.take().filter(|(at, _)| *at == disk);
-            let mut after = held.map_or(SlabRef::ZERO, |(_, after)| after);
-            while let Ok(page) = self.transport.list_slabs(disk, after) {
-                // Each page goes on above the last one, whatever it repeats.
-                let Some(last) = page.iter().copied().max().filter(|last| *last > after) else {
+    /// Whether the stripes `records` name reach everything held here.
+    fn reaches(shards: &[LocalSlabShard], records: &[Arc<StripeRecord>]) -> bool {
+        !records.is_empty()
+            && shards
+                .iter()
+                .all(|shard| written_end(records, shard.shard_index) >= Some(shard.size_bytes))
+    }
+
+    /// Whether a holder has to be asked about this slab.
+    fn unweighed(&self, id: SlabRef, shards: &[LocalSlabShard]) -> bool {
+        let confirmed = !shards.is_empty() || !self.cas.slab_pointers(id).is_empty();
+        let sized = self.cas.slab_usage(id).is_some();
+        !(self.cas.forwards.read().retired(id)
+            || self.pending_deletes.lock().contains_key(&id)
+            || (sized && (!confirmed || Self::reaches(shards, &self.directory.slab_stripes(id)))))
+    }
+
+    /// Weigh queued slabs, sending at most `PAGE_LOOKUPS` requests; a slab
+    /// that needs more goes on in the next page. The writer made the fragments
+    /// durable before any pointer into them was decided, so the records, and
+    /// with them the slab's size and binding, are read from there. A slab a
+    /// fragment or a reference here confirms is logged as the writer logged it;
+    /// one only a peer lists keeps its size in memory. Evidence that is short of
+    /// a holder, of what a disk here holds or of a reference leaves the slab
+    /// for a later turn.
+    fn weigh_held_slabs(&self) -> Result<()> {
+        if self.wal.is_none() {
+            return Ok(());
+        }
+        let _pass = self.passes.lock();
+        let mut budget = PAGE_LOOKUPS;
+        let mut busy = BTreeSet::new();
+        let mut turns = self.listing.lock().unweighed.len();
+        while turns > 0 {
+            turns -= 1;
+            let Some(mut weighing) = self.listing.lock().unweighed.pop_front() else {
+                break;
+            };
+            let id = weighing.slab;
+            if !self.unweighed(id, &weighing.shards) {
+                continue;
+            }
+            self.seal_ahead(id);
+            let listed = self.listing.lock().holders.get(&id).cloned();
+            weighing.listed_by(listed.unwrap_or_default());
+            match self.gather(&mut weighing, &mut budget, &mut busy)? {
+                Gathered::Spent => {
+                    self.listing.lock().unweighed.push_front(weighing);
                     break;
-                };
-                found.extend(page);
-                after = last;
-                pages -= 1;
-                if pages == 0 {
-                    *resume = Some((disk, after));
-                    return found;
                 }
+                // To the back: the slabs behind it may need no busy node.
+                Gathered::Busy => self.listing.lock().unweighed.push_back(weighing),
+                Gathered::Unknown(reason) => self.leave_unsized(id, reason),
+                Gathered::All(replies) => self.weigh(id, &weighing.shards, replies)?,
             }
         }
-        found
+        self.listing.lock().warn_unsized();
+        Ok(())
+    }
+
+    /// Seal `slab` and the ones queued behind it, in one decision. A refused
+    /// one leaves them unsealed, and so unsized.
+    fn seal_ahead(&self, slab: SlabRef) {
+        if self.cas.forwards.read().sealed(slab) {
+            return;
+        }
+        let behind: Vec<_> = {
+            let listing = self.listing.lock();
+            let queued = listing.unweighed.iter().map(|queued| queued.slab);
+            queued.take(SEAL_PAGE - 1).collect()
+        };
+        let slabs: Vec<_> = std::iter::once(slab).chain(behind).collect();
+        let _ = self.seal(&slabs);
+    }
+
+    fn leave_unsized(&self, slab: SlabRef, reason: &'static str) {
+        self.cas.size_listed(slab, 0);
+        self.listing.lock().unsized_slabs.insert(slab, reason);
+    }
+
+    fn weigh(
+        &self,
+        id: SlabRef,
+        shards: &[LocalSlabShard],
+        replies: Vec<(ReplicaId, SlabDescribePayload)>,
+    ) -> Result<()> {
+        let Some(wal) = &self.wal else {
+            return Ok(());
+        };
+        let referred = self.cas.slab_pointers(id);
+        let confirmed = !shards.is_empty() || !referred.is_empty();
+        let stored = union_bytes(&replies);
+        let assembled = self.reader.assemble(id, replies);
+        let (Some(stored), Ok(assembled)) = (stored, assembled) else {
+            self.leave_unsized(id, CONTRADICTION);
+            return Ok(());
+        };
+        let Some((_, records)) = assembled else {
+            if confirmed {
+                self.leave_unsized(id, SILENT);
+            } else {
+                self.cas.drop_listed(id);
+                self.listing.lock().unsized_slabs.remove(&id);
+            }
+            return Ok(());
+        };
+        let records: Vec<_> = records.into_iter().map(Arc::new).collect();
+        // A holder that showed no stripe of its fragment did not answer for it.
+        let answered = records.first().is_some_and(|first| {
+            (0..first.shard_disk_offsets.len()).all(|index| {
+                records
+                    .iter()
+                    .any(|record| record.shard_disk_offsets[index].is_some())
+            })
+        });
+        let covered = referred
+            .iter()
+            .all(|&ptr| records.iter().any(|record| covers(&record.header, ptr)));
+        if !(answered && covered && Self::reaches(shards, &records)) {
+            self.leave_unsized(id, SILENT);
+            return Ok(());
+        }
+        if !confirmed {
+            self.cas.size_listed(id, stored);
+            self.listing.lock().unsized_slabs.remove(&id);
+            return Ok(());
+        }
+        // Only the chosen copy is recorded: another copy with more leaves the
+        // size unknown.
+        let sizes = records.iter().map(|r| u64::from(r.header.payload_bytes));
+        if sizes.sum::<u64>() != stored {
+            self.leave_unsized(id, LONGER);
+            return Ok(());
+        }
+        for page in records.chunks(256) {
+            self.checkpoint_wal_if_needed()?;
+            wal.apply_stripes(&self.directory, &self.cas, page)?;
+        }
+        self.listing.lock().unsized_slabs.remove(&id);
+        Ok(())
+    }
+
+    fn remote_disks(&self) -> BTreeSet<ReplicaId> {
+        let targets = self.targets_snapshot();
+        let disks = targets.iter().map(|target| target.replica);
+        disks
+            .filter(|disk| !self.transport.is_local_disk(*disk))
+            .collect()
+    }
+
+    /// Start the lists over: nothing read so far proves that no slab is missing.
+    pub fn forget_listing(&self) {
+        let disks = self.remote_disks();
+        let mut listing = self.listing.lock();
+        self.cas
+            .unproven
+            .store(!disks.is_empty(), Ordering::Release);
+        *listing = Listing {
+            start: listing.start + 1,
+            disks,
+            holders: std::mem::take(&mut listing.holders),
+            unsized_slabs: std::mem::take(&mut listing.unsized_slabs),
+            warned: std::mem::take(&mut listing.warned),
+            ..Default::default()
+        };
+    }
+
+    /// Read the lists of the `back` disks from the start, and drop what they
+    /// said before; every other disk keeps its place. The proof ends until all
+    /// are read.
+    pub(super) fn relist(&self, back: &BTreeSet<ReplicaId>) {
+        let disks = self.remote_disks();
+        let mut listing = self.listing.lock();
+        self.cas
+            .unproven
+            .store(!disks.is_empty(), Ordering::Release);
+        listing.start += 1;
+        for disk in back {
+            listing.after.remove(disk);
+            listing.done.remove(disk);
+            for weighing in &mut listing.unweighed {
+                weighing.forget(*disk);
+            }
+        }
+    }
+
+    /// Enter the slabs the other members' disks hold, a bounded number of pages
+    /// from where the last pass stopped. A disk's place moves only past entries
+    /// entered, and a disk that does not answer keeps it. A list says nothing
+    /// about a slab it leaves out. No lock is held while a disk answers.
+    fn read_lists(&self) {
+        let disks = self.remote_disks();
+        let start = {
+            let mut listing = self.listing.lock();
+            let forwards = self.cas.forwards.read();
+            listing.holders.retain(|&slab, _| !forwards.retired(slab));
+            drop(forwards);
+            if listing.disks != disks {
+                self.cas
+                    .unproven
+                    .store(!disks.is_empty(), Ordering::Release);
+                listing.disks.clone_from(&disks);
+            }
+            listing.start
+        };
+        let mut silent = BTreeSet::new();
+        let mut pages = LIST_PAGES;
+        for &disk in &disks {
+            while pages > 0 {
+                let after = {
+                    let listing = self.listing.lock();
+                    if listing.start != start || listing.done.contains(&disk) {
+                        break;
+                    }
+                    listing.after.get(&disk).copied().unwrap_or(SlabRef::ZERO)
+                };
+                let page = self.transport.list_slabs(disk, after);
+                let mut listing = self.listing.lock();
+                if listing.start != start {
+                    return;
+                }
+                let Ok(page) = page else {
+                    self.cas.unproven.store(true, Ordering::Release);
+                    silent.insert(disk);
+                    break;
+                };
+                // Each page goes on above the last one, whatever it repeats.
+                let Some(last) = page.iter().copied().max().filter(|last| *last > after) else {
+                    listing.done.insert(disk);
+                    listing.after.remove(&disk);
+                    break;
+                };
+                for slab in page {
+                    if !slab.is_zero()
+                        && slab.store != self.origin.0
+                        && !self.cas.forwards.read().retired(slab)
+                        && !self.pending_deletes.lock().contains_key(&slab)
+                    {
+                        self.cas.list_slab(slab);
+                        // Sized without this holder: unknown until it answers.
+                        if listing.holders.entry(slab).or_default().insert(disk) {
+                            self.cas.size_listed(slab, 0);
+                        }
+                    }
+                }
+                listing.after.insert(disk, last);
+                pages -= 1;
+            }
+        }
+        let mut listing = self.listing.lock();
+        if listing.start != start {
+            return;
+        }
+        if disks.iter().all(|disk| listing.done.contains(disk)) {
+            self.cas.unproven.store(false, Ordering::Release);
+            listing.done.clear();
+        } else if disks
+            .iter()
+            .all(|disk| listing.done.contains(disk) || silent.contains(disk))
+        {
+            // The disks that answer are read again while the others stay silent.
+            listing.done.clear();
+        }
     }
 
     /// A crash can leave an append beyond the last published stripe on a
@@ -175,6 +433,27 @@ impl SlabFabric {
         Ok(())
     }
 
+    /// How many slabs are left without a size, by reason.
+    pub fn unsized_slabs(&self) -> BTreeMap<&'static str, u64> {
+        self.listing.lock().counts()
+    }
+
+    pub(super) fn forget_unsized(&self, slab: SlabRef) {
+        self.listing.lock().unsized_slabs.remove(&slab);
+    }
+
+    /// Slabs weighed without a size that only their size keeps: they are
+    /// retired like any other nothing names. Lines that contradict each other
+    /// are kept as evidence.
+    fn retirable_unsized(&self) -> BTreeSet<SlabRef> {
+        let listing = self.listing.lock();
+        let found = listing.unsized_slabs.iter();
+        found
+            .filter(|&(_, &reason)| reason != CONTRADICTION)
+            .map(|(&slab, _)| slab)
+            .collect()
+    }
+
     pub fn compact_page(
         &self,
         cursor: &mut (usize, Option<SlabRef>),
@@ -188,10 +467,12 @@ impl SlabFabric {
             // What the releases before this pass let go of here may be retired already.
             self.retire_listed()?;
             // The member that decides moves weighs every slab it holds.
-            if let Some(lanes) = self.move_plan()? {
-                self.record_held_slabs(lanes[0].1.configuration.as_deref())?;
+            match self.move_plan()? {
+                Some(lanes) => self.queue_held_slabs(lanes[0].1.configuration.as_deref())?,
+                None => self.forget_listing(),
             }
         }
+        self.weigh_held_slabs()?;
 
         let active_slab = {
             let mut packer = self.packer.lock();
@@ -215,8 +496,10 @@ impl SlabFabric {
             }
         };
 
+        let idle = self.retirable_unsized();
         let (scanned_slabs, eligible_slabs, partial) =
-            self.cas.compaction_page(active_slab, cursor, limit, held);
+            self.cas
+                .compaction_page((active_slab, &idle), cursor, limit, held);
         let mut report = CompactReport {
             scanned_slabs,
             eligible_slabs,
@@ -247,9 +530,7 @@ impl SlabFabric {
             }
         }
         // Only an index removal credits bytes. Replayed or deferred unlinks credit zero.
-        report.reclaimed_bytes = self
-            .unlinked_bytes
-            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        report.reclaimed_bytes = self.unlinked_bytes.swap(0, Ordering::Relaxed);
         Ok((report, partial))
     }
 

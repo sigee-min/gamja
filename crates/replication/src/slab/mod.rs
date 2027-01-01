@@ -30,6 +30,7 @@ pub mod packer;
 pub mod profile_write;
 pub mod reader;
 mod reader_repair;
+mod sizing;
 pub mod slicer;
 pub mod store;
 mod store_port;
@@ -65,5 +66,5 @@ pub use topology::{
     PlacementPlan, parse_manual_erasure_profile, plan_placement,
     plan_placement_for_storage_profile, plan_placement_with_policy, select_profile,
 };
-pub use transport::{LocalSlabShard, ShardAppendItem, ShardTransport};
+pub use transport::{Answer, LocalSlabShard, ShardAppendItem, ShardTransport, Survey};
 pub use writer::{StripeDir, StripeRecord, write_packed_stripe};

@@ -40,6 +40,25 @@ impl SlabShardIo for SlabRpcService {
         )
     }
 
+    fn copy_stripe(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabRef,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        self.local.copy_stripe(
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        )
+    }
+
     fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
         self.local.append_batch(items)
     }
@@ -75,6 +94,10 @@ impl SlabRpcHandler for SlabRpcService {
             Some(payload) => payload.encode(),
             None => Ok(Vec::new()),
         }
+    }
+
+    fn survey_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Vec<u8>> {
+        self.local.survey_slab(replica, slab_id)?.encode()
     }
 
     fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {

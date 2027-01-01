@@ -114,7 +114,7 @@ impl SlabFabric {
                     !held.eq(plan.location.shards.iter().map(|shard| shard.replica))
                 });
                 if retired.contains(&slab_id)
-                    || self.cas.forwards.read().retired(slab_id)
+                    || self.cas.forwards.read().sealed(slab_id)
                     || elsewhere
                     || plan.profile != packed.header.profile
                     || self.cas.slab_is_closed(slab_id)
@@ -296,7 +296,18 @@ impl SlabFabric {
         let Some(mut limit) = max_slab_bytes else {
             return Ok(());
         };
-        let needed = self.cas.recorded_bytes().saturating_add(pending_bytes);
+        // A set limit is a hard one: it takes a write only against an upper
+        // bound, and there is none while a peer's list is unread. With remote
+        // disks and no move lane here no list is ever read, so it refuses every
+        // write. The store's own size (no limit set) is kept against what is
+        // known; `Some(0)` is no limit at all.
+        let held = match self.config.read().max_slab_bytes {
+            Some(_) => self.cas.occupied_bound().ok_or_else(|| {
+                Error::ResourceExhausted("slab fabric usage is not yet known".into())
+            })?,
+            None => self.cas.occupied_bytes(),
+        };
+        let needed = held.saturating_add(pending_bytes);
         if needed <= limit {
             return Ok(());
         }

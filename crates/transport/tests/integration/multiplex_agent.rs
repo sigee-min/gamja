@@ -1121,6 +1121,9 @@ impl SlabRpcHandler for Latch {
     fn describe_slab(&self, _: ReplicaId, _: SlabRef) -> Result<Vec<u8>> {
         self.hold()
     }
+    fn survey_slab(&self, _: ReplicaId, _: SlabRef) -> Result<Vec<u8>> {
+        self.hold()
+    }
     fn list_slabs(&self, _: ReplicaId, _: SlabRef) -> Result<Vec<SlabRef>> {
         self.hold()
     }
@@ -1402,5 +1405,45 @@ fn slab_reply_ceiling_follows_the_status() -> Result<()> {
         });
         assert_eq!(got.as_ref().err().and_then(Error::message), want);
     }
+    server.shutdown()
+}
+
+/// Two surveys are served at once and the next is told the node is busy, which
+/// holds up no other read and keeps no caller out for good.
+#[test]
+fn a_busy_slab_survey_answers_at_once_and_every_caller_gets_through() -> Result<()> {
+    let ((entry, entered), (release, gate)) = (channel(), channel());
+    let latch = Arc::new(Latch(entry, Mutex::new(gate)));
+    let services = MultiplexServices::default().with_extension(&SlabRpcExtension::new(latch))?;
+    let server = start_multiplex(ServerConfig::loopback(0, BEARER), services)?;
+    let slabs = SlabClient::with_config(ClientConfig::new(server.address(), BEARER))?;
+    let replica = ReplicaId(id16(1));
+    // The latched handler answers a survey it ran with "not found".
+    let busy = || match slabs.survey_slab(replica, test_slab(1)) {
+        Ok(answer) => {
+            assert_eq!(answer, [0]);
+            true
+        }
+        Err(error) => {
+            assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
+            false
+        }
+    };
+    let caller = || while busy() {};
+    std::thread::scope(|scope| -> Result<()> {
+        let held = [scope.spawn(caller), scope.spawn(caller)];
+        entered.recv().unwrap();
+        entered.recv().unwrap();
+        assert!(busy(), "both turns are taken");
+        assert_eq!(slabs.read_range(replica, test_slab(3), 0, 0, 16)?, [7; 16]);
+        let waiting: Vec<_> = (0..6).map(|_| scope.spawn(caller)).collect();
+        for _ in 0..8 {
+            release.send(false).unwrap();
+        }
+        for caller in held.into_iter().chain(waiting) {
+            caller.join().unwrap();
+        }
+        Ok(())
+    })?;
     server.shutdown()
 }

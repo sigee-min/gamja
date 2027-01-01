@@ -2,7 +2,7 @@
 //! `SlabFabric::reconstruct_stripe_shards`, and verified shard repair/relocation.
 
 use super::{probe::SlabProbe, snapshot::SweepSnapshot};
-use crate::slab::{SlabFabric, StripeRecord};
+use crate::slab::{Answer, SlabFabric, StripeRecord};
 use contracts::{
     replication::{BrakeReason, ReplicaId},
     slab::{ShardLoc, SlabLoc, SlabRef},
@@ -203,10 +203,12 @@ pub(super) fn reconstruct_and_push_slab(
         let held = if in_place {
             None
         } else {
-            let Ok(found) = transport.describe_slab(assignment.replica, slab_id) else {
+            // A busy or silent target is tried again by a later sweep.
+            let Ok(Answer::Held(survey)) = transport.survey_slab(assignment.replica, slab_id)
+            else {
                 return Ok(None);
             };
-            found
+            survey.found
         };
         targets.push((assignment, segment_header, held));
     }
@@ -258,7 +260,7 @@ pub(super) fn reconstruct_and_push_slab(
                 off
             } else {
                 // The disk keeps a segment header it already has.
-                let Ok(off) = transport.append_stripe(
+                let Ok(off) = transport.copy_stripe(
                     assignment.replica,
                     slab_id,
                     assignment.shard_idx,
