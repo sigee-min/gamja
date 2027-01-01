@@ -1,10 +1,10 @@
 import { useState, type FormEvent } from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as adminApi from '@/components/admin/adminApi';
 import { BranchCreateDialog } from '@/components/admin/branches/BranchCreateDialog';
-import { BranchMergeDialog } from '@/components/admin/branches/BranchMergeDialog';
+import { type BranchComparison, BranchComparisonDialog } from '@/components/admin/branches/BranchComparisonDialog';
 import { FormField } from '@/components/shared/FormField';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { PayloadFilterFields } from '@/components/shared/PayloadFilterFields';
@@ -12,6 +12,8 @@ import { ProjectionMountDialog } from '@/components/shared/ProjectionMountDialog
 import { AutoRagPolicySheet } from '@/components/shared/auto-rag/AutoRagPolicySheet';
 import { createInitialAutoRagForm } from '@/components/shared/auto-rag/autoRagForm';
 import { Input } from '@/components/ui/input';
+import { setLocale } from '@/lib/i18n';
+import type { BranchRef } from '@/lib/types';
 import { ScheduleCreateSheet } from '@/views/admin/automation/ScheduleCreateSheet';
 import { IlmPolicyCard } from '@/views/admin/data/IlmPolicyCard';
 import { TenantQuotaCard } from '@/views/admin/data/TenantQuotaCard';
@@ -73,6 +75,8 @@ async function selectOption(user: User, scope: Scope, name: string, option: stri
 }
 
 describe('FormField accessibility', () => {
+  afterEach(() => setLocale('en'));
+
   it('associates repeated labels with unique controls and preserves their IDs on rerender', async () => {
     const user = userEvent.setup();
     function RepeatedFields({ label }: { label: string }) {
@@ -142,37 +146,25 @@ describe('FormField accessibility', () => {
     });
   });
 
-  it('labels the fixed merge target and strategy control', async () => {
+  it.each([
+    ['en', 'Into', 'If both sides changed a key', 'Keep the branch version', 'Compare with'],
+    ['ko', '병합 대상', '양쪽에서 같은 키를 바꿨다면', '브랜치 버전 유지', '비교할 브랜치'],
+  ] as const)('labels the merge and comparison controls in %s', async (locale, into, rule, keep, other) => {
+    setLocale(locale);
     const user = userEvent.setup();
-    function Merge() {
-      const [strategy, setStrategy] = useState<'fail_on_conflict' | 'prefer_branch' | 'prefer_main'>(
-        'fail_on_conflict',
-      );
-      return (
-        <BranchMergeDialog
-          source={{
-            branch_id: 'exp/accessibility',
-            parent_branch: null,
-            scope: { kind: 'table', target: 'docs' },
-            base_generation: 1,
-            base_timestamp_ms: 1700000000000,
-            created_at_ms: 1700000000000,
-            overlay_key_count: 0,
-            status: 'active',
-          }}
-          strategy={strategy}
-          busy={false}
-          conflictReport={null}
-          onStrategyChange={setStrategy}
-          onSubmit={vi.fn()}
-          onClose={vi.fn()}
-        />
-      );
+    const source = { branch_id: 'exp/accessibility', status: 'active' } as BranchRef;
+    const merge = { mode: 'merge', source, strategy: 'fail_on_conflict', conflicts: null } as const;
+    function Compare({ diff }: { diff?: BranchComparison }) {
+      const [selected, setSelected] = useState<BranchComparison | null>(merge);
+      const shared = { branches: [], busy: false, onDiff: vi.fn(), onMerge: vi.fn() };
+      return <BranchComparisonDialog {...shared} comparison={diff ?? selected} onChange={setSelected} />;
     }
-    render(<Merge />);
+    const { rerender } = render(<Compare />);
     const dialog = within(screen.getByRole('dialog'));
-    expect(await expectNativeField(user, dialog, 'Into')).toHaveAttribute('readonly');
-    await selectOption(user, dialog, 'If both sides changed a key', 'Keep the branch version');
+    expect(await expectNativeField(user, dialog, into)).toHaveAttribute('readonly');
+    await selectOption(user, dialog, rule, keep);
+    rerender(<Compare diff={{ mode: 'diff', source, target: 'main', entries: null }} />);
+    expect(screen.getByRole('combobox', { name: other })).toHaveTextContent('main');
   });
 
   it('labels Auto-RAG inputs in BM25 and hybrid modes without weakening prefix validation', async () => {
