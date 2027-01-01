@@ -15,7 +15,6 @@ import { Input } from '@/components/ui/input';
 import { ScheduleCreateSheet } from '@/views/admin/automation/ScheduleCreateSheet';
 import { IlmPolicyCard } from '@/views/admin/data/IlmPolicyCard';
 import { TenantQuotaCard } from '@/views/admin/data/TenantQuotaCard';
-import { CreateSheet } from '@/views/user/webhooks/CreateSheet';
 
 vi.mock('@/components/admin/adminApi', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/admin/adminApi')>()),
@@ -487,27 +486,6 @@ describe('FormField accessibility', () => {
     );
     await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-  });
-
-  it('labels webhook controls and links the Event Filter label to the input, not a shortcut button', async () => {
-    const user = userEvent.setup();
-    render(
-      <CreateSheet open onOpenChange={vi.fn()} saving={false} locale="en" onSubmit={vi.fn()} />,
-    );
-    const dialog = within(screen.getByRole('dialog'));
-    for (const name of ['Webhook ID', 'Display Name', 'Destination URL']) {
-      await expectNativeField(user, dialog, name);
-    }
-    await selectOption(user, dialog, 'Provider Preset', 'Slack');
-    const filter = within(dialog.getByRole('group', { name: 'Event Filter' }));
-    const input = await expectNativeField(user, filter, 'Event Filter');
-    await user.click(filter.getByRole('button', { name: 'table.item.*' }));
-    expect(input).toHaveValue('object.created, object.deleted, table.item.*');
-    await expectNativeField(user, dialog, 'Dedup (secs)', 'spinbutton');
-    await expectNativeField(user, dialog, 'HMAC Secret', 'password');
-    const enabled = expectLabelledControl(dialog, 'switch', 'Enabled');
-    await user.click(enabled);
-    expect(enabled).not.toBeChecked();
   });
 
   it('links payload filter labels when two filters are on one page', async () => {

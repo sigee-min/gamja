@@ -34,7 +34,7 @@ export interface UseHookActionsOptions {
 }
 
 export function useHookActions(options: UseHookActionsOptions) {
-  const { loading: saving, run: runSave, done, failed } = useNotifiedAction();
+  const { run: runSave, done, failed } = useNotifiedAction();
   const [busyHookId, setBusyHookId] = React.useState<string | null>(null);
   const optionsRef = React.useRef(options);
   optionsRef.current = options;
@@ -143,5 +143,5 @@ export function useHookActions(options: UseHookActionsOptions) {
     [done, runForHook],
   );
 
-  return { busyHookId, saving, saveHook, toggleHook, testHook, deleteHook };
+  return { busyHookId, saveHook, toggleHook, testHook, deleteHook };
 }

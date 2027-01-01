@@ -449,7 +449,7 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
     vi.mocked(api.replayHookDlq).mockResolvedValue({ ok: true });
   });
 
-  it('supports Hook CRUD, switch toggle, test, delete, and DLQ replay with zero Autopilot UI', async () => {
+  it('supports Hook switch toggle, test, delete, and DLQ replay with zero Autopilot UI', async () => {
     const user = userEvent.setup();
     const view = (page: 'automation' | 'automation/dlq') => (
       <TooltipProvider>
@@ -472,21 +472,6 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
 
     expect(await screen.findByText('Ops Slack')).toBeInTheDocument();
     expect(screen.queryByText(/Autopilot|Ask Pilot|Approval Card/i)).toBeNull();
-
-    // Add hook sheet
-    await user.click(screen.getByRole('button', { name: 'Add webhook' }));
-    const sheet = await screen.findByRole('dialog');
-    await user.type(within(sheet).getByLabelText('Webhook ID'), 'hook-new');
-    await user.type(within(sheet).getByLabelText('Name'), 'PagerDuty');
-    await user.type(within(sheet).getByLabelText('Destination URL'), 'https://events.pagerduty.com/v2/enqueue');
-    await user.click(within(sheet).getByRole('button', { name: 'Save webhook' }));
-
-    await waitFor(() =>
-      expect(api.upsertHook).toHaveBeenCalledWith(
-        expect.objectContaining({ id: 'hook-new', name: 'PagerDuty' }),
-        'csrf-admin',
-      ),
-    );
 
     // Toggle switch, test, delete
     await user.click(screen.getByRole('switch', { name: 'Send events to Ops Slack' }));

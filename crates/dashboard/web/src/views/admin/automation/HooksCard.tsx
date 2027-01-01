@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Play, Plus, Trash2 } from 'lucide-react';
-import { HookCreateSheet } from '@/components/admin/HookCreateSheet';
+import { HookCreateSheet, type HookFields } from '@/components/shared/HookCreateSheet';
 import { useHookActions, type HookActionApi } from '@/components/shared/useHookActions';
 import { agoText } from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/shared/StatusLabel';
@@ -12,6 +12,7 @@ import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import {
   Table,
@@ -36,6 +37,8 @@ export const PRESET_NAMES: Record<HookPreset, string> = {
   pager_duty: 'PagerDuty',
   opsgenie: 'Opsgenie',
 };
+
+const PRESET_OPTIONS = Object.entries({ ...PRESET_NAMES, webhook: 'Webhook (HMAC)' });
 
 const ADMIN_HOOK_API: HookActionApi = {
   upsert: upsertHook,
@@ -127,11 +130,42 @@ function eventsText(filter: HookConfig['filter'] | undefined): string {
   return `${severity}, ${which}`;
 }
 
+function NewHookFields({ draft, patch, input, hooks }: HookFields & { hooks: HookConfig[] }) {
+  const choice = (labelKey: string, key: 'preset' | 'severity', options: string[][]) => (
+    <div className="space-y-2">
+      <label id={`hook-sheet-${key}`} className="block text-sm font-medium text-ink">{t(labelKey)}</label>
+      <Select value={draft[key]} onValueChange={(v) => patch({ [key]: v })}>
+        <SelectTrigger aria-labelledby={`hook-sheet-${key}`}><SelectValue /></SelectTrigger>
+        <SelectContent>{options.map(([v, label]) => <SelectItem key={v} value={v}>{label}</SelectItem>)}</SelectContent>
+      </Select>
+    </div>
+  );
+  return (
+    <>
+      {input('deliverySecurity.hook_name', 'name', { required: true, maxLength: 128, placeholder: 'Ops alerts' })}
+      {input('deliverySecurity.hook_id', 'id', { required: true, maxLength: 128, placeholder: 'ops-alerts', className: 'font-code' })}
+      {hooks.some((hook) => hook.id === draft.id.trim()) && (
+        <p role="alert" className="text-sm font-medium text-warn">{t('deliverySecurity.hook_id_taken')}</p>
+      )}
+      {choice('deliverySecurity.receiver', 'preset', PRESET_OPTIONS)}
+      {input('hooks.destination_url', 'url', { type: 'url', required: true, maxLength: 2048, placeholder: 'https://hooks.example.com/services/...', className: 'font-code' })}
+      {input('deliverySecurity.hook_secret', 'secret', { type: 'password', autoComplete: 'new-password', maxLength: 1024 }, 'deliverySecurity.hook_secret_hint')}
+      {choice('deliverySecurity.sends', 'severity', ['info', 'warning', 'critical'].map((s) => [s, t(`deliverySecurity.sends_${s}`)]))}
+      {input('deliverySecurity.hook_events', 'eventFilter', { placeholder: 'io.gamja.node.fenced, io.gamja.scrub.mismatch', className: 'font-code' }, 'deliverySecurity.hook_events_hint')}
+      {input('deliverySecurity.hook_dedup', 'dedupSecs', { type: 'number', min: 0, max: 86400, className: 'tabular-nums' }, 'deliverySecurity.hook_dedup_hint')}
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-sm font-medium text-ink">{t('deliverySecurity.hook_on')}</span>
+        <Switch checked={draft.enabled} onCheckedChange={(enabled) => patch({ enabled })} aria-label={t('deliverySecurity.hook_on')} />
+      </div>
+    </>
+  );
+}
+
 export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }: HooksCardProps) {
   const [hookSheetOpen, setHookSheetOpen] = React.useState(false);
   const [tests, setTests] = React.useState<Record<string, TestResult>>({});
 
-  const { busyHookId, saving, saveHook, toggleHook, testHook: runTestHook, deleteHook: runDeleteHook } = useHookActions({
+  const { busyHookId, saveHook, toggleHook, testHook: runTestHook, deleteHook: runDeleteHook } = useHookActions({
     api: ADMIN_HOOK_API,
     csrfToken,
     saveActionLabel: t('deliverySecurity.save_hook'),
@@ -274,10 +308,14 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
       <HookCreateSheet
         open={hookSheetOpen}
         onOpenChange={setHookSheetOpen}
-        saving={saving}
-        takenIds={hooks.map((hook) => hook.id)}
         onSubmit={saveHook}
-      />
+        defaults={{ severity: 'warning', eventFilter: '', dedupSecs: '60' }}
+        textKeys={{ title: 'deliverySecurity.add_hook', description: 'deliverySecurity.add_hook_desc', submit: 'deliverySecurity.save_hook' }}
+        clearsEventFilter
+        locksCancel
+      >
+        {(fields) => <NewHookFields {...fields} hooks={hooks} />}
+      </HookCreateSheet>
     </>
   );
 }
