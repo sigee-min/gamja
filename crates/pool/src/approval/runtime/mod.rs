@@ -164,6 +164,8 @@ pub struct Runtime {
     membership: std::sync::OnceLock<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     /// The tenant a dataset's decisions are charged to, where a catalog is mounted.
     tenants: std::sync::OnceLock<TenantOf>,
+    /// Every shard runtime of this node's router, this one included.
+    node: std::sync::OnceLock<Vec<std::sync::Weak<Runtime>>>,
     pub(crate) bound: SharedPool<Job, SLOTS>,
     pub(super) table_acquisitions: super::acquisition::TableRecovery,
     shard_id: AtomicU32,
@@ -208,6 +210,7 @@ impl Runtime {
             routed_apply_lock: parking_lot::Mutex::new(()),
             membership: Default::default(),
             tenants: Default::default(),
+            node: Default::default(),
             checkpoint_signal: OrderedMutex::new(has_recovered_pending),
             #[cfg(feature = "test-raw-store")]
             background_gate: Default::default(),
@@ -248,6 +251,10 @@ impl Runtime {
 
     pub fn shard_id(&self) -> u32 {
         self.shard_id.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn join_node(&self, node: Vec<std::sync::Weak<Runtime>>) {
+        let _ = self.node.set(node);
     }
 
     pub(crate) fn charge_by_tenant(&self, tenant: TenantOf) {

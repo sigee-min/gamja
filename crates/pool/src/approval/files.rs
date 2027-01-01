@@ -72,8 +72,8 @@ impl FilesApproval for RuntimeFilesApproval {
         let runtime = self.healthy_runtime()?;
         runtime
             .commit_file(self.dataset, inode, offset, count)?
-            .blocking_wait()
-            .map_err(filesystem::model::Error::from)
+            .blocking_wait()?;
+        Ok(runtime.confirm_node_authority()?)
     }
 
     fn barrier_cow(

@@ -89,6 +89,38 @@ impl Runtime {
         Ok(())
     }
 
+    /// Confirm that this node still leads every one of its groups at one
+    /// point. A file and the decisions that can retire it live in different
+    /// groups, so one group proves nothing about the others: each ticket read
+    /// before the first fence must still hold after the last, and any group
+    /// that cannot answer refuses. A node without quorum needs no such proof.
+    pub(crate) fn confirm_node_authority(&self) -> Result<()> {
+        if self.quorum().is_none() {
+            return self.require_writable();
+        }
+        let peers = self
+            .node
+            .get()
+            .ok_or_else(|| Error::conflict("shard groups of this node are unknown"))?;
+        let mut held = Vec::with_capacity(peers.len());
+        for peer in peers {
+            let peer = peer
+                .upgrade()
+                .ok_or_else(|| Error::conflict("a shard group of this node is closed"))?;
+            let ticket = peer.ticket()?;
+            held.push((peer, ticket));
+        }
+        for (peer, _) in &held {
+            peer.read_fence()?;
+        }
+        for (peer, ticket) in &held {
+            if peer.ticket()? != *ticket {
+                return Err(Error::conflict("shard group authority changed"));
+            }
+        }
+        Ok(())
+    }
+
     /// Atomically commit a `TKV1` raw-KV mutation batch.
     pub fn commit_table_kv_batch(&self, table_id: u64, encoded_ops: Bytes) -> Result<()> {
         let _ = self.commit_table_kv_batch_conditional(table_id, encoded_ops)?;

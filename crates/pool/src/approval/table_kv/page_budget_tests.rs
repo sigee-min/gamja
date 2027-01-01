@@ -250,6 +250,7 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
         let approved = submit(rt, 1, batch.clone())?;
         rt.dispatch_batch(Duration::ZERO)?;
         let router = &c.routers[0];
+        c.writers[0].confirm_node_authority()?;
         assert_eq!(
             router
                 .fence_disk(&router.primary_shard().disk_id, "maintenance")
@@ -258,6 +259,8 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
         );
         approved.blocking_wait()?;
         assert!(leader.is_stepped_down());
+        // Its own group still answers; the file's commit must not rest on that.
+        assert!(c.writers[0].confirm_node_authority().is_err());
         assert!(elect(&c.roots, dir.path()).is_err());
         assert_eq!(peers.last().unwrap().current_term()?, leader.term());
         let live = &c.writers[0];
