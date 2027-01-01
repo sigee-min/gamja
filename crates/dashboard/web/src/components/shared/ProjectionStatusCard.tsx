@@ -1,10 +1,8 @@
-import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
-import { Copy, FolderTree, Layers, Trash2 } from 'lucide-react';
+import { FolderTree, Layers, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/shared/StatusLabel';
 import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
-import { IconButton } from '@/components/ui/icon-button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   Table,
@@ -14,12 +12,11 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { byteText } from '@/lib/format';
 import type { Resource } from '@/hooks/useResource';
 import { t } from '@/lib/i18n';
 import type { Locale, ProjectionRef, UserEndpointsResponse } from '@/lib/types';
-import { formatProjectionSource } from './useProjectionMount';
+import { formatProjectionSource, ProjectionCopyButton, ProjectionUnmountButton } from './ProjectionControls';
 
 export interface ProjectionStatusCardProps {
   locale: Locale;
@@ -42,7 +39,6 @@ export function ProjectionStatusCard({
   const { data, error, updatedAt, refreshing, reload } = resource;
   const projections = data ?? [];
   const endpoints = endpointHints.data;
-  const { copy } = useCopyToClipboard();
   const paged = useSlicePagination(projections, 5);
   const subject = t('projections.title', undefined, locale);
 
@@ -120,12 +116,7 @@ export function ProjectionStatusCard({
                   <div className="inline-flex items-center gap-2 font-code text-sm text-ink">
                     <FolderTree className="h-3.5 w-3.5 text-ink3" />
                     <span>{p.export_path}</span>
-                    <IconButton
-                      icon={Copy}
-                      label={t('projections.copy_export', undefined, locale)}
-                      aria-label={t('projections.copy_export_label', { id: p.projection_id }, locale)}
-                      onClick={() => void copy(p.export_path)}
-                    />
+                    <ProjectionCopyButton projection={p} locale={locale} />
                   </div>
                 </TableCell>
                 <TableCell>
@@ -140,30 +131,15 @@ export function ProjectionStatusCard({
                   {byteText(p.copied_bytes)}
                 </TableCell>
                 <TableCell className="text-right">
-                  <ActionConfirmation
-                    action="projection"
-                    params={{
-                      id: p.projection_id,
-                      path: p.export_path,
-                      source: formatProjectionSource(p.source),
-                    }}
-                    disabled={busy || resource.status !== 'ready' || refreshing}
-                    onConfirm={() => onUnmount(p.projection_id)}
-                  >
-                    {(ask) => (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="text-ink3 hover:text-bad"
-                        onClick={ask}
-                        disabled={busy || resource.status !== 'ready' || refreshing}
-                        aria-label={`${t('projections.unmount', undefined, locale)} ${p.projection_id}`}
-                        icon={Trash2}
-                      >
-                        {t('projections.unmount', undefined, locale)}
-                      </Button>
-                    )}
-                  </ActionConfirmation>
+                  <ProjectionUnmountButton
+                    projection={p}
+                    locale={locale}
+                    resource={resource}
+                    busy={busy}
+                    aria-label={`${t('projections.unmount', undefined, locale)} ${p.projection_id}`}
+                    icon={Trash2}
+                    onUnmount={onUnmount}
+                  />
                 </TableCell>
               </TableRow>
             ))

@@ -38,13 +38,6 @@ function sanitizeId(raw: string): string {
   return (cleaned || 'view').slice(0, 64);
 }
 
-export function formatProjectionSource(source: ProjectionSource): string {
-  if (source.kind === 's3_bucket') {
-    return source.prefix ? `s3://${source.bucket}/${source.prefix}` : `s3://${source.bucket}`;
-  }
-  return `oci://${source.repository}:${source.reference}`;
-}
-
 export interface UseProjectionMountParams {
   csrfToken: string;
   sourceKind: 's3_bucket' | 'oci_repository_tag';

@@ -1,13 +1,7 @@
 import type { Locale } from '@/lib/types';
 import { ProjectionMountDialog } from './ProjectionMountDialog';
 import { ProjectionStatusCard } from './ProjectionStatusCard';
-import {
-  formatProjectionSource,
-  useProjectionMount,
-  type ProjectionMountTarget,
-} from './useProjectionMount';
-
-export { formatProjectionSource, type ProjectionMountTarget };
+import { useProjectionMount, type ProjectionMountTarget } from './useProjectionMount';
 
 export interface ProjectionMountSectionProps {
   csrfToken: string;

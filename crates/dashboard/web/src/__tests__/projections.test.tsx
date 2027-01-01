@@ -1,11 +1,12 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectionPanel } from '@/components/admin/ProjectionPanel';
 import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
+import { setLocale, t } from '@/lib/i18n';
 import type { ProjectionRef } from '@/lib/types';
 import { DataView } from '@/views/admin/DataView';
 import { BucketTools } from '@/views/user/browser/BucketTools';
@@ -135,12 +136,20 @@ describe('Admin projection list resource states', () => {
     const { rerender } = wrap(<ProjectionPanel csrfToken="csrf-admin" />);
     const previousText = previous.length ? S3_PROJECTION.projection_id : EMPTY;
     await screen.findByText(previousText);
+    if (previous.length) {
+      await user.click(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' }));
+      expect(screen.getByRole('button', { name: 'Unmount projection' })).toBeEnabled();
+    }
     rerender(<ProjectionPanel csrfToken="csrf-admin" refreshSignal={1} />);
     expect(screen.getByText(previousText)).toBeInTheDocument();
     if (previous.length) {
-      expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Unmount projection' })).toBeDisabled();
     }
     await act(async () => rejectRefresh(new api.ApiError(503, 'Unavailable')));
+    if (previous.length) {
+      expect(screen.getByRole('button', { name: 'Unmount projection' })).toBeDisabled();
+      await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    }
 
     expect(screen.getByText(/Projections could not be refreshed/)).toBeInTheDocument();
     expect(screen.getByText(previousText)).toBeInTheDocument();
@@ -164,28 +173,6 @@ describe('Admin projection list resource states', () => {
     }
     expect(api.listAdminProjections).toHaveBeenCalledTimes(3);
     expect(api.deleteAdminProjection).not.toHaveBeenCalled();
-  });
-
-  it('copies the displayed admin export path and reports clipboard rejection', async () => {
-    const user = userEvent.setup();
-    const writeText = vi.spyOn(navigator.clipboard, 'writeText')
-      .mockRejectedValueOnce(new Error('Clipboard denied'))
-      .mockResolvedValue(undefined);
-    vi.mocked(api.listAdminProjections).mockResolvedValue([S3_PROJECTION]);
-
-    wrap(<ProjectionPanel csrfToken="csrf-admin" />);
-    const row = await screen.findByRole('row', { name: /proj-s3-ml-data/ });
-    const path = within(row).getByText('/s3/ml-data');
-    const button = within(row).getByRole('button', { name: 'Copy export path proj-s3-ml-data' });
-
-    await user.click(button);
-    expect(writeText).toHaveBeenNthCalledWith(1, path.textContent);
-    expect(await screen.findByRole('group', { name: 'Not copied' })).toBeInTheDocument();
-    expect(screen.queryByText('Copied', { selector: 'p' })).not.toBeInTheDocument();
-
-    await user.click(button);
-    expect(writeText).toHaveBeenNthCalledWith(2, path.textContent);
-    expect(await screen.findByText('Copied', { selector: 'p' })).toBeInTheDocument();
   });
 
   it('marks the last projection snapshot stale if the post-unmount reload fails', async () => {
@@ -256,6 +243,8 @@ it.each(['admin', 'user'] as const)(
 );
 
 describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/RegistryView)', () => {
+  afterEach(() => setLocale('en'));
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.listAdminBranches).mockResolvedValue([]);
@@ -344,37 +333,87 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
     expect(api.listUserProjections).toHaveBeenCalledTimes(1);
   });
 
-  it('copies the visible OCI export path without an NFS endpoint and reports a failed write', async () => {
+  it.each([
+    { view: 'admin', base: S3_PROJECTION, locale: 'en' },
+    { view: 'admin', base: S3_PROJECTION, locale: 'ko' },
+    { view: 's3', base: S3_PROJECTION, locale: 'en' },
+    { view: 'oci', base: OCI_PROJECTION, locale: 'ko' },
+  ] as const)('$view ($locale): a later row copies and unmounts itself only', async ({ view, base, locale }) => {
     const user = userEvent.setup();
-    const writeText = vi.spyOn(navigator.clipboard, 'writeText')
-      .mockRejectedValueOnce(new Error('Clipboard denied'))
-      .mockResolvedValue(undefined);
-    vi.mocked(api.listUserProjections).mockReset().mockResolvedValue([OCI_PROJECTION]);
-    vi.mocked(api.getUserEndpoints).mockResolvedValueOnce({
-      webdav: 'https://dav.gamja.local',
-    });
+    const admin = view === 'admin';
+    // The user console passes its language; the question always follows the global one.
+    setLocale(admin ? locale : 'en');
+    const later: ProjectionRef = {
+      ...base,
+      projection_id: 'proj-later',
+      export_path: '/later/path',
+      source: base.source.kind === 's3_bucket'
+        ? { ...base.source, prefix: 'later/' }
+        : { ...base.source, reference: 'later' },
+    };
+    const source = view === 'oci' ? 'oci://team-a/app:later' : 's3://ml-data/later/';
+    const list = vi.mocked(admin ? api.listAdminProjections : api.listUserProjections);
+    const [remove, otherRemove] = admin
+      ? [vi.mocked(api.deleteAdminProjection), vi.mocked(api.deleteUserProjection)]
+      : [vi.mocked(api.deleteUserProjection), vi.mocked(api.deleteAdminProjection)];
+    let resolveDelete!: () => void;
+    let rejectReload!: (error: Error) => void;
+    list.mockReset().mockResolvedValueOnce([base, later])
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectReload = reject; }));
+    remove.mockReset().mockImplementationOnce(() => new Promise((resolve) => {
+      resolveDelete = () => resolve({ deleted: true, projection_id: later.projection_id });
+    }));
+    vi.mocked(api.getUserEndpoints).mockResolvedValue({ webdav: 'https://dav.gamja.local' });
+    vi.mocked(api.getCatalog).mockResolvedValue({ buckets: ['ml-data'], prefixes: [], objects: [] });
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
+    vi.mocked(api.getRegistry).mockResolvedValue({ configured: false, items: [] });
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockReset()
+      .mockRejectedValueOnce(new Error('Clipboard denied')).mockResolvedValue(undefined);
     wrap(
-      <ProjectionMountSection
-        csrfToken="csrf"
-        locale="en"
-        sourceKind="oci_repository_tag"
-        mountOpen={false}
-        onMountOpenChange={vi.fn()}
-      />,
+      admin ? (
+        <DataView
+          page="data/projections" snapshot={FULL_CLUSTER_SNAPSHOT} telemetry={null} csrfToken="csrf"
+          onOpenDetail={vi.fn()} onTriggerAdminOp={vi.fn()} onRefresh={vi.fn()}
+          telemetrySync={LIVE_SYNC} onNavigate={vi.fn()}
+        />
+      ) : view === 's3' ? (
+        <BucketTools csrfToken="csrf" locale={locale} selectedBucket="ml-data" />
+      ) : (
+        <RegistryView csrfToken="csrf" locale={locale} selectedRepo={null} onSelectRepo={vi.fn()} />
+      ),
     );
-    await screen.findByText('WebDAV: https://dav.gamja.local');
-    const row = await screen.findByRole('row', { name: /proj-oci-team-a-app/ });
-    const path = within(row).getByText('/oci/team-a/app');
-    const button = within(row).getByRole('button', { name: 'Copy export path proj-oci-team-a-app' });
+    if (view === 's3') await user.click(await screen.findByRole('tab', { name: 'Projections' }));
+    const row = within(await screen.findByRole('row', { name: /proj-later/ }));
+    const copy = row.getByRole('button', { name: t('projections.copy_export_label', { id: 'proj-later' }, locale) });
+    const unmounts = { en: 'Unmount proj-later', ko: admin ? 'proj-later 마운트 해제' : '마운트 해제 proj-later' };
+    const unmount = row.getByRole('button', { name: unmounts[locale] });
+    expect(unmount.querySelectorAll('svg')).toHaveLength(admin ? 0 : 1);
 
-    await user.click(button);
-    expect(writeText).toHaveBeenNthCalledWith(1, path.textContent);
-    expect(await screen.findByRole('group', { name: 'Not copied' })).toBeInTheDocument();
-    expect(screen.queryByText('Copied', { selector: 'p' })).not.toBeInTheDocument();
+    await user.click(copy);
+    expect(await screen.findByRole('group', { name: t('notify.copy_failed') })).toBeInTheDocument();
+    await user.click(copy);
+    expect(await screen.findByText(t('notify.copied'), { selector: 'p' })).toBeInTheDocument();
+    expect(writeText.mock.calls).toEqual([['/later/path'], ['/later/path']]);
 
-    await user.click(button);
-    expect(writeText).toHaveBeenNthCalledWith(2, path.textContent);
-    expect(await screen.findByText('Copied', { selector: 'p' })).toBeInTheDocument();
+    await user.click(unmount);
+    const params = { id: 'proj-later', path: '/later/path', source };
+    const question = screen.getByRole('alertdialog', { name: t('confirm.projection_title', params) });
+    expect(question).toHaveAccessibleDescription(t('confirm.projection_body', params));
+    await user.click(within(question).getByRole('button', { name: t('op.cancel') }));
+    await waitFor(() => expect(unmount).toHaveFocus());
+    expect(remove).not.toHaveBeenCalled();
+
+    await user.click(unmount);
+    await user.click(screen.getByRole('button', { name: t('confirm.projection_action') }));
+    expect(remove.mock.calls).toEqual([['proj-later', 'csrf']]);
+    expect(otherRemove).not.toHaveBeenCalled();
+    expect(unmount).toBeDisabled(); // busy
+    await act(async () => resolveDelete());
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(unmount).toBeDisabled(); // refreshing
+    await act(async () => rejectReload(new api.ApiError(503)));
+    expect(unmount).toBeDisabled(); // stale
+    expect(copy).toBeEnabled();
   });
 
   it.each([
