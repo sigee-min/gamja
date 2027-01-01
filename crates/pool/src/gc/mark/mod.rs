@@ -154,6 +154,8 @@ pub(crate) struct OnlineMarks {
     cleanup_path: Option<PathBuf>,
     layout: ProbeLayout,
     _memory: MemoryLease,
+    /// Highest extent of the scratch file, counted where it grows.
+    scratch_bytes: u64,
 }
 
 impl Drop for OnlineMarks {
@@ -198,6 +200,7 @@ impl OnlineMarks {
             cleanup_path,
             layout,
             _memory: memory,
+            scratch_bytes: 0,
         })
     }
 
@@ -206,7 +209,13 @@ impl OnlineMarks {
             return Ok(false);
         }
         self.file.write_all(&self.layout.init_page(ordinal))?;
+        // Every later write lands inside these pages.
+        self.scratch_bytes += PAGE_BYTES as u64;
         Ok(true)
+    }
+
+    pub(crate) fn scratch_bytes(&self) -> u64 {
+        self.scratch_bytes
     }
 
     pub(crate) fn get(&mut self, key: &Key) -> Result<Option<u64>> {
