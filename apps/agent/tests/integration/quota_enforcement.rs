@@ -218,6 +218,24 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
     objs.put_object_bytes(ds, "k5", &a, ObjectCondition::Missing, b"")?;
     assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 1_000);
 
+    // Collection held back across those deletes and reuses of a name changes
+    // neither the usage nor what any name reads.
+    let visible = || -> Result<Vec<(String, Vec<u8>)>> {
+        let mut seen = Vec::new();
+        for object in objs.list_objects(ds, "", None, 100)?.objects {
+            let mut body = Vec::new();
+            objs.get_range(&object, 0, object.size, &mut body)?;
+            seen.push((object.key, body));
+        }
+        Ok(seen)
+    };
+    let before = visible()?;
+    use contracts::agent::AgentAdmin;
+    let admin = test_pki().admin(node.rpc_addr())?;
+    assert!(admin.trigger_online_gc(Default::default())?.ran);
+    assert_eq!(visible()?, before);
+    assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 1_000);
+
     use contracts::files::{
         FileKind, FilesNamespaceReadPort, FilesNamespaceWritePort, FilesReadIoPort,
         FilesWriteIoPort,
