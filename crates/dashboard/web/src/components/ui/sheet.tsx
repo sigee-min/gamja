@@ -1,9 +1,11 @@
 import * as React from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { cn } from '@/lib/utils';
-import { Dialog, DialogLayer, useFocusReturn } from './dialog';
+import { Dialog, DialogDescription, DialogLayer, DialogTitle } from './dialog';
 
 export const Sheet = Dialog;
+export const SheetTitle = DialogTitle;
+export const SheetDescription = DialogDescription;
 
 export type SheetSide = 'right' | 'left';
 export type SheetSize = 'default' | 'master-detail';
@@ -27,23 +29,11 @@ export interface SheetContentProps
 export const SheetContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   SheetContentProps
->((
-  {
-    side = 'right',
-    size = 'master-detail',
-    className,
-    children,
-    onOpenAutoFocus,
-    onCloseAutoFocus,
-    ...props
-  },
-  ref,
-) => (
+>(({ side = 'right', size = 'master-detail', className, ...props }, ref) => (
   <DialogLayer
     ref={ref}
     scrim="sheetScrim"
     move={side}
-    {...useFocusReturn({ onOpenAutoFocus, onCloseAutoFocus })}
     className={cn(
       'fixed z-50 flex flex-col border-line bg-card text-ink shadow-float',
       SIDE_CLASSES[side],
@@ -51,9 +41,7 @@ export const SheetContent = React.forwardRef<
       className,
     )}
     {...props}
-  >
-    {children}
-  </DialogLayer>
+  />
 ));
 SheetContent.displayName = 'SheetContent';
 
@@ -81,27 +69,3 @@ export function SheetFooter({ className, ...props }: React.HTMLAttributes<HTMLDi
     />
   );
 }
-
-export const SheetTitle = React.forwardRef<
-  React.ElementRef<typeof DialogPrimitive.Title>,
-  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Title>
->(({ className, ...props }, ref) => (
-  <DialogPrimitive.Title
-    ref={ref}
-    className={cn('text-base font-semibold text-ink', className)}
-    {...props}
-  />
-));
-SheetTitle.displayName = DialogPrimitive.Title.displayName;
-
-export const SheetDescription = React.forwardRef<
-  React.ElementRef<typeof DialogPrimitive.Description>,
-  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Description>
->(({ className, ...props }, ref) => (
-  <DialogPrimitive.Description
-    ref={ref}
-    className={cn('text-sm text-ink2', className)}
-    {...props}
-  />
-));
-SheetDescription.displayName = DialogPrimitive.Description.displayName;

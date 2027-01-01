@@ -142,7 +142,15 @@ describe('ConsoleShell & QuickOpenDialog', () => {
 
       await user.keyboard('{Escape}');
       await waitFor(() => expect(sheet).not.toBeInTheDocument());
-      expect(screen.getByRole('button', { name: 'Open menu' })).toHaveFocus();
+      const opener = screen.getByRole('button', { name: 'Open menu' });
+      expect(opener).toHaveFocus();
+
+      // Opened with the focus elsewhere, the shell still puts it on its own button.
+      screen.getByRole('main').focus();
+      fireEvent.click(opener);
+      expect(await screen.findByRole('dialog')).toHaveAccessibleName('Menu');
+      await user.keyboard('{Escape}');
+      await waitFor(() => expect(opener).toHaveFocus());
     });
 
     it.each([
@@ -435,6 +443,10 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     expect(dialog).toHaveClass('max-w-[452px]');
     expect(within(dialog).getByText('device-00')).toBeInTheDocument();
     expect(within(dialog).getByText('Ask Pilot')).toBeInTheDocument();
+    expect(dialog).toHaveAccessibleName('device-00');
+    expect(dialog).toHaveAccessibleDescription('Readydev-uuid-00');
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(firstCellBtn).toHaveFocus());
   });
 
   it('keeps an open node sheet on the node of the latest report', () => {

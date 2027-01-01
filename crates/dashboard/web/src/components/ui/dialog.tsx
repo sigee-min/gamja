@@ -89,6 +89,7 @@ export const DialogLayer = React.forwardRef<
         onInteractOutside={keepOpenForNotifications}
         onEscapeKeyDown={keepOpenForNotifications}
         {...props}
+        {...useFocusReturn(props)}
       >
         <Surface move={move} className={className}>
           {children}
@@ -111,17 +112,14 @@ DialogLayer.displayName = 'DialogLayer';
 export const DialogContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content>
->(({ className, children, onOpenAutoFocus, onCloseAutoFocus, ...props }, ref) => (
+>(({ className, ...props }, ref) => (
   <DialogLayer
     ref={ref}
     scrim="scrim"
     move="dialog"
-    {...useFocusReturn({ onOpenAutoFocus, onCloseAutoFocus })}
     className={cn(DIALOG_CLASSES, className)}
     {...props}
-  >
-    {children}
-  </DialogLayer>
+  />
 ));
 DialogContent.displayName = DialogPrimitive.Content.displayName;
 
