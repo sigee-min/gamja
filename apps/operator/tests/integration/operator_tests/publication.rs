@@ -27,6 +27,8 @@ const ROLE: &str = "arn:gamja:iam::acme:role/TenantARole";
 struct Faults {
     create: parking_lot::Mutex<Option<(StatusCode, &'static [u8])>>,
     registry_read: parking_lot::Mutex<bool>,
+    /// Registry mutations and queue deletions the server was asked for.
+    writes: std::sync::atomic::AtomicUsize,
 }
 
 pub(super) struct Agent {
@@ -127,24 +129,43 @@ pub(super) async fn exercise(
             let indexed = indexed.clone();
             let gateway = slot.lock().clone().expect("running");
             async move {
-                if *fault.registry_read.lock() {
+                let target = req.headers().get(headers::amz::TARGET);
+                if target.is_some_and(|v| v == "AmazonSQS.DeleteQueue") {
+                    fault
+                        .writes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if req
+                    .uri()
+                    .path()
+                    .starts_with(contracts::public_api::STACK_PATH)
+                {
                     use contracts::stack_rpc::{self, Call, Operation::GetDeployment};
-                    let (_, body) = req.into_parts();
+                    let (parts, body) = req.into_parts();
                     let bytes = body.collect().await.expect("registry body").to_bytes();
                     let call: Call<stack::registry::Registry> =
                         stack_rpc::decode(&bytes).expect("registry call");
-                    assert!(matches!(
-                        call.op,
-                        GetDeployment {
-                            state_only: false,
-                            ..
-                        }
-                    ));
-                    *fault.registry_read.lock() = false;
-                    return Response::builder()
-                        .status(StatusCode::SERVICE_UNAVAILABLE)
-                        .body(Full::new(Bytes::new()))
-                        .expect("registry unavailable");
+                    if !matches!(call.op, GetDeployment { .. }) {
+                        fault
+                            .writes
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if std::mem::take(&mut *fault.registry_read.lock()) {
+                        assert!(matches!(
+                            call.op,
+                            GetDeployment {
+                                state_only: false,
+                                ..
+                            }
+                        ));
+                        return Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .body(Full::new(Bytes::new()))
+                            .expect("registry unavailable");
+                    }
+                    let req = http::Request::from_parts(parts, Full::new(bytes));
+                    let ip = peer.map(|a| a.ip());
+                    return id_vault::http::handle_http_body(svc, req, ip, None).await;
                 }
                 if req.uri().path() == "/operator-docs" {
                     use contracts::stack_rpc::{

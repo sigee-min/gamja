@@ -161,15 +161,26 @@ impl StackRegistryClient {
         }
     }
     pub async fn get(&self, t: &StackTarget) -> Result<(Summary, DeploymentRecord, Vec<u8>)> {
-        self.read(t, false).await
+        Ok(self.read(t, false).await?.1)
+    }
+
+    /// `None` only for a completely read answer that holds no record. Every
+    /// stored record has a revision, even one with a default summary.
+    pub async fn find(
+        &self,
+        t: &StackTarget,
+    ) -> Result<Option<(Summary, DeploymentRecord, Vec<u8>)>> {
+        let (recorded, found) = self.read(t, false).await?;
+        Ok(recorded.then_some(found))
     }
 
     async fn read(
         &self,
         t: &StackTarget,
         state_only: bool,
-    ) -> Result<(Summary, DeploymentRecord, Vec<u8>)> {
+    ) -> Result<(bool, (Summary, DeploymentRecord, Vec<u8>))> {
         let mut rows = Rows::default();
+        let mut recorded = false;
         let mut cursor = None;
         let mut etag = None;
         let mut spec = vec![];
@@ -193,6 +204,7 @@ impl StackRegistryClient {
             else {
                 return Err(storage("expected deployment"));
             };
+            recorded |= !version.is_empty() || !page.is_empty();
             for row in page {
                 rows.push(row)?;
             }
@@ -204,7 +216,8 @@ impl StackRegistryClient {
                 record.generation = summary.generation;
                 record.spec_digest = Digest(summary.spec_digest.clone());
                 record.applied_digest = Digest(summary.applied_digest.clone());
-                return Ok((summary, record, spec));
+                recorded |= !spec.is_empty() || summary != Summary::default();
+                return Ok((recorded, (summary, record, spec)));
             }
             cursor = next;
             etag = Some(version);
@@ -258,7 +271,7 @@ impl StackStatePort for StackRegistryClient {
         Some(&self.writes)
     }
     async fn load(&self, t: &StackTarget) -> Result<DeploymentRecord> {
-        let record = self.read(t, true).await?.1;
+        let record = self.read(t, true).await?.1.1;
         if self.destroy {
             drivers::check_destroy(&record)?;
         }

@@ -3,8 +3,8 @@
 use crate::{
     ControllerContext,
     reconcile::{
-        APPLY, APPLYING, CrRun, DRIFTED, INVALID, PLAN, READY, ReconcileError, SecretOutput,
-        WatchedController, build_public_client, deploy_error, engine_error_reason,
+        APPLY, APPLYING, CrRun, DRIFTED, INVALID, Journal, PLAN, READY, ReconcileError,
+        SecretOutput, WatchedController, build_public_client, deploy_error, engine_error_reason,
         plan_resource_counts, registry_get_owned, validate_role_arn,
     },
 };
@@ -22,6 +22,7 @@ use stack::{
 };
 use stack_client::{DriverSet, StackRegistryClient};
 use std::{io::Write, time::Duration};
+use transport::public_client::PublicClient;
 
 const POLICY: &str = "stack.gamja.io/drift-policy";
 type Result<T> = std::result::Result<T, &'static str>;
@@ -72,10 +73,16 @@ impl WatchedController for StackController {
         let client = build_public_client(cr.ctx, &cr.ns, &role).await?;
         let target = StackTarget::new(&account, &stack_name, "main");
         let manager = cr.manager_id();
-        let (registry, summary, stored) = registry_get_owned(&client, &target, &manager).await?;
+        let (registry, found) = registry_get_owned(&client, &target, &manager).await?;
         if prior.is_null() {
             cr.save_status(json!({"deployment": deployment})).await?;
         }
+        // No record, so nothing to apply or delete in the registry.
+        if cr.deleting && found.is_none() {
+            let journal = cr.load_secret_journal()?;
+            return complete_delete(cr, &client, journal, None).await;
+        }
+        let (summary, stored) = found.unwrap_or_default();
         let cfg = &cr.ctx.config;
         let scope = MainTarget {
             account: &account,
@@ -187,17 +194,30 @@ impl WatchedController for StackController {
                 READY,
             )
             .await?;
+            Ok(None)
         } else {
-            cr.retire_outputs(&client, delete_journal.unwrap_or_default(), false)
-                .await?;
-            cr.ensure_unchanged().await?;
-            state.delete(&target).await.map_err(|_| APPLY)?;
-            cr.ensure_unchanged().await?;
-            cr.emit_event("Destroyed", "Destroyed", false).await;
-            cr.set_finalizer(false).await?;
+            let journal = delete_journal.unwrap_or_default();
+            complete_delete(cr, &client, journal, Some((&state, &target))).await
         }
-        Ok(None)
     }
+}
+
+/// The only end of a deletion; `record` is what the registry still holds.
+async fn complete_delete(
+    cr: &mut CrRun<'_>,
+    client: &PublicClient,
+    journal: Journal,
+    record: Option<(&StackRegistryClient, &StackTarget)>,
+) -> std::result::Result<Option<Duration>, ReconcileError> {
+    cr.retire_outputs(client, journal, false).await?;
+    cr.ensure_unchanged().await?;
+    if let Some((state, target)) = record {
+        state.delete(target).await.map_err(|_| APPLY)?;
+        cr.ensure_unchanged().await?;
+    }
+    cr.emit_event("Destroyed", "Destroyed", false).await;
+    cr.set_finalizer(false).await?;
+    Ok(None)
 }
 
 impl StackController {

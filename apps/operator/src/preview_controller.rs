@@ -243,7 +243,8 @@ impl PreviewController {
             &validated.base,
             validated.branch.registry_target(),
         );
-        let (registry, summary, _) = registry_get_owned(&client, &branch_target, &manager).await?;
+        let (registry, found) = registry_get_owned(&client, &branch_target, &manager).await?;
+        let summary = found.unwrap_or_default().0;
         if prior.is_null() {
             cr.save_status(json!({
                 "deployment": deployment,
