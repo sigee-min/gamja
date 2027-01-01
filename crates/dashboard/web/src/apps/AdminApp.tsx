@@ -12,6 +12,7 @@ import {
 import { lazyView, ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
 import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
 import { PilotWidget } from '@/components/pilot/PilotWidget';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { ErrorState, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -121,7 +122,54 @@ function AdminConsoleApp({
         }}
         onLocaleChange={sessionState.handleLocaleChange}
         onSignOut={() => void sessionState.handleSignOut()}
-        onOpenQuickOpen={() => overlays.setQuickOpen(true)}
+        onOpenPage={(page) => navigate(page as AdminPage)}
+        quickOpenCommands={() => [
+          {
+            heading: 'quick_open.group_diagnostics',
+            commands: [
+              {
+                id: 'doctor',
+                value: 'doctor preflight diagnostics health check',
+                name: t('quick_open.doctor'),
+                run: () => overlays.setDoctorOpen(true),
+              },
+              {
+                id: 'refresh',
+                value: 'refresh reload state',
+                name: t('quick_open.refresh'),
+                run: () => void polling.refreshAdminState(),
+              },
+            ],
+          },
+          {
+            heading: 'quick_open.group_nodes',
+            commands: (polling.clusterSnapshot?.agents ?? []).map((agent) => ({
+              id: agent.node_id,
+              value: `node ${agent.node_id} ${agent.rack} ${agent.rpc_addr}`,
+              name: agent.node_id,
+              code: true,
+              hint: <StatusLabel state={agent.node_state} textOnly />,
+              run: () => {
+                navigate('topology');
+                overlays.openDetail({ kind: 'node', agent });
+              },
+            })),
+          },
+          {
+            heading: 'quick_open.group_tables',
+            commands: (polling.clusterSnapshot?.tables ?? []).map((table) => ({
+              id: table.name,
+              value: `table ${table.name}`,
+              name: table.name,
+              code: true,
+              hint: t('quick_open.parts', { n: table.partition_count }),
+              run: () => {
+                navigate('data');
+                overlays.openDetail({ kind: 'table', table });
+              },
+            })),
+          },
+        ]}
         onOpenDoctor={() => overlays.setDoctorOpen(true)}
         adminSync={polling.adminSync}
         onRetrySync={retrySync}
@@ -192,7 +240,6 @@ function AdminConsoleApp({
         clusterSnapshot={polling.clusterSnapshot}
         autopilotStatus={polling.autopilotStatus}
         overlays={overlays}
-        onNavigate={navigate}
         onRefreshAdminState={() => void polling.refreshAdminState()}
       />
     </ControllerContext>

@@ -2,16 +2,20 @@ import * as React from 'react';
 import { Menu, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
+import { CommandDialog, type CommandGroup } from '@/components/ui/command';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import type { SyncState } from '@/hooks/useConsolePolling';
-import { findPage, pageLabel } from './consoleNav';
+import { findPage, type NavPage, pageLabel, pageSearchValue } from './consoleNav';
 import { ConsoleSidebar, type ConsoleSidebarProps } from './ConsoleSidebar';
 import { SyncIndicator } from './SyncIndicator';
 
 export type { WorkspaceKind } from './consoleNav';
 
 export interface ConsoleShellProps extends Omit<ConsoleSidebarProps, 'onNavigate'> {
-  onOpenQuickOpen: () => void;
+  /** A page was chosen in Quick Open. */
+  onOpenPage: (page: NavPage) => void;
+  /** What Quick Open lists after the pages; called only while it is open. */
+  quickOpenCommands: () => CommandGroup[];
   onOpenDoctor?: () => void;
   /** Freshness of polled admin data; shown in the header for the admin workspace. */
   adminSync?: SyncState;
@@ -22,7 +26,8 @@ export interface ConsoleShellProps extends Omit<ConsoleSidebarProps, 'onNavigate
 }
 
 export function ConsoleShell({
-  onOpenQuickOpen,
+  onOpenPage,
+  quickOpenCommands,
   onOpenDoctor,
   adminSync,
   onRetrySync,
@@ -33,6 +38,7 @@ export function ConsoleShell({
   const { session, workspace, pages, activePage, locale } = sidebar;
   const { onWorkspaceChange, onOpenCredentials } = sidebar;
   const [menuOpen, setMenuOpen] = React.useState(false);
+  const [quickOpen, setQuickOpen] = React.useState(false);
   const menuButtonRef = React.useRef<HTMLButtonElement>(null);
   const mainRef = React.useRef<HTMLElement>(null);
   const isAdmin = workspace === 'admin' && session.is_admin;
@@ -43,6 +49,18 @@ export function ConsoleShell({
   React.useEffect(() => {
     document.title = `${title} · Gamja`;
   }, [title]);
+
+  React.useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      // Autofill sends key events without a key.
+      if ((event.metaKey || event.ctrlKey) && (event.key ?? '').toLowerCase() === 'k') {
+        event.preventDefault();
+        setQuickOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   return (
     <div className="min-h-dvh">
@@ -116,7 +134,7 @@ export function ConsoleShell({
             <Button
               size="md"
               icon={Search}
-              onClick={onOpenQuickOpen}
+              onClick={() => setQuickOpen(true)}
               aria-label={t('quick_open.title', undefined, locale)}
               aria-keyshortcuts="Meta+K Control+K"
               className="max-lg:border-transparent max-lg:bg-transparent lg:order-2 lg:ml-auto"
@@ -149,6 +167,28 @@ export function ConsoleShell({
           <div className="mx-auto max-w-7xl">{children}</div>
         </main>
       </div>
+
+      <CommandDialog
+        open={quickOpen}
+        onOpenChange={setQuickOpen}
+        groups={
+          quickOpen
+            ? [
+                {
+                  heading: 'quick_open.group_pages',
+                  commands: pages.map((page) => ({
+                    id: page.id,
+                    value: pageSearchValue(workspace, page),
+                    name: pageLabel(page),
+                    hint: page.groupKey && t(page.groupKey),
+                    run: () => onOpenPage(page.id),
+                  })),
+                },
+                ...quickOpenCommands(),
+              ]
+            : []
+        }
+      />
     </div>
   );
 }

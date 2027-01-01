@@ -29,7 +29,8 @@ describe('brand images load below the mount of the running console', () => {
         locale="en"
         onLocaleChange={vi.fn()}
         onSignOut={vi.fn()}
-        onOpenQuickOpen={vi.fn()}
+        onOpenPage={vi.fn()}
+        quickOpenCommands={() => []}
       >
         <div />
       </ConsoleShell>,
