@@ -179,13 +179,6 @@ impl Group {
 
     pub fn rollback_uncommitted(&mut self) -> Result<()> {
         self.healthy()?;
-        let serial = self
-            .readers
-            .scratch_serial
-            .load(Ordering::Acquire)
-            .checked_add(1)
-            .ok_or_else(|| Error::ResourceExhausted("scratch epoch exhausted".into()))?;
-        self.readers.scratch_serial.store(serial, Ordering::Release);
         let base = &self.committed;
         if self.devices.len() != base.members.len() {
             return Err(Error::Conflict(

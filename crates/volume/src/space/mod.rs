@@ -72,9 +72,6 @@ pub(crate) fn set(p: &mut [u8; PAGE_BYTES], within: u64, value: bool) {
     if value { *b |= mask } else { *b &= !mask }
 }
 
-pub(crate) mod scratch;
-pub use scratch::ScratchPages;
-
 const BANK_CACHE_SLOTS: usize = 4;
 
 /// Lock-free 4-slot direct-mapped cache of verified allocation-bank bitmap pages.
@@ -110,7 +107,7 @@ impl BankCache {
         ordinal: usize,
     ) -> Result<Arc<CachedBankPage>> {
         let mut bytes = [0; PAGE_BYTES];
-        crate::device::scratch_read(file, offset(bank, ordinal)?, &mut bytes)?;
+        crate::device::io::read(file, offset(bank, ordinal)?, &mut bytes)?;
         verify(&bytes, device, bank, ordinal)?;
         let entry = Arc::new(CachedBankPage {
             device,

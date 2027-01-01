@@ -143,7 +143,7 @@ mod tests {
             assert_eq!(group.read_page(next).unwrap(), [5; PAGE_BYTES]);
         }
 
-        // 2. Optional pair lease preserves minimum limits and maintenance scratch reads.
+        // 2. Optional pair lease preserves minimum limits and writes maintenance pages through.
         {
             let dir = tempfile::tempdir().unwrap();
             let minimum = crate::tree::WORKING_BYTES
@@ -185,10 +185,11 @@ mod tests {
             store.drain(std::time::Duration::from_secs(1)).unwrap();
             store
                 .maintenance(|session| {
-                    let scratch = session
-                        .group()
-                        .scratch_pages(3, |index| Ok([index as u8; PAGE_BYTES]))?;
-                    assert_eq!(scratch.read_page(2)?, [2; PAGE_BYTES]);
+                    let group = session.group();
+                    group.append_page(&[0; PAGE_BYTES])?;
+                    group.append_page(&[1; PAGE_BYTES])?;
+                    let third = group.append_page(&[2; PAGE_BYTES])?;
+                    assert_eq!(group.read_page(third)?, [2; PAGE_BYTES]);
                     assert_eq!(
                         session.group().staging.metadata_pair.as_ref().unwrap().used,
                         0
