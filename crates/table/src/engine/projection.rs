@@ -77,10 +77,6 @@ impl<'a> SecondaryProjections<'a> {
                 || !schema.multi_vector_indexes.is_empty(),
         }
     }
-
-    pub(super) fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
 }
 
 /// Atomically applies an item transition (`old -> new`) across Primary row, LSIs, TTL,

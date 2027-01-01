@@ -1,6 +1,6 @@
 //! Row ownership follows the physical descriptor, including a preimage
 //! transferred into retained history. Never reconstruct it from the CAS.
-use super::{StagedValue, Staging, TableWriteTx, WRITE_OP_LIMIT_ERROR};
+use super::{StagedValue, TableWriteTx, WRITE_OP_LIMIT_ERROR};
 use crate::engine::codec::{ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_slab_row_ptrs};
 use branch::keys as br;
 use contracts::{
@@ -14,31 +14,6 @@ pub(super) struct Release {
     source: Option<(Vec<u8>, Vec<u8>)>,
     key: Vec<u8>,
     value: Vec<u8>,
-}
-
-impl Staging {
-    pub(in crate::engine) fn rebind_import(
-        &self,
-        raw: Vec<u8>,
-        ptrs: &[contracts::slab::ExtentPtr],
-    ) -> Result<Vec<u8>> {
-        if let Some(group) = self.groups.first() {
-            return row::encode(group.references());
-        }
-        if !row::owned(&raw) {
-            return Ok(raw);
-        }
-        // An unreplicated destination acquired ordinary local pins.
-        let mut value = vec![ROW_TAG_SLAB];
-        if ptrs.len() > 1 {
-            value[0] = ROW_TAG_SLAB_MULTI;
-            value.extend_from_slice(&(ptrs.len() as u16).to_be_bytes());
-        }
-        for ptr in ptrs {
-            ptr.encode_into(&mut value)?;
-        }
-        Ok(value)
-    }
 }
 
 fn stored_row(key: &[u8]) -> Result<Option<bool>> {

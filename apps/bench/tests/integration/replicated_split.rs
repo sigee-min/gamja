@@ -4,16 +4,16 @@ pub use gamja_agent::test_support::replicated_pair;
 use gamja_agent::AgentNode;
 
 use contracts::{
-    agent::AgentAdmin,
+    agent::{AgentAdmin, SealSegmentRequest},
     branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
     controller::{AgentRecord, ReplicaGroupRecord},
     replication::ReplicaGroupId,
-    slab::{ContentId, acquisition::row},
+    slab::{ContentId, ExtentPtr, SlabPort, acquisition::row},
     table::{
         AttributeType, AttributeValue, DeleteItemReq, GetItemReq, GlobalSecondaryIndex,
         KeyAttribute, KeyScalar, KeySchema, PartitionDirectoryPort, PartitionDirectorySnapshot,
         PartitionId, PartitionRange, Projection, PutItemReq, ReturnValues, SplitSealReq,
-        SplitSealRole, TableId, TableKey, TablePort, TableSchema,
+        SplitSealRole, TableBranchContext, TableId, TableKey, TablePort, TableSchema,
     },
 };
 use gamja_controller::{
@@ -237,15 +237,75 @@ fn assert_exact(node: &AgentNode, tid: TableId) -> Result<()> {
     Ok(())
 }
 
-/// A table split and a branch cut inside one running collection pass, in both
-/// orders: the pass retires nothing the branch or the new owner still names,
-/// and every byte comes back once the branch is gone.
+/// Bodies a node must still count, by the rows and retained versions that name
+/// them: one reference each, readable wherever relocation put it, and the
+/// stored bytes of exactly these.
+fn assert_counts(node: &AgentNode, named: &[ExtentPtr], gone: &[ExtentPtr]) -> Result<()> {
+    let fabric = node.slab_fabric();
+    let mut bytes = 0;
+    for ptr in named {
+        let at = node.node_id();
+        assert_eq!(
+            fabric.cas_index().refcount_of(ptr.content_id),
+            Some(1),
+            "{at}"
+        );
+        let body = fabric.get_extent_bypass_cache(ptr)?;
+        assert_eq!(ContentId::from_bytes(&body), ptr.content_id);
+        bytes += u64::from(ptr.stored_len);
+    }
+    for ptr in gone {
+        let refs = fabric.cas_index().refcount_of(ptr.content_id);
+        assert_eq!(refs, None, "{} counts a released body", node.node_id());
+    }
+    assert_eq!(fabric.cas_index().live_bytes(), bytes, "{}", node.node_id());
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    Split,
+    Cut,
+    Delete,
+    SameName,
+    Relocate,
+}
+
+/// A split, a branch cut, a slab relocation, a delete and a recreated name, in
+/// a seeded order inside one running collection pass: the pass retires nothing
+/// still named, and every byte comes back once the names are gone.
 #[test]
-fn a_split_and_a_branch_cut_inside_a_collection_pass_lose_nothing() -> Result<()> {
-    for branch_first in [true, false] {
+fn seeded_changes_inside_a_collection_pass_keep_exact_counts() -> Result<()> {
+    use Change::*;
+    let seeds = std::env::var("GAMJA_SPLIT_SEEDS").ok();
+    let seeds = seeds.and_then(|v| v.parse().ok()).unwrap_or(4u64);
+    for seed in 0..seeds {
+        let mut order = [Split, Cut, Delete, SameName, Relocate];
+        let mut state = seed;
+        for i in (1..order.len()).rev() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            order.swap(i, (state >> 33) as usize % (i + 1));
+        }
+        // Half the seeds cut before the split and half after it.
+        let at = |order: &[Change], of| order.iter().position(|&c| c == of).unwrap();
+        let (cut, split_at) = (at(&order, Cut), at(&order, Split));
+        if (cut < split_at) != (seed % 2 == 0) {
+            order.swap(cut, split_at);
+        }
+        eprintln!("seed {seed}: {order:?}");
+
         let dir = tempfile::tempdir()?;
         let mut source = Pair::start("gc-src", 84)?;
         let mut target = Pair::start_with_members("gc-dst", 85, [3, 4])?;
+        // Bodies that do not compress, so that rows and dead bytes share
+        // slabs and a later seal makes those rows move.
+        let bytes = |len: u32, n: u8| -> Vec<u8> {
+            (0..len)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 ^ n)
+                .collect()
+        };
         let router = source.primary().table_router().unwrap();
         let mut spec = k4_table_spec("split_gc".into());
         spec.lsis.clear();
@@ -253,17 +313,31 @@ fn a_split_and_a_branch_cut_inside_a_collection_pass_lose_nothing() -> Result<()
         let tid = schema.id;
         drop(router);
         let src = test_pki().table(source.primary().rpc_addr())?;
-        let body = |pk: &str, fill: u8| {
+        let body = |pk: &str, version: u8| {
             let mut req = put(tid, pk, "");
-            let payload = AttributeValue::B(vec![fill; 310_000]);
-            req.item.insert("value".into(), payload);
+            let payload = bytes(310_000, pk.as_bytes()[0] + 64 * version);
+            req.item.insert("value".into(), AttributeValue::B(payload));
             req
         };
-        // "z" is the half that moves; the others keep their bodies in slabs.
-        for (pk, fill) in [("a", 1), ("b", 2), ("c", 3)] {
-            src.put_item(&body(pk, fill))?;
+        let named = |pair: &Pair, pk: &str| -> Result<Vec<ExtentPtr>> {
+            let key = table::keys::row_key(tid, &get(tid, pk).key)?;
+            let router = pair.primary().table_router().unwrap();
+            let store = router.engine_for_table(tid)?;
+            let raw = store.engine().store().snapshot()?.get(&key)?.unwrap();
+            Ok(row::decode(&raw)?.into_iter().map(|(_, p)| p).collect())
+        };
+        let mut live = BTreeMap::new();
+        let mut noise = Vec::new();
+        for (n, pk) in (0..).step_by(3).zip(["a", "b", "c", "y", "z"]) {
+            for n in n..n + 3 {
+                noise.push(source.primary().slab_fabric().put(&bytes(1 << 18, n))?);
+            }
+            src.put_item(&body(pk, 0))?;
+            live.insert(pk, named(&source, pk)?);
         }
-        src.put_item(&put(tid, "z", "moves"))?;
+        for ptr in &noise {
+            source.primary().slab_fabric().release(ptr)?;
+        }
         let c = open(dir.path())?;
         let group = register(&c, &source)?.group_id;
         register(&c, &target)?;
@@ -287,109 +361,448 @@ fn a_split_and_a_branch_cut_inside_a_collection_pass_lose_nothing() -> Result<()
             Ok(())
         };
         let branch_id = BranchId::parse("cut")?;
-        let cut = || -> Result<()> {
-            let router = source.primary().table_router().unwrap();
-            let lane = router.engine_for_table(tid)?;
-            lane.branch_store().create_branch(&CreateBranchReq {
-                branch_id: branch_id.clone(),
-                parent_branch: None,
-                scope: BranchScope::Table("split_gc".into()),
-                as_of: None,
-                owner: None,
-            })?;
-            Ok(())
-        };
-        let split = || -> Result<()> {
-            let req = SplitPartitionRequest {
-                table_id: tid,
-                partition_id: part,
-                expected_epoch: Some(1),
-                split_key: Some(KeyScalar::String("m".into()).encode_order_key()?),
-            };
-            let caller = pki::PeerPrincipal {
-                fingerprint: [7; 16],
-                role: pki::PeerRole::CliAdmin,
-                node_id: "split-test".into(),
-            };
-            split::start(&c, &caller, req, Stop::Restored)?;
-            Ok(())
-        };
-        let delete = |pk: &str| {
-            src.delete_item(&DeleteItemReq {
-                table_id: tid,
-                key: get(tid, pk).key,
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-        };
+        let (mut retained, mut moved, mut released) = (Vec::new(), Vec::new(), Vec::new());
+        // What a read through the branch returned when it was cut.
+        let mut seen = Vec::new();
+        // The copies the target owns.
+        let mut there = Vec::new();
         running()?;
-        delete("b")?;
-        if branch_first {
-            cut()?;
-            running()?;
-            split()?;
-        } else {
-            split()?;
-            running()?;
-            cut()?;
-        }
-        running()?;
-        let pinned = {
-            let key = table::keys::row_key(tid, &get(tid, "a").key)?;
-            let router = source.primary().table_router().unwrap();
-            let store = router.engine_for_table(tid)?;
-            let raw = store.engine().store().snapshot()?.get(&key)?;
-            row::decode(&raw.expect("the row the branch was cut over"))?
-        };
-        delete("a")?;
-        running()?;
-        // The same passes go on to their end.
-        for pass in &passes {
-            let started = Instant::now();
-            while !pass.run_once(Default::default())?.ran {
-                assert!(started.elapsed() < Duration::from_secs(120));
+        for change in order {
+            match change {
+                Split => {
+                    let req = SplitPartitionRequest {
+                        table_id: tid,
+                        partition_id: part,
+                        expected_epoch: Some(1),
+                        split_key: Some(KeyScalar::String("m".into()).encode_order_key()?),
+                    };
+                    let caller = pki::PeerPrincipal {
+                        fingerprint: [7; 16],
+                        role: pki::PeerRole::CliAdmin,
+                        node_id: "split-test".into(),
+                    };
+                    finished(&c, split::start(&c, &caller, req, RUN))?;
+                    for pk in ["y", "z"] {
+                        moved.extend(live.remove(pk).unwrap());
+                        there.extend(named(&target, pk)?);
+                    }
+                }
+                Cut => {
+                    let router = source.primary().table_router().unwrap();
+                    let lane = router.engine_for_table(tid)?;
+                    lane.branch_store().create_branch(&CreateBranchReq {
+                        branch_id: branch_id.clone(),
+                        parent_branch: None,
+                        scope: BranchScope::Table("split_gc".into()),
+                        as_of: None,
+                        owner: None,
+                    })?;
+                    retained = live.values().flatten().copied().collect();
+                    for &pk in live.keys().filter(|&&pk| pk < "m") {
+                        seen.push((pk, src.get_item(&get(tid, pk))?.item));
+                    }
+                }
+                Delete | SameName => {
+                    let pk = if change == Delete { "b" } else { "a" };
+                    src.delete_item(&DeleteItemReq {
+                        table_id: tid,
+                        key: get(tid, pk).key,
+                        condition: None,
+                        return_values: ReturnValues::None,
+                    })?;
+                    released.extend(live.remove(pk).unwrap());
+                    if change == SameName {
+                        src.put_item(&body(pk, 1))?;
+                        live.insert(pk, named(&source, pk)?);
+                    }
+                }
+                Relocate => {
+                    let fabric = source.primary().slab_fabric();
+                    let admin = test_pki().admin(source.primary().rpc_addr())?;
+                    admin.seal_segment(SealSegmentRequest { dry_run: false })?;
+                    admin.trigger_online_gc(Default::default())?;
+                    let elsewhere = |p: &ExtentPtr| fabric.resolve(p).slab_id != p.slab_id;
+                    assert!(
+                        live.values().flatten().any(elsewhere),
+                        "seed {seed}: no slab moved"
+                    );
+                }
             }
+            running()?;
+        }
+        // The same passes, their cursors now behind both the split and the
+        // relocation, go on to their end.
+        for (shard, pass) in passes.iter().enumerate() {
+            let started = Instant::now();
+            let report = loop {
+                let report = pass.run_once(Default::default())?;
+                if report.ran {
+                    break report;
+                }
+                assert!(started.elapsed() < Duration::from_secs(120));
+            };
+            let scratch = report.detail.split("scratch_peak_bytes=").nth(1);
+            let scratch: u64 = scratch.unwrap().parse().unwrap();
+            assert!(0 < scratch && scratch <= slow.max_mark_pages * 4096);
+            eprintln!("seed={seed} shard={shard} mark_scratch_peak_bytes={scratch}");
         }
         drop(passes);
         drop(c);
-        for (_, ptr) in &pinned {
-            let held = source
-                .primary()
-                .slab_fabric()
-                .get_extent_bypass_cache(ptr)?;
-            assert_eq!(ContentId::from_bytes(&held), ptr.content_id);
-        }
-
+        // The pinned read: the branch still answers as it did at its cut.
         let router = source.primary().table_router().unwrap();
         let lane = router.engine_for_table(tid)?;
-        lane.branch_store().delete_branch(&DeleteBranchReq {
-            branch_id: branch_id.clone(),
-        })?;
-        lane.branch_store().prune_history_through(None)?;
-        lane.engine().prune_unpinned_branch_history()?;
+        let ctx = TableBranchContext {
+            branch_name: Some(branch_id.as_str().into()),
+            as_of_ms: None,
+        };
+        for (pk, item) in seen {
+            let read = lane.engine().get_item_branch(&get(tid, pk), Some(&ctx))?;
+            assert_eq!(read.item, item, "seed {seed}: {pk}");
+        }
         drop((lane, router));
-        source.restart(false)?;
-        target.restart(false)?;
-        for pair in [&source, &target] {
-            for shard in pair.primary().microstore_router().shards().iter() {
-                shard.runtime().read_fence()?;
-            }
-            for node in [pair.primary(), pair.follower()] {
-                assert_exact(node, tid)?;
+
+        let mut held: Vec<ExtentPtr> = live.values().flatten().copied().collect();
+        for ptr in &retained {
+            if !held.iter().any(|p| p.content_id == ptr.content_id) {
+                held.push(*ptr);
             }
         }
-        let dst = test_pki().table(target.primary().rpc_addr())?;
-        let moved = dst.get_item(&get(tid, "z"))?.item;
-        assert_eq!(moved, Some(put(tid, "z", "moves").item));
-        let kept = test_pki().table(source.primary().rpc_addr())?;
-        assert_eq!(kept.get_item(&get(tid, "c"))?.item, Some(body("c", 3).item));
-        for (_, ptr) in &pinned {
-            let cas = source.primary().slab_fabric();
-            let refs = cas.cas_index().refcount_of(ptr.content_id);
-            assert_eq!(refs, None, "the deleted body is still counted");
+        released.append(&mut moved);
+        let fresh = tempfile::tempdir()?;
+        released.retain(|r| !held.iter().any(|p| p.content_id == r.content_id));
+        for released_all in [false, true] {
+            if released_all {
+                let router = source.primary().table_router().unwrap();
+                let lane = router.engine_for_table(tid)?;
+                let cut = DeleteBranchReq {
+                    branch_id: branch_id.clone(),
+                };
+                accepted(|| lane.branch_store().delete_branch(&cut))?;
+                accepted(|| lane.branch_store().prune_history_through(None))?;
+                accepted(|| lane.engine().prune_unpinned_branch_history())?;
+                drop((lane, router));
+                let src = test_pki().table(source.primary().rpc_addr())?;
+                let dst = test_pki().table(target.primary().rpc_addr())?;
+                let owners = live.keys().map(|&pk| (&src, pk));
+                for (owner, pk) in owners.chain(["y", "z"].map(|pk| (&dst, pk))) {
+                    let row = DeleteItemReq {
+                        table_id: tid,
+                        key: get(tid, pk).key,
+                        condition: None,
+                        return_values: ReturnValues::None,
+                    };
+                    accepted(|| owner.delete_item(&row))?;
+                }
+                released.append(&mut held);
+            }
+            // Before a restart and again after it, which promotes one side,
+            // the source and the target in turn over the seeds.
+            for restarted in [false, true] {
+                if restarted {
+                    source.restart(seed % 2 == 0)?;
+                    target.restart(seed % 2 == 1)?;
+                }
+                fenced(&source)?;
+                fenced(&target)?;
+                // Every page the current roots use is still there to read.
+                for node in [source.primary(), target.primary()] {
+                    for shard in node.microstore_router().shards().iter() {
+                        let store = shard.runtime().pool().raw_store();
+                        let mut rows = store.snapshot()?.export(None)?;
+                        while rows.next_row()?.is_some() {}
+                    }
+                }
+                for node in [source.primary(), source.follower()] {
+                    assert_counts(node, &held, &released)?;
+                }
+                let (named, gone) = match released_all {
+                    true => (&[][..], &there[..]),
+                    false => (&there[..], &[][..]),
+                };
+                for node in [target.primary(), target.follower()] {
+                    assert_counts(node, named, gone)?;
+                }
+            }
+            // Half the seeds replace a source disk set while all is retained.
+            if !released_all && seed % 4 >= 2 {
+                source.replace_follower(3, fresh.path())?;
+                let near = source.primary().slab_fabric();
+                let far = source.follower().slab_fabric();
+                for slab in held.iter().map(|ptr| near.resolve(ptr).slab_id) {
+                    for disk in near.targets_snapshot() {
+                        if near.transport().is_local_disk(disk.replica) {
+                            far.transport().describe_slab(disk.replica, slab)?;
+                        }
+                    }
+                }
+                fenced(&source)?;
+                assert_counts(source.follower(), &held, &released)?;
+            }
         }
         source.shutdown()?;
         target.shutdown()?;
+    }
+    Ok(())
+}
+
+/// Repeat a write that a lane still taking over answers with "retry".
+fn accepted<T>(mut write: impl FnMut() -> Result<T>) -> Result<T> {
+    let started = Instant::now();
+    loop {
+        match write() {
+            Err(Error::Conflict(why)) if why.ends_with("retry") => {
+                assert!(started.elapsed() < Duration::from_secs(30), "{why}");
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Under load a decision may still be pending when the controller returns: the
+/// operation stays recorded and the reconciler takes it to its end.
+fn finished<T>(c: &ConsensusEngine, started: Result<T>) -> Result<()> {
+    match started {
+        Ok(_) => Ok(()),
+        Err(Error::OutcomeUnknown(_) | Error::Conflict(_)) => {
+            let since = Instant::now();
+            while let Err(err) = split::recover(c, Some(RUN)) {
+                assert!(since.elapsed() < Duration::from_secs(30), "{err:?}");
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// One full collection pass on every shard of the primary.
+fn collect(pair: &Pair) -> Result<()> {
+    for shard in pair.primary().microstore_router().shards().iter() {
+        let runtime = shard.runtime().clone();
+        let config = OnlineGcConfig::default();
+        OnlineGcEngine::for_runtime(runtime, config)?.run_once(Default::default())?;
+    }
+    Ok(())
+}
+
+fn fenced(pair: &Pair) -> Result<()> {
+    for shard in pair.primary().microstore_router().shards().iter() {
+        shard.runtime().read_fence()?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Start(Stop),
+    Recover(Stop),
+    Refused(Stop),
+    /// Narrow the source before the target holds anything more.
+    Shrink,
+    PromoteSource,
+    PromoteTarget,
+    /// The source still serves the whole range: change a row that will move.
+    Rewrite,
+}
+
+// `Restored` is reached only by an abort, so it lets a forward run finish.
+const RUN: Stop = Stop::Restored;
+
+#[test]
+fn a_split_of_slab_rows_moves_them() -> Result<()> {
+    slab_rows_split(&[Step::Start(RUN)], true)
+}
+
+#[test]
+fn a_split_refused_while_copying_keeps_the_original_range() -> Result<()> {
+    slab_rows_split(&[Step::Refused(Stop::Copy)], false)
+}
+
+#[test]
+fn a_split_refused_after_the_source_seal_restores_the_range() -> Result<()> {
+    slab_rows_split(&[Step::Refused(Stop::Fenced)], false)
+}
+
+#[test]
+fn a_split_stopped_at_every_step_completes_through_promotions() -> Result<()> {
+    use Step::*;
+    let steps = [
+        Start(Stop::Copy),
+        Rewrite,
+        Recover(Stop::Copy),
+        Rewrite,
+        Recover(Stop::Fenced),
+        PromoteSource,
+        Recover(Stop::Sealed),
+        PromoteTarget,
+        Recover(RUN),
+    ];
+    slab_rows_split(&steps, true)
+}
+
+#[test]
+fn a_split_with_a_narrowed_source_completes() -> Result<()> {
+    use Step::*;
+    let steps = [Start(Stop::Copy), Shrink, PromoteSource, Recover(RUN)];
+    slab_rows_split(&steps, true)
+}
+
+/// Rows whose bodies live in slabs move between independent groups, or stay
+/// where they were, with collection off and on.
+fn slab_rows_split(steps: &[Step], moved: bool) -> Result<()> {
+    use Step::*;
+    for gc in [false, true] {
+        {
+            let what = format!("collection {gc}");
+            let dir = tempfile::tempdir()?;
+            let mut source = Pair::start("move-src", 86)?;
+            let mut target = Pair::start_with_members("move-dst", 87, [3, 4])?;
+            let router = source.primary().table_router().unwrap();
+            let mut spec = k4_table_spec("split_rows".into());
+            spec.lsis.clear();
+            let schema = router.create_table(&spec)?;
+            let tid = schema.id;
+            drop(router);
+            let rewrites = std::cell::Cell::new(0);
+            let body = |pk: &str| {
+                let mut req = put(tid, pk, "");
+                // "y" is on the first page of the copy.
+                let changed = if pk == "y" { rewrites.get() } else { 0 };
+                let payload = vec![pk.as_bytes()[0] + changed; 310_000];
+                req.item.insert("value".into(), AttributeValue::B(payload));
+                req
+            };
+            let src = test_pki().table(source.primary().rpc_addr())?;
+            for pk in ["a", "y", "z"] {
+                src.put_item(&body(pk))?;
+            }
+            let mut c = open(dir.path())?;
+            let group = register(&c, &source)?.group_id;
+            register(&c, &target)?;
+            let (part, _) = publish(&c, schema, group)?;
+            let split_key = KeyScalar::String("m".into()).encode_order_key()?;
+            if gc {
+                collect(&source)?;
+            }
+            for &step in steps {
+                let start = |c: &ConsensusEngine, stop| {
+                    let req = SplitPartitionRequest {
+                        table_id: tid,
+                        partition_id: part,
+                        expected_epoch: Some(1),
+                        split_key: Some(split_key.clone()),
+                    };
+                    let caller = pki::PeerPrincipal {
+                        fingerprint: [7; 16],
+                        role: pki::PeerRole::CliAdmin,
+                        node_id: "split-test".into(),
+                    };
+                    split::start(c, &caller, req, stop)
+                };
+                match step {
+                    Start(stop) if stop == RUN => finished(&c, start(&c, stop))?,
+                    Start(stop) => assert!(start(&c, stop).is_err(), "{what} {step:?}"),
+                    Recover(stop) if stop == RUN => finished(&c, split::recover(&c, Some(stop)))?,
+                    Recover(stop) => {
+                        let done = split::recover(&c, Some(stop));
+                        assert!(done.is_err(), "{what} {step:?}: {done:?}");
+                    }
+                    Refused(stop) => {
+                        split::refuse_next();
+                        let err = start(&c, stop).unwrap_err();
+                        assert!(matches!(err, Error::ResourceExhausted(_)), "{err:?}");
+                    }
+                    Shrink => {
+                        let op = c.store().get_table_split_op(tid).unwrap();
+                        let group = &op.source_group;
+                        let seal = SplitSealReq::conditional(
+                            tid,
+                            vec![],
+                            Some(split_key.clone()),
+                            0,
+                            op.owner_token,
+                        );
+                        test_pki()
+                            .table(source.primary().rpc_addr())?
+                            .with_split_primary(group.group_id, group.leader_replica, group.term)
+                            .seal_split_range(&seal.with_op_id(op.op_id))?;
+                    }
+                    Rewrite => {
+                        rewrites.set(rewrites.get() + 1);
+                        src.put_item(&body("y"))?;
+                    }
+                    PromoteSource | PromoteTarget => {
+                        drop(c);
+                        let pair = match step {
+                            PromoteSource => &mut source,
+                            _ => &mut target,
+                        };
+                        pair.restart(true)?;
+                        c = open(dir.path())?;
+                        register(&c, pair)?;
+                    }
+                }
+                if gc {
+                    collect(&source)?;
+                    collect(&target)?;
+                }
+            }
+            drop(c);
+            let c = open(dir.path())?;
+            assert!(c.store().get_table_split_op(tid).is_none(), "{what}");
+            let directory = c.store().get_partition_directory(tid)?.unwrap();
+            assert_eq!(directory.epoch, 1 + u64::from(moved), "{what}");
+            assert_eq!(directory.partitions.len(), 1 + usize::from(moved), "{what}");
+            drop(c);
+
+            source.restart(true)?;
+            target.restart(true)?;
+            let src = test_pki().table(source.primary().rpc_addr())?;
+            let dst = test_pki().table(target.primary().rpc_addr())?;
+            for pk in ["a", "y", "z"] {
+                let (owner, other) = match moved && pk != "a" {
+                    true => (&dst, &src),
+                    false => (&src, &dst),
+                };
+                let held = owner.get_item(&get(tid, pk))?.item;
+                assert!(held == Some(body(pk).item), "{what}: {pk} is not served");
+                owner.put_item(&body(pk))?;
+                assert!(other.put_item(&body(pk)).is_err(), "{what}: two owners");
+                assert!(other.get_item(&get(tid, pk)).is_err(), "{what}");
+            }
+            for released in [false, true] {
+                if released {
+                    let src = test_pki().table(source.primary().rpc_addr())?;
+                    let dst = test_pki().table(target.primary().rpc_addr())?;
+                    for pk in ["a", "y", "z"] {
+                        let owner = if moved && pk != "a" { &dst } else { &src };
+                        owner.delete_item(&DeleteItemReq {
+                            table_id: tid,
+                            key: get(tid, pk).key,
+                            condition: None,
+                            return_values: ReturnValues::None,
+                        })?;
+                    }
+                }
+                if gc {
+                    collect(&source)?;
+                    collect(&target)?;
+                }
+                if released {
+                    source.restart(false)?;
+                    target.restart(false)?;
+                }
+                for pair in [&source, &target] {
+                    fenced(pair)?;
+                    for node in [pair.primary(), pair.follower()] {
+                        assert_exact(node, tid)?;
+                    }
+                }
+            }
+            source.shutdown()?;
+            target.shutdown()?;
+        }
     }
     Ok(())
 }

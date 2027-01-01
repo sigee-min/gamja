@@ -103,7 +103,10 @@ impl SplitReconcileWindow<'_> {
                 ImportProgress::Finished
             } else {
                 let last = self.live_row_keys.last().ok_or_else(conflict)?;
-                tx.put(&self.receipt_key(op)?, &current.digest)?;
+                // A warm page has no receipt: a later pass may start over.
+                if page.source_owner != 0 {
+                    tx.put(&self.receipt_key(op)?, &current.digest)?;
+                }
                 ImportProgress::Next(*blake3::hash(last).as_bytes())
             };
         }
@@ -158,17 +161,22 @@ impl SplitReconcileWindow<'_> {
                 if writing {
                     return Err(conflict());
                 }
-                if let Some(previous) = tx.get(&self.receipt_key(op)?)? {
-                    return if previous.as_slice() == page.digest {
-                        Ok(Replay)
-                    } else {
-                        Err(conflict())
+                // The warm copy is only a head start on the fenced stream, so
+                // its first page may begin it again over newer source rows.
+                let restarts = page.source_owner == 0 && page.after_row_key.is_none();
+                if !restarts {
+                    if let Some(previous) = tx.get(&self.receipt_key(op)?)? {
+                        return if previous.as_slice() == page.digest {
+                            Ok(Replay)
+                        } else {
+                            Err(conflict())
+                        };
+                    }
+                    let ImportProgress::Next(cursor) = current.progress else {
+                        return Err(conflict());
                     };
+                    expected = Some(cursor);
                 }
-                let ImportProgress::Next(cursor) = current.progress else {
-                    return Err(conflict());
-                };
-                expected = Some(cursor);
             } else if current.source_owner != 0 || page.epoch <= current.source_epoch {
                 return Err(conflict());
             }

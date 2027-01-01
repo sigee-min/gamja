@@ -94,6 +94,21 @@ pub(crate) fn drain_split_purge(
     }
 }
 
+/// Commit the abort, then clean up from the decision as it now stands.
+pub(crate) fn abort_split(
+    consensus: &ConsensusEngine,
+    op: &TableSplitOp,
+) -> std::result::Result<(), ProposeError> {
+    consensus
+        .propose(ControllerCommand::AbortTableSplit {
+            table_id: op.table_id,
+            op_id: op.op_id,
+        })?
+        .into_result()?;
+    reconcile_table_split(consensus, op.table_id)?;
+    Ok(())
+}
+
 /// Abort a non-committed split op in Raft first, then conditionally unfence source using
 /// `op.owner_token`, then delete the completed op record.
 pub(crate) fn abort_and_unfence_split(
@@ -109,15 +124,14 @@ pub(crate) fn abort_and_unfence_split(
         abort_outcome.into_result()?;
     }
 
-    if let Some(settlement) = restore_source(consensus, op, source_client)? {
-        let target = resolve_target_primary(
-            consensus,
-            consensus.store(),
-            &op.target_group,
-            op.source_group.leader_replica,
-        )?;
-        abort_target(op, &target, Some(settlement))?;
-    }
+    let settlement = restore_source(consensus, op, source_client)?;
+    let target = resolve_target_primary(
+        consensus,
+        consensus.store(),
+        &op.target_group,
+        op.source_group.leader_replica,
+    )?;
+    abort_target(op, &target, settlement)?;
     complete_split(consensus, op)
 }
 

@@ -244,14 +244,14 @@ fn replaced_aborted_and_imported_rows_settle_once() -> Result<()> {
         counts(&pair, ContentId::from_bytes(raw), 0, 0);
     }
 
-    // One import adopts a reference group for every row, and its replay adds none.
+    // One import takes its own references for every row, and its replay adds none.
     let snapshot = router.export_range_snapshot(id, &[], None)?;
     for _ in 0..2 {
         assert_eq!(router.import_range_snapshot(&snapshot, 7)?, 2);
     }
     router.engine_for_table(id)?.pool_runtime().read_fence()?;
     let (first, second) = (row_refs(&pair, &plan)?, row_refs(&pair, &other)?);
-    assert_ne!(first[0].0.operation, second[0].0.operation);
+    assert_ne!(row::release_key(first[0].0), row::release_key(second[0].0));
     for (_, ptr) in first.iter().chain(&second) {
         counts(&pair, ptr.content_id, 1, 1);
     }

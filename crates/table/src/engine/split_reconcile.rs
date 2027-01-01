@@ -4,7 +4,7 @@ use crate::{
     engine::{
         TableEngine, WriteContext,
         cdc_gate::CdcEmission,
-        codec::{ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SplitFenceState, decode_slab_row_ptrs},
+        codec::SplitFenceState,
         projection::{ItemTransition, load_split_state_tx, remove_split_row},
         split_codec::{
             DecodedSplitSnapshot, SplitSnapshotRow, row_pk_bounds, split_purge_ranges,
@@ -14,12 +14,8 @@ use crate::{
     },
     keys,
 };
-use contracts::{
-    slab::SlabPort,
-    table::{
-        SplitPurgeReq, SplitSealReq, SplitSealRole, TableId, TableKey,
-        split_fence_token_mismatch_error,
-    },
+use contracts::table::{
+    SplitPurgeReq, SplitSealReq, SplitSealRole, TableId, TableKey, split_fence_token_mismatch_error,
 };
 use model::{Error, Result};
 
@@ -236,10 +232,7 @@ impl<'a> SplitReconcileWindow<'a> {
         }
         let mut live_row_keys: Vec<Vec<u8>> = Vec::with_capacity(page.rows.len());
         for row in &page.rows {
-            let key = match row {
-                SplitSnapshotRow::InlineItem { key, .. }
-                | SplitSnapshotRow::PinnedSlabRaw { key, .. } => key,
-            };
+            let key = &row.key;
             super::projection::validate_key_against_schema(key, schema)?;
             super::projection::validate_platform_key_not_reserved(&page.schema, key)?;
             let raw_key = keys::row_key(table_id, key)?;
@@ -447,23 +440,6 @@ impl TableEngine {
         }
         Ok(())
     }
-}
-
-pub(super) fn can_forward_slab_row_zero_copy(slab: &dyn SlabPort, raw: &[u8]) -> Result<bool> {
-    if !matches!(
-        raw.first().copied(),
-        Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI | contracts::slab::acquisition::row::TAG)
-    ) {
-        return Ok(false);
-    }
-    let ptrs = decode_slab_row_ptrs(raw)?;
-    Ok(!ptrs.is_empty()
-        && ptrs.iter().all(|p| {
-            p.slab_id.is_zero()
-                || slab
-                    .locate(p.slab_id)
-                    .is_some_and(|loc| loc.shards.len() > 1)
-        }))
 }
 
 #[derive(Default)]
