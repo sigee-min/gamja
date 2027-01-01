@@ -2,22 +2,28 @@ import * as React from 'react';
 import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
 import { ErrorState, SkeletonLines, StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
+import { TableCell } from '@/components/ui/table';
+import { number, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import { QuarantinedPrincipalsCard } from './shield/QuarantinedPrincipalsCard';
+import type { WormLockRecord } from '@/lib/types';
+import { leftText } from './shield/PlainValues';
 import { ShieldPolicyCard } from './shield/ShieldPolicyCard';
 import { ShieldStatusCard } from './shield/ShieldStatusCard';
+import { ShieldTableCard } from './shield/ShieldTableCard';
 import {
   buildShieldLocalAcknowledgement,
   type GuardedShieldAction,
   type ShieldLocalAcknowledgement,
 } from './shield/shieldTypes';
 import { type UnreconciledShieldTarget, useShieldState } from './shield/useShieldState';
-import { WormLocksTableCard } from './shield/WormLocksTableCard';
 
 export interface ShieldSectionProps {
   csrfToken: string;
   signal: AbortSignal;
 }
+
+/** Schedules seal their snapshots with the same lock; those are routine, not incidents. */
+const isScheduled = (lock: WormLockRecord) => lock.sealed_by === 'gamja-snapshot-scheduler';
 
 export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
   const {
@@ -73,6 +79,9 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
     ) : <SkeletonLines lines={5} />;
   }
 
+  const { quarantined_principals: principals, active_worm_locks: locks } = status;
+  const scheduled = locks.filter(isScheduled).length;
+
   return (
     <div className="space-y-4">
       {statusError && (
@@ -105,14 +114,79 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
       )}
       <ShieldStatusCard status={status} />
 
-      <QuarantinedPrincipalsCard
-        principals={status.quarantined_principals}
-        onRequestRelease={(principal) => requestAction({ kind: 'release_quarantine', principal })}
+      <ShieldTableCard
+        title={t(`deliverySecurity.${principals.length ? 'blocked_title' : 'blocked_none_title'}`, {
+          n: number(principals.length),
+        })}
+        description={t('deliverySecurity.blocked_desc')}
+        headings={[
+          t('deliverySecurity.account'),
+          t('deliverySecurity.blocked_why'),
+          t('deliverySecurity.blocked_since'),
+          t('deliverySecurity.incident'),
+        ]}
+        rows={principals}
+        rowKey={(q) => q.principal_id}
+        cells={(q, nameId) => (
+          <>
+            <TableCell id={nameId} className="font-code font-medium wrap-anywhere">{q.principal_id}</TableCell>
+            <TableCell className="wrap-anywhere">{q.reason}</TableCell>
+            <TableCell><span className="tabular-nums">{utcTimestamp(q.quarantined_at_ms)}</span></TableCell>
+            <TableCell className="font-code *:wrap-anywhere">
+              <div>{q.incident_id}</div>
+              {q.worm_lock_id && <div className="text-xs text-ink3">{q.worm_lock_id}</div>}
+            </TableCell>
+          </>
+        )}
+        actionLabel={t('shield.release')}
+        onAction={(principal) => requestAction({ kind: 'release_quarantine', principal })}
+        paginationLabel={t('deliverySecurity.blocked_pagination')}
       />
 
-      <WormLocksTableCard
-        locks={status.active_worm_locks}
-        onRequestRestore={(lock) => requestAction({ kind: 'restore_worm', lock })}
+      <ShieldTableCard
+        title={t(`deliverySecurity.${locks.length ? 'locks_title' : 'locks_none_title'}`, {
+          attack: number(locks.length - scheduled),
+          scheduled: number(scheduled),
+        })}
+        description={t('deliverySecurity.locks_desc')}
+        headings={[
+          t('deliverySecurity.locked_data'),
+          t('deliverySecurity.locked_by'),
+          t('deliverySecurity.snapshot'),
+          t('deliverySecurity.locked_until'),
+        ]}
+        rows={[...locks].sort(
+          (a, b) => Number(isScheduled(a)) - Number(isScheduled(b)) || b.sealed_at_ms - a.sealed_at_ms,
+        )}
+        // Each shard numbers its own locks, so an ID can repeat in another scope.
+        rowKey={(lock) => `${lock.scope}/${lock.lock_id}`}
+        cells={(lock, nameId) => (
+          <>
+            <TableCell id={nameId} className="font-code *:wrap-anywhere">
+              <div className="font-medium">{lock.scope}</div>
+              <div className="text-xs text-ink3">{lock.lock_id}</div>
+            </TableCell>
+            <TableCell className="*:wrap-anywhere">
+              {isScheduled(lock) ? t('deliverySecurity.locked_by_schedule') : (
+                <>
+                  <div>{t('deliverySecurity.locked_by_attack')}</div>
+                  <div className="font-code text-xs text-ink2">{lock.principal_id}</div>
+                </>
+              )}
+            </TableCell>
+            <TableCell className="*:wrap-anywhere">
+              <div className="tabular-nums">{utcTimestamp(lock.sealed_at_ms)}</div>
+              <div className="font-code text-xs text-ink3">{lock.snapshot_id}</div>
+            </TableCell>
+            <TableCell>
+              <div className="tabular-nums">{utcTimestamp(lock.retain_until_ms)}</div>
+              <div className="text-xs text-ink3">{leftText(lock.retain_until_ms)}</div>
+            </TableCell>
+          </>
+        )}
+        actionLabel={t('shield.restore')}
+        onAction={(lock) => requestAction({ kind: 'restore_worm', lock })}
+        paginationLabel={t('deliverySecurity.locks_pagination')}
       />
 
       {policyConflict && (
