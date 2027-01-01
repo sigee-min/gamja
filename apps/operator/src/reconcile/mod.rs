@@ -222,17 +222,20 @@ pub(crate) async fn registry_get_owned(
     client: &Arc<PublicClient>,
     target: &StackTarget,
     manager: &str,
-) -> Result<(StackRegistryClient, Summary, Vec<u8>), &'static str> {
+) -> Result<(StackRegistryClient, Option<(Summary, Vec<u8>)>), &'static str> {
     let registry = StackRegistryClient::public(client.clone(), vec![]);
-    let (summary, _, stored) = registry.get(target).await.map_err(|_| PLAN)?;
-    if summary
-        .manager
+    let found = registry.find(target).await.map_err(|_| PLAN)?;
+    if found
         .as_ref()
+        .and_then(|(summary, ..)| summary.manager.as_ref())
         .is_some_and(|owner| owner != manager)
     {
         return Err(FOREIGN);
     }
-    Ok((registry, summary, stored))
+    Ok((
+        registry,
+        found.map(|(summary, _, stored)| (summary, stored)),
+    ))
 }
 
 /// Desired state of the optional `{name}-gamja` output Secret.

@@ -11,6 +11,10 @@ struct Cluster {
     cm_ctl: ObjectCtl,
     events: Vec<Value>,
     secret: &'static str,
+    /// Fail the next finalizer patch, as a concurrent write would.
+    conflict: bool,
+    /// Take over the name once the outputs are next looked at.
+    replacement: Option<Value>,
 }
 impl Cluster {
     fn respond(&mut self, method: &http::Method, path: &str, body: Value) -> Response<KubeBody> {
@@ -30,12 +34,18 @@ impl Cluster {
             return ok(&body);
         }
         if let Some((_, tail)) = path.split_once("/configmaps") {
+            if let Some(next) = self.replacement.take() {
+                self.cr = next;
+            }
             return self
                 .cm_ctl
                 .handle(&mut self.outputs, method, "tenant-a", tail, body);
         }
         assert!(path.contains("/gamjastacks/shop"));
         if method == http::Method::PATCH {
+            if !path.ends_with("/status") && std::mem::take(&mut self.conflict) {
+                return k8s_status(StatusCode::CONFLICT, "Conflict", "conflict");
+            }
             assert_eq!(
                 body["metadata"]["resourceVersion"],
                 self.cr["metadata"]["resourceVersion"]
@@ -75,6 +85,8 @@ pub(super) async fn exercise(
         cm_ctl: ObjectCtl::default(),
         events: vec![],
         secret: "sentinel-first",
+        conflict: false,
+        replacement: None,
     }));
     let shared = cluster.clone();
     let (client_k8s, task) = mock_kube("tenant-a", move |method, path, body| {
@@ -139,7 +151,6 @@ pub(super) async fn exercise(
     let (summary, _, _) = local.get(&foreign).await.expect("unchanged");
     assert_eq!(summary.manager.as_deref(), Some("cli"));
     assert_eq!(summary.generation, 1);
-    local.delete(&foreign).await.expect("remove cli deployment");
     let reconcile_count = |result: &str| -> u64 {
         let prefix = format!(r#"reconcile_total{{kind="GamjaStack",result="{result}"}} "#);
         ctx.metrics
@@ -188,7 +199,7 @@ pub(super) async fn exercise(
         assert_eq!(event["reason"], expected, "{stack_name}");
         assert_eq!(event["message"], expected, "{stack_name}");
     }
-    cluster.lock().cr = original;
+    cluster.lock().cr = original.clone();
     cluster.lock().cr["spec"]["buckets"] =
         json!({"docs":{"name":"operator-docs","adopt":true,"autoIndex":{"enabled":true}}});
     let target = StackTarget::new("acme", "shop", "main");
@@ -275,7 +286,15 @@ pub(super) async fn exercise(
         .release_lease(&target, &lease)
         .await
         .expect("unblock");
-    run().await.expect("destroy");
+    let output = cluster.lock().outputs.values().next().expect("out").clone();
+    cluster.lock().conflict = true;
+    assert_eq!(run().await, Err("Applying"));
+    let interrupted = cluster.lock().cr.clone();
+    let writes = || faults.writes.load(std::sync::atomic::Ordering::Relaxed);
+    let destroyed = writes();
+    run().await.expect("finish without a record");
+    assert_eq!(writes(), destroyed);
+    assert!(registry.find(&target).await.expect("read").is_none());
     let resolver = gamja_operator::secret_resolver::Resolver {
         client: &client,
         cluster_uid: "cluster-a",
@@ -319,20 +338,76 @@ pub(super) async fn exercise(
             );
         }
     }
-    let c = cluster.lock();
-    assert_eq!(c.cr["metadata"]["finalizers"], json!([]));
-    assert!(c.outputs.is_empty());
-    assert!(c.events.iter().any(|event| {
-        event["reason"] == "IndexRetained"
-            && event["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("rag.operator-docs"))
-    }));
-    assert!(
-        !json!([c.events, c.cr, c.outputs])
-            .to_string()
-            .contains("sentinel-")
-    );
+    {
+        let c = cluster.lock();
+        assert_eq!(c.cr["metadata"]["finalizers"], json!([]));
+        assert!(c.outputs.is_empty());
+        assert!(c.events.iter().any(|event| {
+            event["reason"] == "IndexRetained"
+                && event["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("rag.operator-docs"))
+        }));
+        assert!(
+            !json!([c.events, c.cr, c.outputs])
+                .to_string()
+                .contains("sentinel-")
+        );
+    }
+    let key = ("tenant-a".to_owned(), "shop-gamja".to_owned());
+    for (case, expected) in [
+        ("never-applied", Ok(())),
+        ("read-failed", Err("PlanError")),
+        ("partial", Err("ApplyFailed")),
+        ("foreign", Err("ManagedElsewhere")),
+        ("cleanup-conflict", Err("Applying")),
+        ("replaced", Err("Applying")),
+    ] {
+        let mut cr = interrupted.clone();
+        cr["status"]["deployment"]["name"] = json!(case);
+        cluster.lock().cr = cr;
+        let mut replacement = original.clone();
+        replacement["metadata"]["uid"] = json!("next-uid");
+        let mut kept = output.clone();
+        match case {
+            "read-failed" => *faults.registry_read.lock() = true,
+            "partial" => {
+                // A record that was opened and never committed.
+                let t = StackTarget::new("acme", case, "main");
+                let l = operator.acquire_lease(&t, "one", LeaseIntent::Apply, ttl);
+                let l = l.await.expect("lease");
+                operator.release_lease(&t, &l).await.expect("release");
+            }
+            "cleanup-conflict" => {
+                let mut c = cluster.lock();
+                c.outputs.insert(key.clone(), kept.clone());
+                c.cm_ctl.fault = "rv";
+            }
+            "replaced" => {
+                kept["metadata"]["ownerReferences"][0]["uid"] = json!("next-uid");
+                let mut c = cluster.lock();
+                c.outputs.insert(key.clone(), kept.clone());
+                c.replacement = Some(replacement.clone());
+            }
+            _ => {}
+        }
+        let before = writes();
+        assert_eq!(run().await, expected, "{case}");
+        assert!(case == "partial" || writes() == before, "{case}");
+        let finalizers = &cluster.lock().cr["metadata"]["finalizers"].clone();
+        match case {
+            "replaced" => {
+                assert_eq!(cluster.lock().cr, replacement);
+                assert_eq!(cluster.lock().outputs.remove(&key), Some(kept));
+            }
+            _ if expected.is_ok() => assert_eq!(*finalizers, json!([]), "{case}"),
+            _ => assert_eq!(*finalizers, json!(["stack.gamja.io/cleanup"]), "{case}"),
+        }
+        if case == "cleanup-conflict" {
+            run().await.expect("cleanup cleared");
+            assert!(cluster.lock().outputs.is_empty());
+        }
+    }
     task.abort();
     Ok(())
 }
