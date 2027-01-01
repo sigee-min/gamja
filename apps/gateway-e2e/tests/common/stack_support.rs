@@ -403,8 +403,7 @@ impl StackRegistryServer {
         })
     }
 
-    pub async fn shutdown(self) -> Result<(), Box<dyn std::error::Error>> {
-        self.server.shutdown().await?;
-        Ok(())
+    pub async fn shutdown(self) -> model::Result<()> {
+        self.server.shutdown().await
     }
 }
