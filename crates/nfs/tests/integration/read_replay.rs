@@ -30,7 +30,7 @@ struct Fix {
     file: Vec<u8>,
     open: nfs_v4::Stateid4,
 }
-fn fixture() -> Fix {
+fn fixture(credits: Arc<contracts::admission::Credits>) -> Fix {
     let fs = Arc::new(RealNfsFs::new());
     let sa = FileSetAttributes {
         mode: Some(0o666),
@@ -41,6 +41,7 @@ fn fixture() -> Fix {
     let mut cfg = Config::with_tables(mem_tables());
     cfg.max_reply_bytes = cfg.max_io_bytes as usize + 4096;
     cfg.max_record_bytes = cfg.max_reply_bytes;
+    cfg.node_credits = Some(credits);
     let srv = start_srv(fs.clone(), cfg);
     let mut c = Client::connect(srv.local_addr());
     let (root, id) = (c.root(), c.identity(b"client"));
@@ -58,6 +59,7 @@ fn fixture() -> Fix {
 
 #[test]
 fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
+    let credits = contracts::admission::Credits::new(4, 1 << 20, 1 << 18, [true; 3]).unwrap();
     let Fix {
         fs,
         inode,
@@ -66,9 +68,17 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
         root,
         file,
         open,
-    } = fixture();
+    } = fixture(credits.clone());
     let read = packed(vec![ArgOp::Putfh(file.clone()), op_read(open, 0, 7)]);
     assert_eq!(read_data(&c.raw(&read, Some(101))), b"first!!");
+    // One record charges one request; a second READ that is ready joins it with its own.
+    assert_eq!(credits.stats().peak_requests, 1);
+    let message = c.message(&read, Some(102));
+    let marker = message.len() as u32 | 0x8000_0000;
+    let record = [&marker.to_be_bytes()[..], &message].concat();
+    std::io::Write::write_all(&mut c.socket, &record.repeat(2)).unwrap();
+    assert!([(); 2].map(|()| read_data(&c.reply())) == [b"first!!"; 2]);
+    assert_eq!(credits.stats().peak_requests, 2);
     fs.write(inode, 0, b"changed").unwrap();
     drop(c);
     let mut c = Client::connect(srv.local_addr());
@@ -138,4 +148,6 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
     assert_eq!(res(&c.raw(&read, Some(101))).status, wire::BAD_STATEID);
     drop(c);
     srv.shutdown().unwrap();
+    let classes = credits.stats().classes;
+    assert!(classes.iter().all(|c| (c.requests, c.bytes) == (0, 0)));
 }

@@ -835,6 +835,54 @@ fn backpressure_memory_reserve_streaming_bypass_and_qos_credits() -> Result<()> 
 }
 
 #[test]
+fn single_request_waits_charge_once_and_leak_nothing() -> Result<()> {
+    let rt = tokio::runtime::Runtime::new()?;
+    let (brief, long) = (Duration::from_millis(20), Duration::from_secs(10));
+    // S3 is full by requests, then by bytes; every peer keeps one request and 1024 bytes.
+    for (asynchronous, requests) in [(true, 2), (true, 1), (false, 2), (false, 1)] {
+        let bytes = if requests == 2 { 0 } else { 2048 };
+        let node = Credits::new(4, 4096, 1024, [true; 3])?;
+        let later =
+            |class, limit| node.acquire_async(class, 1024, tokio::time::Instant::now() + limit);
+        let wait = |class, limit| match asynchronous {
+            true => rt.block_on(async { later(class, limit).await }),
+            false => node.acquire_until(class, 1024, std::time::Instant::now() + limit),
+        };
+        let s3 = || node.stats().classes[Class::S3 as usize];
+        let used = || (s3().accepted, s3().denied, s3().requests, s3().bytes);
+        let held = node.acquire(Class::S3, requests, bytes)?;
+        for (denied, limit) in [(1, Duration::ZERO), (2, brief)] {
+            assert!(wait(Class::S3, limit).is_err());
+            assert_eq!(used(), (requests as u64, denied, requests, bytes));
+            assert_eq!(s3().admission_wait_ns != 0, !limit.is_zero());
+        }
+        drop(wait(Class::Nfs, Duration::ZERO)?);
+        let lease = if asynchronous {
+            let cancelled = async { tokio::time::timeout(brief, later(Class::S3, long)).await };
+            assert!(rt.block_on(cancelled).is_err());
+            assert_eq!(
+                (s3().denied, s3().requests, s3().bytes),
+                (2, requests, bytes)
+            );
+            // The waiter is polled, and so registered, before the release.
+            rt.block_on(async { tokio::join!(later(Class::S3, long), async { drop(held) }).0 })?
+        } else {
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| wait(Class::S3, long));
+                std::thread::sleep(brief);
+                drop(held);
+                waiter.join().unwrap()
+            })?
+        };
+        assert_eq!(used(), (requests as u64 + 1, 2, 1, 1024));
+        drop(lease);
+        assert_eq!((s3().requests, s3().bytes), (0, 0));
+        drop(node.acquire(Class::Other, 1, 1024)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn loopback_bearer_auth_and_prometheus_metrics_health_endpoints() -> Result<()> {
     let fx = LoopbackServerFixture::start()?;
     let addr = fx.server.address();
