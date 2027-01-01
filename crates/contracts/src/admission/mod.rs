@@ -110,17 +110,6 @@ impl Credits {
         }))
     }
 
-    /// Maximum simultaneous starts this class could occupy under the original gate.
-    pub fn class_launch_capacity(&self, class: Class) -> usize {
-        let peer_floors = FOREGROUND
-            .into_iter()
-            .zip(self.enabled)
-            .filter(|&(peer, enabled)| enabled && peer != class)
-            .count()
-            * self.protected_requests;
-        self.requests.saturating_sub(peer_floors)
-    }
-
     pub fn acquire(
         self: &Arc<Self>,
         class: Class,
@@ -137,27 +126,8 @@ impl Credits {
         bytes: usize,
         deadline: Instant,
     ) -> Result<Credit> {
-        self.acquire_weighted_until(class, 1, bytes, deadline)
-    }
-
-    pub fn reserve_bytes_until(
-        self: &Arc<Self>,
-        class: Class,
-        bytes: usize,
-        deadline: Instant,
-    ) -> Result<Credit> {
-        self.acquire_weighted_until(class, 0, bytes, deadline)
-    }
-
-    fn acquire_weighted_until(
-        self: &Arc<Self>,
-        class: Class,
-        requests: usize,
-        bytes: usize,
-        deadline: Instant,
-    ) -> Result<Credit> {
-        if self.grant(class, requests, bytes) {
-            return Ok(self.lease(class, requests, bytes));
+        if self.grant(class, 1, bytes) {
+            return Ok(self.lease(class, 1, bytes));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -169,9 +139,9 @@ impl Credits {
         // Ensure waiter registration is visible before the re-check loads freed credits.
         fence(Ordering::SeqCst);
         loop {
-            if self.grant_holding_sync_lock(class, requests, bytes, &guard) {
+            if self.grant_holding_sync_lock(class, 1, bytes, &guard) {
                 self.record_wait(class, start);
-                return Ok(self.lease(class, requests, bytes));
+                return Ok(self.lease(class, 1, bytes));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -193,29 +163,8 @@ impl Credits {
         bytes: usize,
         deadline: tokio::time::Instant,
     ) -> Result<Credit> {
-        self.acquire_weighted_async(class, 1, bytes, deadline).await
-    }
-
-    #[cfg(feature = "async-admission")]
-    pub async fn reserve_bytes_async(
-        self: &Arc<Self>,
-        class: Class,
-        bytes: usize,
-        deadline: tokio::time::Instant,
-    ) -> Result<Credit> {
-        self.acquire_weighted_async(class, 0, bytes, deadline).await
-    }
-
-    #[cfg(feature = "async-admission")]
-    async fn acquire_weighted_async(
-        self: &Arc<Self>,
-        class: Class,
-        requests: usize,
-        bytes: usize,
-        deadline: tokio::time::Instant,
-    ) -> Result<Credit> {
-        if self.grant(class, requests, bytes) {
-            return Ok(self.lease(class, requests, bytes));
+        if self.grant(class, 1, bytes) {
+            return Ok(self.lease(class, 1, bytes));
         }
         if tokio::time::Instant::now() >= deadline {
             return self.deny(class);
@@ -226,9 +175,9 @@ impl Credits {
         let mut released = self.released.subscribe();
         fence(Ordering::SeqCst);
         loop {
-            if self.grant(class, requests, bytes) {
+            if self.grant(class, 1, bytes) {
                 self.record_wait(class, start);
-                return Ok(self.lease(class, requests, bytes));
+                return Ok(self.lease(class, 1, bytes));
             }
             if tokio::time::Instant::now() >= deadline {
                 break;
@@ -279,12 +228,6 @@ impl Credits {
                 return Some((count, self.lease(class, count, total_bytes)));
             }
         }
-    }
-
-    /// A queued frame can reuse the current connection's serial execution slot.
-    pub fn try_reserve_bytes(self: &Arc<Self>, class: Class, bytes: usize) -> Option<Credit> {
-        self.grant(class, 0, bytes)
-            .then(|| self.lease(class, 0, bytes))
     }
 
     pub fn stats(&self) -> CreditStats {
