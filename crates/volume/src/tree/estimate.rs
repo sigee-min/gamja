@@ -57,7 +57,7 @@ impl BulkEstimate {
         let pages = overflow_pages(key_len) + value_pages(value_len);
         self.add_encoded(key_size(key_len) + value_size(value_len), pages as usize)
     }
-    pub(super) fn add_encoded(&mut self, length: usize, copied_pages: usize) -> Result<()> {
+    fn add_encoded(&mut self, length: usize, copied_pages: usize) -> Result<()> {
         self.entries = self.entries.checked_add(1).ok_or_else(exhausted)?;
         let leaf_entry = (length as u64).checked_add(3).ok_or_else(exhausted)?;
         self.leaf_bytes = self

@@ -29,8 +29,6 @@ mod path;
 mod point;
 #[forbid(unsafe_code)]
 mod read;
-#[forbid(unsafe_code)]
-mod relocate;
 mod simd;
 
 use crate::{Address, Error, Result, page::PageRead};

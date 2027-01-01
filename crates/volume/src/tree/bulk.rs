@@ -77,12 +77,7 @@ impl BulkBuilder {
         previous.extend_from_slice(key);
         Ok(())
     }
-    /// Entries from a checked forward cursor already have strictly increasing keys.
-    pub(super) fn push_entry<W: PageWrite + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        entry: Entry,
-    ) -> Result<()> {
+    fn push_entry<W: PageWrite + ?Sized>(&mut self, writer: &mut W, entry: Entry) -> Result<()> {
         let size = entry.size();
         if !self.leaf.is_empty()
             && codec::leaf_encoded_bytes(self.leaf.len() + 1, self.leaf_bytes + size)
