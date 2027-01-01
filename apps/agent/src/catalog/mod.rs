@@ -583,6 +583,17 @@ impl Catalog {
 }
 
 impl pool::quota_ilm::Ownership for Catalog {
+    fn cached_owner(
+        &self,
+        dataset: DatasetId,
+    ) -> Option<Arc<contracts::ownership::ContainerClaim>> {
+        self.active
+            .load()
+            .datasets
+            .get(&dataset.0)
+            .and_then(|entry| entry.claim.clone())
+    }
+
     fn contribution_owner(
         &self,
         dataset: DatasetId,

@@ -48,6 +48,11 @@ pub struct Lifetime {
 
 pub trait Ownership: Send + Sync {
     fn contribution_owner(&self, dataset: DatasetId) -> Result<Arc<ContainerClaim>>;
+    /// The claim already in memory. Admission asks from inside catalog work
+    /// too, so this must neither lock nor read a Store.
+    fn cached_owner(&self, _: DatasetId) -> Option<Arc<ContainerClaim>> {
+        None
+    }
     fn acquire(&self, dataset: DatasetId) -> Result<Lifetime>;
 }
 
@@ -130,7 +135,7 @@ impl Publication {
             shard.pool().store.attach_publication_policy(this.clone())?;
             let catalog = Arc::downgrade(&catalog);
             shard.runtime().charge_by_tenant(Arc::new(move |dataset| {
-                let claim = catalog.upgrade()?.contribution_owner(dataset).ok()?;
+                let claim = catalog.upgrade()?.cached_owner(dataset)?;
                 let digest = blake3::hash(claim.tenant.as_bytes());
                 Some(u64::from_be_bytes(*digest.as_bytes().first_chunk()?))
             }));
