@@ -2,7 +2,7 @@
 mod trace;
 use super::{
     Admission, Inner, Kind, LOCK_LEVEL_ADMISSION, Permit, Store, fenced, lock_error,
-    queue::{CommitQueue, CommitQueueStats},
+    queue::CommitQueue,
 };
 use crate::{
     Error, Result,
@@ -150,14 +150,6 @@ impl NodeJournalAdmission {
                 waiter.ready.notify_one();
             }
         }
-    }
-
-    fn stats(&self) -> CommitQueueStats {
-        if self.timeout.is_zero() {
-            return CommitQueueStats::default();
-        }
-        let state = self.state.lock();
-        state.queue.snapshot(state.waiters)
     }
 }
 
@@ -367,48 +359,6 @@ impl Store {
         Ok(permit)
     }
 
-    /// Wait for local append capacity without taking a permit. A configured node
-    /// queue still owns cross-Pool admission, including any configured wait.
-    pub fn wait_for_local_journal_capacity(&self, timeout: Duration) -> Result<Option<bool>> {
-        if timeout.is_zero() || self.inner.journal.node_admission.get().is_some() {
-            return Ok(None);
-        }
-        let start = Instant::now();
-        let state = self.journal_state()?;
-        if state.check_journal_capacity().is_ok() {
-            return Ok(Some(true));
-        }
-        let mut state = state;
-        let waiter = self.register_journal_waiter_in(&mut state)?;
-        let result = (|| {
-            // Keep this guard inside the closure so the waiter can safely release
-            // its registration on success, timeout or drain.
-            let mut state = state;
-            loop {
-                self.check_journal_state(&state)?;
-                if state.check_journal_capacity().is_ok() {
-                    return Ok(Some(true));
-                }
-                let remaining = timeout.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    return Ok(Some(false));
-                }
-                state = state
-                    .wait_timeout(&self.inner.changed, remaining)
-                    .map_err(|_| {
-                        self.inner.fenced.store(true, Ordering::Release);
-                        lock_error()
-                    })?
-                    .0;
-            }
-        })();
-        drop(waiter);
-        if let Some(trace) = model::io::trace::current() {
-            trace.elapsed(model::io::trace::Stage::JournalQueue, start.elapsed());
-        }
-        result
-    }
-
     fn check_journal_state(&self, state: &Admission) -> Result<()> {
         if self.is_fenced() {
             return Err(fenced());
@@ -447,20 +397,6 @@ impl Store {
             store: self,
             _memory: memory,
         })
-    }
-
-    /// Snapshot the shared node-wide journal admission queue attached to this `Store`.
-    ///
-    /// The snapshot includes activity from all `Store`s attached to the same
-    /// coordinator over its lifetime. Read it once per coordinator when aggregating
-    /// totals. An unattached `Store` or a coordinator configured with zero timeout
-    /// returns disabled, zeroed stats.
-    pub fn journal_queue_stats(&self) -> CommitQueueStats {
-        self.inner
-            .journal
-            .node_admission
-            .get()
-            .map_or_else(CommitQueueStats::default, |node| node.stats())
     }
 }
 
