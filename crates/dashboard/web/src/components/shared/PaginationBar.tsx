@@ -88,6 +88,37 @@ export function useSlicePagination<T>(
   };
 }
 
+/** The one sequence of page controls; `locale` falls back to the global one. */
+function PageControls({
+  position,
+  locale,
+  ...navigation
+}: Omit<CursorNavigation, 'page' | 'hasNext'> & { position: string; locale?: Locale }) {
+  return (
+    <>
+      <IconButton
+        icon={ChevronsLeft}
+        label={t('pagination.first', undefined, locale)}
+        disabled={!navigation.hasPrevious}
+        onClick={navigation.first}
+      />
+      <IconButton
+        icon={ChevronLeft}
+        label={t('pagination.prev', undefined, locale)}
+        disabled={!navigation.hasPrevious}
+        onClick={navigation.previous}
+      />
+      <span className="px-2 tabular-nums text-ink">{position}</span>
+      <IconButton
+        icon={ChevronRight}
+        label={t('pagination.next', undefined, locale)}
+        disabled={!navigation.canAdvance}
+        onClick={navigation.next}
+      />
+    </>
+  );
+}
+
 export function PaginationBar({
   total,
   page,
@@ -144,34 +175,17 @@ export function PaginationBar({
       </div>
 
       <div className="flex items-center gap-2">
-        <IconButton
-          icon={ChevronsLeft}
-          label={t('pagination.first')}
-          variant="ghost"
-          disabled={win.page <= 1}
-          onClick={() => onPageChange(1)}
-        />
-        <IconButton
-          icon={ChevronLeft}
-          label={t('pagination.prev')}
-          variant="ghost"
-          disabled={win.page <= 1}
-          onClick={() => onPageChange(Math.max(1, win.page - 1))}
-        />
-        <span className="px-2 tabular-nums text-ink">
-          {t('pagination.page_of', { page: win.page, pages: win.pages })}
-        </span>
-        <IconButton
-          icon={ChevronRight}
-          label={t('pagination.next')}
-          variant="ghost"
-          disabled={win.page >= win.pages}
-          onClick={() => onPageChange(Math.min(win.pages, win.page + 1))}
+        <PageControls
+          hasPrevious={win.page > 1}
+          canAdvance={win.page < win.pages}
+          first={() => onPageChange(1)}
+          previous={() => onPageChange(win.page - 1)}
+          next={() => onPageChange(win.page + 1)}
+          position={t('pagination.page_of', { page: win.page, pages: win.pages })}
         />
         <IconButton
           icon={ChevronsRight}
           label={t('pagination.last')}
-          variant="ghost"
           disabled={win.page >= win.pages}
           onClick={() => onPageChange(win.pages)}
         />
@@ -196,29 +210,10 @@ export function CursorPaginationBar({
       aria-label={ariaLabel}
       className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-4 py-3 text-sm text-ink3"
     >
-      <IconButton
-        icon={ChevronsLeft}
-        label={t('pagination.first', undefined, locale)}
-        variant="ghost"
-        disabled={!navigation.hasPrevious}
-        onClick={navigation.first}
-      />
-      <IconButton
-        icon={ChevronLeft}
-        label={t('pagination.prev', undefined, locale)}
-        variant="ghost"
-        disabled={!navigation.hasPrevious}
-        onClick={navigation.previous}
-      />
-      <span className="px-2 tabular-nums text-ink">
-        {t('pagination.page', { page: navigation.page }, locale)}
-      </span>
-      <IconButton
-        icon={ChevronRight}
-        label={t('pagination.next', undefined, locale)}
-        variant="ghost"
-        disabled={!navigation.canAdvance}
-        onClick={navigation.next}
+      <PageControls
+        {...navigation}
+        locale={locale}
+        position={t('pagination.page', { page: navigation.page }, locale)}
       />
     </nav>
   );
