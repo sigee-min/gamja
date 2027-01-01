@@ -1,4 +1,4 @@
-import { StaleNotice, TableStateRow } from '@/components/shared/state';
+import { resourceTableState, StaleNotice } from '@/components/shared/state';
 import { FolderTree, Layers, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/shared/StatusLabel';
 import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
@@ -36,11 +36,11 @@ export function ProjectionStatusCard({
   onUnmount,
   onMount,
 }: ProjectionStatusCardProps) {
-  const { data, error, updatedAt, refreshing, reload } = resource;
-  const projections = data ?? [];
   const endpoints = endpointHints.data;
-  const paged = useSlicePagination(projections, 5);
+  const paged = useSlicePagination(resource.data ?? [], 5);
   const subject = t('projections.title', undefined, locale);
+  const emptyMessage = t('projections.empty', undefined, locale);
+  const state = resourceTableState(resource, { colSpan: 6, subject, emptyMessage });
 
   return (
     <Card tabIndex={-1} className="overflow-hidden">
@@ -72,16 +72,7 @@ export function ProjectionStatusCard({
           className="m-3"
         />
       )}
-      {data !== undefined && error && (
-        <StaleNotice
-          error={error}
-          subject={subject}
-          updatedAt={updatedAt}
-          onRetry={() => void reload()}
-          retrying={refreshing}
-          className="m-3"
-        />
-      )}
+      {state.notice}
       <Table aria-label={subject}>
         <TableHeader>
           <TableRow>
@@ -94,16 +85,7 @@ export function ProjectionStatusCard({
           </TableRow>
         </TableHeader>
         <TableBody>
-          {paged.rows.length === 0 ? (
-            <TableStateRow
-              colSpan={6}
-              subject={subject}
-              loading={data === undefined && refreshing}
-              error={data === undefined ? error : null}
-              emptyMessage={t('projections.empty', undefined, locale)}
-              onRetry={() => void reload()}
-            />
-          ) : (
+          {paged.rows.length === 0 ? state.emptyRow : (
             paged.rows.map((p) => (
               <TableRow key={p.projection_id}>
                 <TableCell className="font-code text-sm font-semibold">

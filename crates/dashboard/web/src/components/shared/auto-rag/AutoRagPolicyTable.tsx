@@ -3,7 +3,7 @@ import { StatusLabel } from '@/components/shared/StatusLabel';
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { Name } from '@/components/shared/Name';
 import { PaginationBar, type SlicePagination } from '@/components/shared/PaginationBar';
-import { ageText, StaleNotice, TableStateRow } from '@/components/shared/state';
+import { ageText, resourceTableState } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import {
   Table,
@@ -38,21 +38,14 @@ export function AutoRagPolicyTable({
   onReplay,
   onDelete,
 }: AutoRagPolicyTableProps) {
-  const { data, error, updatedAt, refreshing, reload } = resource;
   const subject = t('autorag.title', undefined, locale);
+  const empty = resource.data?.length ? 'autorag.empty_mode' : 'autorag.empty';
+  const emptyMessage = t(empty, undefined, locale);
+  const state = resourceTableState(resource, { colSpan: 5, subject, emptyMessage });
 
   return (
     <>
-      {data !== undefined && error && (
-        <StaleNotice
-          error={error}
-          subject={subject}
-          updatedAt={updatedAt}
-          onRetry={() => void reload()}
-          retrying={refreshing}
-          className="m-3"
-        />
-      )}
+      {state.notice}
       <Table aria-label={subject}>
         <TableHeader>
           <TableRow>
@@ -66,16 +59,7 @@ export function AutoRagPolicyTable({
           </TableRow>
         </TableHeader>
         <TableBody>
-          {paged.rows.length === 0 ? (
-            <TableStateRow
-              colSpan={5}
-              subject={subject}
-              loading={data === undefined && refreshing}
-              error={data === undefined ? error : null}
-              emptyMessage={t('autorag.empty', undefined, locale)}
-              onRetry={() => void reload()}
-            />
-          ) : (
+          {paged.rows.length === 0 ? state.emptyRow : (
             paged.rows.map((item) => {
               const { policy, stats, dlq_entries } = item;
               const mode = getAutoRagPolicyMode(policy);

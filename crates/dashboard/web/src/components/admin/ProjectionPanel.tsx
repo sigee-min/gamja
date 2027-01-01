@@ -1,4 +1,4 @@
-import { StaleNotice, TableStateRow } from '@/components/shared/state';
+import { resourceTableState } from '@/components/shared/state';
 import * as React from 'react';
 import { formatProjectionSource, ProjectionCopyButton, ProjectionUnmountButton } from '@/components/shared/ProjectionControls';
 import { Name } from '@/components/shared/Name';
@@ -32,28 +32,36 @@ export interface ProjectionPanelProps {
 
 export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPanelProps) {
   const { loading: busy, run, done } = useNotifiedAction();
-  const { status, data, error, updatedAt, refreshing, reload } = useResource(
+  const resource = useResource(
     (options) => listAdminProjections(undefined, options),
     [],
     { pollKey: refreshSignal },
   );
-  const subject = t('adminDataView.projections.subject');
   const [kindFilter, setKindFilter] = React.useState<'all' | 's3_bucket' | 'oci_repository_tag'>(
     'all',
   );
 
   const filtered = React.useMemo(
-    () => data?.filter((p) => kindFilter === 'all' || p.source.kind === kindFilter) ?? [],
-    [data, kindFilter],
+    () => resource.data?.filter((p) => kindFilter === 'all' || p.source.kind === kindFilter) ?? [],
+    [resource.data, kindFilter],
   );
   const paged = useSlicePagination(filtered, 10);
+  const state = resourceTableState(resource, {
+    colSpan: 7,
+    subject: t('adminDataView.projections.subject'),
+    emptyMessage: t(
+      resource.data?.length
+        ? 'adminDataView.projections.empty_kind'
+        : 'adminDataView.projections.empty',
+    ),
+  });
 
   async function handleUnmount(id: string) {
     const operation = { action: t('confirm.projection_action'), target: id };
     await run(operation, async () => {
       await deleteAdminProjection(id, csrfToken);
       done(operation);
-      await reload();
+      await resource.reload();
     });
   }
 
@@ -78,16 +86,7 @@ export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPane
         </Select>
       </CardHeader>
 
-      {data !== undefined && error && (
-        <StaleNotice
-          error={error}
-          subject={subject}
-          updatedAt={updatedAt}
-          onRetry={() => void reload()}
-          retrying={refreshing}
-          className="m-3"
-        />
-      )}
+      {state.notice}
       <Table>
         <TableHeader>
           <TableRow>
@@ -101,20 +100,7 @@ export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPane
           </TableRow>
         </TableHeader>
         <TableBody>
-          {paged.rows.length === 0 ? (
-            <TableStateRow
-              colSpan={7}
-              subject={subject}
-              loading={data === undefined && refreshing}
-              error={data === undefined ? error : null}
-              emptyMessage={t(
-                data?.length
-                  ? 'adminDataView.projections.empty_kind'
-                  : 'adminDataView.projections.empty',
-              )}
-              onRetry={() => void reload()}
-            />
-          ) : (
+          {paged.rows.length === 0 ? state.emptyRow : (
             paged.rows.map((p) => (
               <TableRow key={p.projection_id}>
                 <TableCell>
@@ -150,7 +136,7 @@ export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPane
                 <TableCell className="text-right">
                   <ProjectionUnmountButton
                     projection={p}
-                    resource={{ status, refreshing }}
+                    resource={resource}
                     busy={busy}
                     aria-label={t('projections.unmount_label', { id: p.projection_id })}
                     onUnmount={(id) => void handleUnmount(id)}

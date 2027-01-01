@@ -73,6 +73,7 @@ export const ai = {
   'autorag.save_unverified': ['Save Without Collision Check', '충돌 확인 없이 저장'],
   'autorag.delete': ['Delete', '삭제'],
   'autorag.empty': ['No Auto-RAG indexing policies configured.', '구성된 Auto-RAG 색인 정책이 없습니다.'],
+  'autorag.empty_mode': ['No Auto-RAG policy matches this mode.', '이 모드에 해당하는 Auto-RAG 정책이 없습니다.'],
   'autorag.collision_title': ['Policy ID "{id}" already exists', '정책 ID "{id}"이(가) 이미 존재합니다'],
   'autorag.collision_body': ['Creating a new policy will not overwrite an existing configuration. Choose a different Policy ID or load the existing policy to update it intentionally.', '새 정책 생성에서는 기존 설정을 덮어쓸 수 없습니다. 다른 정책 ID를 선택하거나 기존 정책을 불러와 의도적으로 수정하세요.'],
   'autorag.use_suggested_id': ['Use {id}', '{id} 사용'],
