@@ -1,10 +1,10 @@
 //! AArch64 NEON `GF(2^8)` XOR and split-nibble multiply kernels.
 
 use std::arch::aarch64::{
-    vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+    uint8x16_t, vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
 };
 
-use super::scalar::{gf_mul_add_table_scalar, gf_mul_slice_table_scalar, xor_slices_scalar};
+use super::scalar::{gf_mul_store_scalar, xor_slices_scalar};
 
 /// 64-byte/iteration unrolled NEON XOR + 16-byte loop + scalar tail.
 #[target_feature(enable = "neon")]
@@ -61,73 +61,27 @@ pub(super) unsafe fn xor_slices(dst: &mut [u8], src: &[u8]) {
     }
 }
 
-/// 2x unrolled 32-byte/iteration NEON split-nibble `vqtbl1q_u8` multiply-accumulate
-/// + 16-byte step + scalar tail.
+/// Split-nibble `vqtbl1q_u8` product of 16 source bytes.
+#[inline]
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn gf_mul_add(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
-    debug_assert_eq!(dst.len(), src.len());
-    let len = dst.len();
-    let dst_ptr = dst.as_mut_ptr();
-    let src_ptr = src.as_ptr();
-    let mut offset = 0usize;
-
-    // SAFETY: `lo` and `hi` are 16-byte arrays, so 16-byte unaligned loads are in bounds.
-    let (tbl_lo, tbl_hi) = unsafe { (vld1q_u8(lo.as_ptr()), vld1q_u8(hi.as_ptr())) };
-    let mask = vdupq_n_u8(0x0F);
-
-    while offset + 32 <= len {
-        // SAFETY: `offset + 32 <= len` keeps all 16-byte loads in bounds of `dst` and `src`.
-        let (s0, s1, d0, d1) = unsafe {
-            (
-                vld1q_u8(src_ptr.add(offset)),
-                vld1q_u8(src_ptr.add(offset + 16)),
-                vld1q_u8(dst_ptr.add(offset)),
-                vld1q_u8(dst_ptr.add(offset + 16)),
-            )
-        };
-
-        let lo0 = vandq_u8(s0, mask);
-        let hi0 = vshrq_n_u8::<4>(s0);
-        let lo1 = vandq_u8(s1, mask);
-        let hi1 = vshrq_n_u8::<4>(s1);
-
-        let p0 = veorq_u8(vqtbl1q_u8(tbl_lo, lo0), vqtbl1q_u8(tbl_hi, hi0));
-        let p1 = veorq_u8(vqtbl1q_u8(tbl_lo, lo1), vqtbl1q_u8(tbl_hi, hi1));
-
-        let out0 = veorq_u8(d0, p0);
-        let out1 = veorq_u8(d1, p1);
-
-        // SAFETY: `offset + 32 <= len` keeps both 16-byte stores strictly in bounds of `dst`.
-        unsafe {
-            vst1q_u8(dst_ptr.add(offset), out0);
-            vst1q_u8(dst_ptr.add(offset + 16), out1);
-        }
-        offset += 32;
-    }
-
-    if offset + 16 <= len {
-        // SAFETY: `offset + 16 <= len` keeps the 16-byte loads in bounds of `dst` and `src`.
-        let (s0, d0) = unsafe { (vld1q_u8(src_ptr.add(offset)), vld1q_u8(dst_ptr.add(offset))) };
-        let lo0 = vandq_u8(s0, mask);
-        let hi0 = vshrq_n_u8::<4>(s0);
-        let p0 = veorq_u8(vqtbl1q_u8(tbl_lo, lo0), vqtbl1q_u8(tbl_hi, hi0));
-        let out0 = veorq_u8(d0, p0);
-        // SAFETY: `offset + 16 <= len` keeps the 16-byte store strictly in bounds of `dst`.
-        unsafe {
-            vst1q_u8(dst_ptr.add(offset), out0);
-        }
-        offset += 16;
-    }
-
-    if offset < len {
-        gf_mul_add_table_scalar(&mut dst[offset..], &src[offset..], lo, hi);
-    }
+fn product(s: uint8x16_t, tbl_lo: uint8x16_t, tbl_hi: uint8x16_t) -> uint8x16_t {
+    let lo = vandq_u8(s, vdupq_n_u8(0x0F));
+    let hi = vshrq_n_u8::<4>(s);
+    veorq_u8(vqtbl1q_u8(tbl_lo, lo), vqtbl1q_u8(tbl_hi, hi))
 }
 
-/// 2x unrolled 32-byte/iteration NEON split-nibble `vqtbl1q_u8` multiply
-/// + 16-byte step + scalar tail.
+/// 2x unrolled 32-byte/iteration NEON multiply + 16-byte step + scalar tail.
+/// `dst` is read only when `XOR_DST` is set.
+///
+/// # Safety
+/// The CPU must support NEON and `dst.len()` must equal `src.len()`.
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn gf_mul_slice(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
+pub(super) unsafe fn gf_mul_store<const XOR_DST: bool>(
+    dst: &mut [u8],
+    src: &[u8],
+    lo: &[u8; 16],
+    hi: &[u8; 16],
+) {
     debug_assert_eq!(dst.len(), src.len());
     let len = dst.len();
     let dst_ptr = dst.as_mut_ptr();
@@ -136,7 +90,6 @@ pub(super) unsafe fn gf_mul_slice(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi:
 
     // SAFETY: `lo` and `hi` are 16-byte arrays, so 16-byte unaligned loads are in bounds.
     let (tbl_lo, tbl_hi) = unsafe { (vld1q_u8(lo.as_ptr()), vld1q_u8(hi.as_ptr())) };
-    let mask = vdupq_n_u8(0x0F);
 
     while offset + 32 <= len {
         // SAFETY: `offset + 32 <= len` keeps both 16-byte loads in bounds of `src`.
@@ -146,19 +99,23 @@ pub(super) unsafe fn gf_mul_slice(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi:
                 vld1q_u8(src_ptr.add(offset + 16)),
             )
         };
-
-        let lo0 = vandq_u8(s0, mask);
-        let hi0 = vshrq_n_u8::<4>(s0);
-        let lo1 = vandq_u8(s1, mask);
-        let hi1 = vshrq_n_u8::<4>(s1);
-
-        let p0 = veorq_u8(vqtbl1q_u8(tbl_lo, lo0), vqtbl1q_u8(tbl_hi, hi0));
-        let p1 = veorq_u8(vqtbl1q_u8(tbl_lo, lo1), vqtbl1q_u8(tbl_hi, hi1));
-
+        let mut out0 = product(s0, tbl_lo, tbl_hi);
+        let mut out1 = product(s1, tbl_lo, tbl_hi);
+        if XOR_DST {
+            // SAFETY: `offset + 32 <= len` keeps both 16-byte loads in bounds of `dst`.
+            let (d0, d1) = unsafe {
+                (
+                    vld1q_u8(dst_ptr.add(offset)),
+                    vld1q_u8(dst_ptr.add(offset + 16)),
+                )
+            };
+            out0 = veorq_u8(d0, out0);
+            out1 = veorq_u8(d1, out1);
+        }
         // SAFETY: `offset + 32 <= len` keeps both 16-byte stores strictly in bounds of `dst`.
         unsafe {
-            vst1q_u8(dst_ptr.add(offset), p0);
-            vst1q_u8(dst_ptr.add(offset + 16), p1);
+            vst1q_u8(dst_ptr.add(offset), out0);
+            vst1q_u8(dst_ptr.add(offset + 16), out1);
         }
         offset += 32;
     }
@@ -166,17 +123,20 @@ pub(super) unsafe fn gf_mul_slice(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi:
     if offset + 16 <= len {
         // SAFETY: `offset + 16 <= len` keeps the 16-byte load in bounds of `src`.
         let s0 = unsafe { vld1q_u8(src_ptr.add(offset)) };
-        let lo0 = vandq_u8(s0, mask);
-        let hi0 = vshrq_n_u8::<4>(s0);
-        let p0 = veorq_u8(vqtbl1q_u8(tbl_lo, lo0), vqtbl1q_u8(tbl_hi, hi0));
+        let mut out0 = product(s0, tbl_lo, tbl_hi);
+        if XOR_DST {
+            // SAFETY: `offset + 16 <= len` keeps the 16-byte load in bounds of `dst`.
+            let d0 = unsafe { vld1q_u8(dst_ptr.add(offset)) };
+            out0 = veorq_u8(d0, out0);
+        }
         // SAFETY: `offset + 16 <= len` keeps the 16-byte store strictly in bounds of `dst`.
         unsafe {
-            vst1q_u8(dst_ptr.add(offset), p0);
+            vst1q_u8(dst_ptr.add(offset), out0);
         }
         offset += 16;
     }
 
     if offset < len {
-        gf_mul_slice_table_scalar(&mut dst[offset..], &src[offset..], lo, hi);
+        gf_mul_store_scalar::<XOR_DST>(&mut dst[offset..], &src[offset..], lo, hi);
     }
 }
