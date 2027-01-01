@@ -6,7 +6,7 @@ use contracts::ops::QuotaRule;
 use model::Result;
 pub use model::token_bucket::{AtomicTokenBucket, RateLimitDecision};
 use parking_lot::MutexGuard;
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
 
 /// Per-scope IOPS and bandwidth token buckets.
 ///
@@ -103,43 +103,6 @@ impl ScopeRateBuckets {
         }
         (iops_dec, bw_dec)
     }
-
-    /// Minimum available whole-byte budget (zero when exhausted, None when unrestricted).
-    pub(super) fn min_bandwidth_read_budget(
-        scopes: &[MutexGuard<'_, Self>],
-        now_ms: u64,
-    ) -> Option<u64> {
-        scopes
-            .iter()
-            .filter_map(|s| s.bw.as_ref())
-            .map(|bw| {
-                bw.refill_at(now_ms);
-                bw.available_tokens()
-            })
-            .min()
-    }
-
-    /// Consume only immediately available bandwidth, never overshooting into debt. Return
-    /// the refill delay for the next byte if none can be granted.
-    pub(super) fn grant_bandwidth(
-        scopes: &[MutexGuard<'_, Self>],
-        requested: u64,
-        now_ms: u64,
-    ) -> std::result::Result<u64, Duration> {
-        let grant = Self::min_bandwidth_read_budget(scopes, now_ms)
-            .unwrap_or(requested)
-            .min(requested);
-        if requested != 0 && grant == 0 {
-            let delay = retry_after(scopes.iter().filter_map(|s| s.bw.as_ref()), 1, now_ms);
-            return Err(Duration::from_millis(delay.max(1)));
-        }
-        for scope in scopes {
-            if let Some(bucket) = &scope.bw {
-                bucket.spend(grant);
-            }
-        }
-        Ok(grant)
-    }
 }
 
 fn decision<'a>(
@@ -187,27 +150,6 @@ impl QuotaEnforcer {
         }))
     }
 
-    /// Return the minimum immediately available byte budget, including zero when depleted,
-    /// or None if no matched scope enforces bandwidth.
-    pub fn bandwidth_read_budget(&self, scopes: &[QuotaScope], now_ms: u64) -> Option<u64> {
-        self.with_rate_scopes(scopes, |rates| {
-            ScopeRateBuckets::min_bandwidth_read_budget(rates, now_ms)
-        })
-    }
-
-    /// Atomically grant up to the requested bytes without accruing bandwidth debt. A depleted
-    /// scope returns the refill delay; callers can retain their input and retry after waiting.
-    pub fn grant_stream_bandwidth(
-        &self,
-        scopes: &[QuotaScope],
-        requested: u64,
-        now_ms: u64,
-    ) -> std::result::Result<u64, Duration> {
-        self.with_rate_scopes(scopes, |rates| {
-            ScopeRateBuckets::grant_bandwidth(rates, requested, now_ms)
-        })
-    }
-
     fn with_rate_scopes<T>(
         &self,
         scopes: &[QuotaScope],
@@ -223,5 +165,60 @@ impl QuotaEnforcer {
             .map(|e| e.rate.lock())
             .collect();
         f(&rates)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RateLimitDecision::*, *};
+
+    #[test]
+    fn rate_admission_is_all_or_nothing_over_scopes() {
+        let both = ["a", "b"].map(QuotaScope::tenant);
+        let twice = [both[0].clone(), both[0].clone()];
+        let (a, b) = (&both[..1], &both[1..]);
+        let rule = |iops, bytes| QuotaRule {
+            soft_bytes: None,
+            hard_bytes: None,
+            max_iops: Some(iops),
+            max_bandwidth_bps: Some(bytes),
+            warn_at_pct: 80,
+        };
+        let wait = |retry_after_ms| Throttled { retry_after_ms };
+        let cases = [
+            (
+                "a refusal by the second scope and a repeated scope cost the first nothing",
+                [rule(10, 1_000), rule(2, 100)],
+                vec![
+                    (b, 2, 100, 0, (Allow, Allow)),
+                    (&both[..], 1, 50, 0, (wait(500), wait(500))),
+                    (&twice[..], 5, 500, 0, (Allow, Allow)),
+                    (a, 5, 500, 0, (Allow, Allow)),
+                    (&both[..], 1, 100, 500, (Allow, wait(500))),
+                    (&both[..], 2, 100, 1_000, (Allow, Allow)),
+                    (&both[..], 10, 1_000, 1_000, (wait(1_000), wait(1_000))),
+                ],
+            ),
+            (
+                "an oversized charge needs the full burst and repays its debt",
+                [rule(10, 100), rule(10, 1_000)],
+                vec![
+                    (a, 1, 1, 0, (Allow, Allow)),
+                    (a, 1, 250, 0, (Allow, wait(10))),
+                    (a, 1, 250, 10, (Allow, Allow)),
+                    (&both[..], 1, 50, 2_009, (Allow, wait(1))),
+                    (&both[..], 1, 50, 2_010, (Allow, Allow)),
+                ],
+            ),
+        ];
+        for (name, [first, second], steps) in cases {
+            let quota = QuotaEnforcer::new();
+            let rules = [(both[0].clone(), first), (both[1].clone(), second)];
+            quota.sync_rules(&rules, 0).unwrap();
+            for (scopes, iops, bytes, now, answer) in steps {
+                let got = quota.check_rate_limits(scopes, iops, bytes, now).unwrap();
+                assert_eq!(got, answer, "{name}: {iops} ops, {bytes} bytes at {now}");
+            }
+        }
     }
 }
