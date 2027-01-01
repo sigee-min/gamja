@@ -1,4 +1,4 @@
-//! Single-record and batch swap-repack removal operations for [`PostingList`].
+//! Swap-repack removal for [`PostingList`].
 
 #![forbid(unsafe_code)]
 
@@ -17,18 +17,6 @@ struct PayloadStrides {
 }
 
 impl PostingList {
-    /// Removes the record matching `id`, swap-repacking compressed codes so `FastScanBlock32`
-    /// remains contiguous and valid. Returns `(record_version, pk_hash, raw_f32)` if found.
-    pub fn remove_record(&mut self, id: VectorRecordId) -> Option<(u64, u64, Vec<f32>)> {
-        self.remove_one(id, true)
-    }
-
-    /// Removes the record matching `id` without decoding or allocating its raw vector.
-    /// Returns `true` if a matching record was removed.
-    pub fn remove_record_discard(&mut self, id: VectorRecordId) -> bool {
-        self.remove_one(id, false).is_some()
-    }
-
     /// Removes all records matching any ID in `ids` in a single `O(D + L)` swap-repack pass
     /// without allocating temporary raw vectors. Returns the number of removed records and
     /// bumps `self.version` once when at least one record is removed.
@@ -36,29 +24,13 @@ impl PostingList {
         if ids.is_empty() || self.record_ids.is_empty() {
             return 0;
         }
-        if ids.len() == 1 {
-            return usize::from(self.remove_one(ids[0], false).is_some());
+        if let [id] = ids {
+            let slot = self.record_ids.iter().position(|rid| rid == id);
+            return slot.map_or(0, |slot| self.remove_slots(slot, None));
         }
 
         let targets: IntHashSet<VectorRecordId> = ids.iter().copied().collect();
         self.remove_slots(0, Some(&targets))
-    }
-
-    fn remove_one(
-        &mut self,
-        id: VectorRecordId,
-        extract_raw: bool,
-    ) -> Option<(u64, u64, Vec<f32>)> {
-        let slot = self.record_ids.iter().position(|&rid| rid == id)?;
-        let mut raw = Vec::new();
-        if extract_raw {
-            raw.resize(self.spec.dim, 0.0);
-            self.extract_raw_f32(slot, &mut raw).ok()?;
-        }
-        let rec_ver = self.slot_meta.record_versions[slot];
-        let pk_hash = self.slot_meta.pk_hashes[slot];
-        self.remove_slots(slot, None);
-        Some((rec_ver, pk_hash, raw))
     }
 
     /// Removes matching slots from `i` onward (`None` removes only slot `i`).

@@ -489,6 +489,26 @@ impl PostingStorage for OwnedPostingStorage {
     }
 }
 
+/// List `list_id` of the fixture holding exactly the rows at `offsets`, in that order.
+fn lire_list(
+    cfg: &SpfreshConfig,
+    list_id: u32,
+    rows: u32,
+    offsets: impl IntoIterator<Item = u32>,
+) -> Result<PostingList> {
+    let mut centroid = vec![0.; cfg.dim];
+    centroid[0] = list_id as f32;
+    let mut row = centroid.clone();
+    let mut list = PostingList::new(cfg, list_id, u64::from(list_id), centroid);
+    let mut scratch = PostingListAppendScratch::default();
+    for offset in offsets {
+        let id = u64::from(list_id * rows + offset);
+        (row[1], row[2]) = (offset as f32, (offset % 7) as f32);
+        list.append_vector_with_scratch(id, id + 1, id + 2, &row, &mut scratch)?;
+    }
+    Ok(list)
+}
+
 fn lire_finish_fixture(dim: usize, rows: u32) -> Result<(CentroidDirectory, OwnedPostingStorage)> {
     let cfg = SpfreshConfig::new(dim, DistanceMetric::L2, QuantizerKind::RaBitQ4);
     let mut dir = CentroidDirectory::new(cfg)?;
@@ -496,17 +516,8 @@ fn lire_finish_fixture(dim: usize, rows: u32) -> Result<(CentroidDirectory, Owne
     dir.next_list_id = 10;
 
     let mut lists = BTreeMap::new();
-    let mut scratch = PostingListAppendScratch::default();
     for list_id in [9, 5, 2] {
-        let mut centroid = vec![0.; dim];
-        centroid[0] = list_id as f32;
-        let mut list = PostingList::new(&dir.config, list_id, u64::from(list_id), centroid);
-        let mut row = list.centroid.clone();
-        for offset in 0..rows {
-            let id = u64::from(list_id * rows + offset);
-            row[1] = offset as f32;
-            list.append_vector_with_scratch(id, id + 1, id + 2, &row, &mut scratch)?;
-        }
+        let list = lire_list(&dir.config, list_id, rows, 0..rows)?;
         dir.entries.push(DirEntry {
             list_id,
             version: list.version,
@@ -520,6 +531,50 @@ fn lire_finish_fixture(dim: usize, rows: u32) -> Result<(CentroidDirectory, Owne
 
 #[test]
 fn lire_finish_moves_dirty_lists_without_allocating_duplicate_buffers() -> Result<()> {
+    // Deleted offsets, (slot, offset) moves and survivor count of a 34-row list.
+    // Offset 20 repeats the ID of offset 3; slots 32 and 33 open a second block.
+    type Case = (&'static [u64], &'static [(usize, u32)], usize);
+    const DELETES: [Case; 9] = [
+        (&[], &[], 34),
+        (&[99], &[], 34),
+        (&[98, 99], &[], 34),
+        (&[5], &[(5, 33)], 33),
+        (&[33], &[], 33),
+        (&[5, 5], &[(5, 33)], 33),
+        (&[3], &[(3, 33)], 33),
+        (&[3, 99], &[(3, 33), (20, 32)], 32),
+        (&[1, 30, 31, 32, 33], &[(1, 29)], 29),
+    ];
+    for (kind, version) in [
+        (QuantizerKind::RaBitQ4, 7),
+        (QuantizerKind::Int8Scalar, u64::MAX),
+    ] {
+        let cfg = SpfreshConfig::new(8, DistanceMetric::L2, kind);
+        let build = |offsets: Vec<u32>, version| -> Result<PostingList> {
+            let mut list = lire_list(&cfg, 2, 34, offsets)?;
+            for id in list.record_ids.iter_mut().filter(|id| **id == 68 + 20) {
+                *id = 68 + 3;
+            }
+            list.version = version;
+            Ok(list)
+        };
+        for (deleted, moves, len) in DELETES {
+            let mut survivors: Vec<_> = (0..34).collect();
+            for &(slot, offset) in moves {
+                survivors[slot] = offset;
+            }
+            survivors.truncate(len);
+            let expected = build(survivors, version.saturating_add(u64::from(len < 34)))?;
+            let mut actual = build((0..34).collect(), version)?;
+            let ids: Vec<_> = deleted.iter().map(|offset| 68 + offset).collect();
+            assert_eq!(actual.remove_records_batch(&ids), 34 - len, "{deleted:?}");
+            // The frame holds IDs, versions, hashes, codes, packed lanes and raw digests.
+            assert_eq!(actual.encode()?, expected.encode()?, "{kind:?} {deleted:?}");
+            assert_eq!(actual.raw_vecs, expected.raw_vecs);
+            assert_eq!(actual.rabitq1_codes, expected.rabitq1_codes);
+        }
+    }
+
     let (dir, mut storage) = lire_finish_fixture(768, 128)?;
     let delete_from = |list_id| VectorDelete {
         id: *storage.0[&list_id].record_ids.last().unwrap(),
@@ -537,8 +592,9 @@ fn lire_finish_moves_dirty_lists_without_allocating_duplicate_buffers() -> Resul
     let mut expected = Vec::new();
     for delete in [deletes[2], deletes[0]] {
         let before = &storage.0[&delete.list_id];
-        let mut after = before.clone();
-        assert!(after.remove_record_discard(delete.id));
+        // Deleting the tail leaves the other original rows in place.
+        let mut after = lire_list(&dir.config, delete.list_id, 128, 0..127)?;
+        after.version = before.version + 1;
         let entry = expected_dir
             .entries
             .iter_mut()
