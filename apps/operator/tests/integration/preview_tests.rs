@@ -65,7 +65,7 @@ use parking_lot::Mutex;
 use pki::PeerRole;
 use serde_json::{Value, json};
 use stack::{
-    deploy::{deploy_branch, destroy_branch},
+    deploy::deploy_branch,
     engine::{ApplyOptions, StackTarget},
     lower::lower,
     outputs::{Outputs, PREVIEW_WEB_IDENTITY_TOKEN_FILE},
@@ -1658,7 +1658,6 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
 
     let peer_spec = preview_spec(data_stack_spec_json(false), None);
     let mut spec = peer_spec.clone();
-    spec["stack"] = base_stack_spec_json(false);
     spec["stack"]["roleArn"] = json!(ORPHAN_ROLE);
     h.insert_preview(
         "preview-orphan",
@@ -1684,12 +1683,13 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
             holder: "other-cluster-holder".into(),
             ..Default::default()
         });
+    let foreign_manager = "operator:cluster-b/preview-foreign/pr-foreign";
     let foreign_branch = BranchName::parse("pr-foreign").expect("branch");
     deploy_branch(
         &deploy_client_a,
         &validated_stack,
         &foreign_branch,
-        "operator:cluster-b/preview-foreign/pr-foreign",
+        foreign_manager,
         &ResolverOptions::default(),
     )
     .await
@@ -1791,49 +1791,26 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
     assert!(!h.queue_exists("work--pr-orphan").await?);
     h.assert_branch_absent("pr-orphan")?;
 
-    // ALL THREE REFUSALS VERIFIED (free foreign/cli before extra scope-fencing redeploys):
-    let reg = StackRegistryClient::public(h.cli_client.clone(), vec![]);
-    let fm = "operator:cluster-b/preview-foreign/pr-foreign";
-    for (c, b, m) in [
-        (&deploy_client_a, &foreign_branch, fm),
-        (&cli_deploy_client, &cli_branch, "cli"),
-    ] {
-        let t = b.registry_target();
-        let (s, r, _) = reg
-            .get(&StackTarget::new(ACCOUNT, "shop", &t))
-            .await
-            .unwrap();
-        assert!(s.manager.as_deref() == Some(m) && !r.inventory().is_empty());
-        destroy_branch(c, ACCOUNT, "shop", b, m).await.unwrap();
-    }
-
     // Scope fencing (403 refusal, ABA rev fence, restart recovery) and cleanup_cursor bounds.
-    let (po, lim, mut seq) = ("preview-orphan", SweepLimits::default(), 0);
+    let (po, lim) = ("preview-orphan", SweepLimits::default());
     let g = Duration::from_secs;
-    let rm = |ns: &str, n: &str| h.cluster.lock().previews.remove(&(ns.into(), n.into()));
-    let mut rd = |c: &PreviewController, ns: &'static str, n: &'static str, sp: &Value| {
-        seq += 1;
-        let ck = (ns.into(), format!("{n}-gamja"));
-        h.cluster.lock().configmaps.remove(&ck);
-        h.insert_preview(ns, n, &format!("u-{seq}"), sp.clone(), None);
-        let (h, c) = (&h, c.clone());
-        async move {
-            c.reconcile(&h.ctx, ns, n).await.expect("rd");
-            h.cluster.lock().previews.remove(&(ns.into(), n.into()));
-        }
-    };
     let sc = |s| {
         PreviewController::new(CLUSTER_UID)
             .with_clock(clock.clone())
             .with_sweep_config(g(600), g(s))
             .with_sweep_limits(lim)
     };
-    // The first pr-orphan went through the sweep with its IAM resources; the redeploys only count.
-    let mut spec = peer_spec.clone();
-    spec["stack"]["roleArn"] = json!(ORPHAN_ROLE);
     let cw = sc(0);
-    rd(&cw, po, "pr-orphan", &spec).await;
-    rd(&cw, "preview-peer", "pr-peer", &peer_spec).await;
+    for (ns, n, sp) in [
+        (po, "pr-orphan", &spec),
+        ("preview-peer", "pr-peer", &peer_spec),
+    ] {
+        let ck = (ns.into(), format!("{n}-gamja"));
+        h.cluster.lock().configmaps.remove(&ck);
+        h.insert_preview(ns, n, "uid-3", sp.clone(), None);
+        h.settle(&cw, ns, n, "redeploy").await;
+        h.cluster.lock().previews.remove(&(ns.into(), n.into()));
+    }
     let mut ctx_f = h.ctx.clone();
     ctx_f.credentials = Arc::new(NamespaceCredentials::with_clock(
         h.ctx.client.clone(),
@@ -1869,16 +1846,20 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
     assert!(cw.sweep_once(&h.ctx).await == 0 && h.queue_exists("work--pr-orphan").await?);
     let rst = sc(0);
     assert_eq!(rst.sweep_once(&h.ctx).await, 0);
-    for (k, v) in [("pr-ka", &spec), ("pr-kb", &peer_spec)] {
-        h.insert_preview(po, k, k, v.clone(), None);
+    for (k, role) in [
+        ("pr-ka", ORPHAN_ROLE),
+        ("pr-kb", "arn:gamja:iam::acme:role/Unknown"),
+    ] {
+        spec["stack"]["roleArn"] = json!(role);
+        h.insert_preview(po, k, k, spec.clone(), None);
     }
     assert_eq!(rst.sweep_once(&h.ctx).await, 0);
-    rm(po, "pr-kb");
-    assert!(rst.sweep_once(&h.ctx).await == 1 && !h.queue_exists("work--pr-orphan").await?);
-    rm(po, "pr-ka");
+    // One scope is left: the last manager destroys with it, after its own full grace.
+    let kb = (po.into(), "pr-kb".into());
+    h.cluster.lock().previews.remove(&kb);
+    let mut s = rst;
     for (lb, n, failed_at) in [("inelig20", 20usize, 0), ("inelig2000", 2000usize, 1800)] {
-        let s = sc(3600);
-        rd(&s, po, "pr-orphan", &spec).await;
+        s = sc(3600);
         // The previous manager was absent for a full hour before this manager's first 404.
         h.list_fault.lock().0 = "previous";
         assert_eq!(s.sweep_once(&h.ctx).await, 0);
@@ -1898,16 +1879,22 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
         for _ in 0..(n / lim.max_lookups + 2) {
             assert_eq!(s.sweep_once(&h.ctx).await, 0);
         }
-        clock.advance_secs(1);
-        let (t0, mut t, mut d) = (std::time::Instant::now(), 0, 0);
-        while d == 0 && t < 200 {
-            t += 1;
-            d = s.sweep_once(&h.ctx).await;
-        }
-        let v = s.peak_cleanup_visits();
-        assert!(d == 1 && v <= lim.max_candidates && !h.queue_exists("work--pr-orphan").await?);
-        eprintln!("{lb}: turns={t} visits={v} ms={}", t0.elapsed().as_millis());
-        h.list_fault.lock().0 = "";
+    }
+    clock.advance_secs(1);
+    let (mut t, mut d) = (0, 0);
+    while d == 0 && t < 200 {
+        t += 1;
+        d = s.sweep_once(&h.ctx).await;
+    }
+    assert!(d == 1 && s.peak_cleanup_visits() <= lim.max_candidates);
+    assert!(!h.queue_exists("work--pr-orphan").await?);
+
+    // All three refusals, after every sweep of the case.
+    let reg = StackRegistryClient::public(h.cli_client.clone(), vec![]);
+    for (b, m) in [(&foreign_branch, foreign_manager), (&cli_branch, "cli")] {
+        let t = StackTarget::new(ACCOUNT, "shop", b.registry_target());
+        let (s, r, _) = reg.get(&t).await.unwrap();
+        assert!(s.manager.as_deref() == Some(m) && !r.inventory().is_empty());
     }
     assert_eq!(snapshot_main(&h).await?.0, main_digest_before);
 
@@ -2171,15 +2158,21 @@ async fn controllers_verify_live_convergence_before_publishing_readiness() -> Re
 
 #[tokio::test]
 async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() -> Result<()> {
-    let (h, clock, ts) = PreviewHarness::start_with_main(&["shop", "pv-o"]).await?;
+    let h = PreviewHarness::start(&["shop", "pv-o"]).await?;
+    let (clock, ts) = (ManualClock::arc(0), "1970-01-01T00:00:00Z");
     let pv = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
     let st = stack_controller();
+    let spec = |on| {
+        let mut spec = data_stack_spec_json(on);
+        spec["tables"] = json!({});
+        spec
+    };
     h.insert_preview(
         "pv-o",
         "pr-o",
         "p1",
-        preview_spec(data_stack_spec_json(true), Some("1h")),
-        Some(&ts),
+        preview_spec(spec(true), Some("1h")),
+        Some(ts),
     );
     let (sk, so) = (
         ("shop".into(), "s-o".into()),
@@ -2191,7 +2184,7 @@ async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() 
     );
     {
         let mut c = h.cluster.lock();
-        c.stacks.insert(sk.clone(), json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":"GamjaStack","metadata":{"uid":"s1","resourceVersion":"1","name":"s-o","namespace":"shop","generation":1},"spec":{"apiVersion":"stack.gamja.io/v1alpha1","name":"s-o","account":ACCOUNT,"roleArn":DEPLOY_ROLE,"queues":{"q":{"attributes":{"DelaySeconds":"1"}}}}}));
+        c.stacks.insert(sk.clone(), json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":"GamjaStack","metadata":{"uid":"s1","resourceVersion":"1","name":"s-o","namespace":"shop","generation":1},"spec":spec(false)}));
         c.secrets.insert(("pv-o".into(), "source".into()), json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"source","namespace":"pv-o"},"data":{"token":STANDARD.encode(SENTINEL_SECRET)}}));
     }
     let rec = |p| {
@@ -2208,9 +2201,11 @@ async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() 
         }
     };
     let mut g = 1u64;
+    // The stack is the base of the preview, so the preview goes first.
+    rec(false).await.unwrap();
     for (p, o, f, bad) in [
-        (false, &so, "GAMJA_STACK", json!("x")),
         (true, &po, "API_TOKEN", json!(STANDARD.encode("x"))),
+        (false, &so, "GAMJA_STACK", json!("x")),
     ] {
         let mut reset = |c: &mut MockCluster, on: bool| {
             let x = if p {
@@ -2222,20 +2217,12 @@ async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() 
             if p {
                 g += 1;
                 x["metadata"]["generation"] = json!(g);
-                x["spec"]["stack"] = data_stack_spec_json(on);
+                x["spec"]["stack"] = spec(on);
                 if on {
                     c.secrets.remove(o);
                 }
-            } else if on {
-                c.configmaps.remove(o);
-                x["metadata"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("deletionTimestamp");
-                x["metadata"]["uid"] = json!("s1");
-                x["status"] = json!({});
             } else {
-                x["metadata"]["deletionTimestamp"] = json!(ts);
+                x["metadata"]["deletionTimestamp"] = if on { Value::Null } else { json!(ts) };
             }
         };
         let rdy = |c: &MockCluster| {
@@ -2267,10 +2254,17 @@ async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() 
         assert!(!rdy(&h.cluster.lock()));
         assert_eq!(rec(p).await, Ok(()));
         assert!(rdy(&h.cluster.lock()));
-        for mode in ["rv", "replace", "404", "delay"] {
-            reset(&mut h.cluster.lock(), true);
-            rec(p).await.unwrap();
+        // The stack meets every fault in one deletion: a conflict or a delay leaves it alive.
+        let live = h.cluster.lock().configmaps[&so].clone();
+        let modes: &[_] = if p {
+            &["rv", "replace", "404", "delay"]
+        } else {
+            &["rv", "delay", "replace"]
+        };
+        for &mode in modes {
             if p {
+                reset(&mut h.cluster.lock(), true);
+                rec(p).await.unwrap();
                 let c = h.cluster.lock();
                 assert_eq!(
                     c.previews[&pk]["status"]["outputs"],
@@ -2311,11 +2305,15 @@ async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() 
                         (&mut c.configmaps, &mut c.cm_ctl)
                     };
                     assert_eq!(ct.deletes, before + 1);
-                    s.remove(o);
+                    if p {
+                        s.remove(o);
+                    } else {
+                        s.insert(o.clone(), live.clone());
+                    }
                 }
-                rec(p).await.unwrap();
-            }
-            if p {
+                if !p && mode != "replace" {
+                    continue;
+                }
                 rec(p).await.unwrap();
             }
             let c = h.cluster.lock();
@@ -2343,11 +2341,10 @@ async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() 
             );
             clock.advance_secs(3660);
             rec(p).await.unwrap();
-            rec(p).await.unwrap();
             let c = h.cluster.lock();
             let st = &c.previews[&pk]["status"];
             assert_eq!(st["expired"], true);
-            assert!(st.get("outputs").is_none());
+            assert!(st.get("outputs").is_none() && !c.secrets.contains_key(o));
             assert_eq!(st["unrelated"], "keep");
             assert!(st["deployment"].is_object());
         }
@@ -2362,30 +2359,20 @@ async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() 
             }
             .unwrap();
             x["metadata"]["uid"] = json!("u2");
+            x["status"] = json!({});
             if p {
                 x["spec"]["ttl"] = json!("24h");
-                x["spec"]["stack"] = data_stack_spec_json(false);
-                x["status"] = json!({});
-                x["metadata"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("deletionTimestamp");
+                x["spec"]["stack"] = spec(false);
             }
         }
         assert_eq!(rec(p).await, Err("ManagedElsewhere"));
         assert_eq!(h.cluster.lock().configmaps[o]["metadata"]["uid"], "old");
-        {
-            let mut c = h.cluster.lock();
-            let x = if p {
-                c.previews.get_mut(&pk)
-            } else {
-                c.stacks.get_mut(&sk)
-            }
-            .unwrap();
-            x["metadata"]["deletionTimestamp"] = json!(ts);
-        }
-        assert_eq!(rec(p).await, Ok(()));
-        assert_eq!(h.cluster.lock().configmaps[o]["metadata"]["uid"], "old");
+        h.cluster.lock().configmaps.remove(o);
+        rec(p).await.unwrap();
+        assert_eq!(
+            h.cluster.lock().configmaps[o]["metadata"]["ownerReferences"][0]["uid"],
+            "u2"
+        );
     }
     h.shutdown().await
 }
