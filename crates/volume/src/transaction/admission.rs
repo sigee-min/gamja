@@ -111,7 +111,7 @@ impl NodeJournalAdmission {
                     .capture(initial, expired)
                     .map(|capture| capture.for_waiter(class, waited, eligible, result.is_ok()));
             }
-            state.queue.finish(ticket, waited, result.is_ok());
+            state.queue.finish(ticket, result.is_ok());
             drop(signal);
             drop(waiter);
             if result.is_ok() {
@@ -242,20 +242,6 @@ impl Store {
         self.inner.journal.node_admission.get()
     }
 
-    /// Limit journal actors in a partitioned node without growing the two-slot envelope.
-    pub fn limit_journal_slots(&self, appends: usize) -> Result<()> {
-        if !(1..=SLOTS).contains(&appends) {
-            return Err(Error::InvalidArgument("invalid journal slot limits".into()));
-        }
-        let mut state = self.journal_state()?;
-        if state.journal_appends != 0 || state.journal_waiters != 0 || state.journal_slots.is_some()
-        {
-            return Err(Error::Conflict("journal slot limits already in use".into()));
-        }
-        state.journal_slots = Some(appends);
-        Ok(())
-    }
-
     pub(crate) fn admit_journal(&self) -> Result<Permit> {
         let mut local = self.journal_state()?;
         if local.journal_queue.is_some() {
@@ -267,10 +253,6 @@ impl Store {
             local.reserve_journal()?;
             return Ok(Permit::new(self.inner.clone(), Kind::Journal));
         };
-        // A stricter owner-local cap still rejects independently of the node queue.
-        if local.journal_slots.is_some_and(|slots| slots < SLOTS) {
-            local.check_journal_capacity()?;
-        }
         drop(local);
 
         let shared = node.admit(self, node.timeout)?;
@@ -282,11 +264,8 @@ impl Store {
 
     pub(crate) fn admit_certified_journal(&self) -> Result<Permit> {
         let end = Instant::now() + Duration::from_secs(2);
-        let node = self.node_journal_admission();
         let mut local = self.journal_state()?;
-        if let Some(node) = node
-            && local.journal_slots.unwrap_or(SLOTS) == SLOTS
-        {
+        if let Some(node) = self.node_journal_admission() {
             drop(local);
             let shared = node.admit(self, end.saturating_duration_since(Instant::now()))?;
             self.journal_state()?.reserve_journal()?;
@@ -294,7 +273,7 @@ impl Store {
             permit.shared = Some(shared);
             return Ok(permit);
         }
-        // Standalone stores and stricter partitions need a fair turn at their own cap.
+        // Standalone stores need a fair turn at their own cap.
         let mut waiter = None;
         if local.journal_queue.is_some() || local.check_journal_capacity().is_err() {
             let waiting = local.journal_waiters;
@@ -313,7 +292,6 @@ impl Store {
                 self.limits().max_write_waiters,
                 "journal append waiter limit reached",
             )?;
-            let start = Instant::now();
             let result = loop {
                 if let Err(e) = self.check_journal_state(&state) {
                     break Err(e);
@@ -341,7 +319,7 @@ impl Store {
                     .0;
             };
             let queue = state.journal_queue.as_mut().ok_or_else(lock_error)?;
-            queue.finish(ticket, start.elapsed(), result.is_ok());
+            queue.finish(ticket, result.is_ok());
             if queue.next().is_none() {
                 state.journal_queue = None;
             }
@@ -352,11 +330,7 @@ impl Store {
         local.reserve_journal()?;
         drop(local);
         drop(waiter);
-        let mut permit = Permit::new(self.inner.clone(), Kind::Journal);
-        if let Some(node) = node {
-            permit.shared = Some(node.admit(self, end.saturating_duration_since(Instant::now()))?);
-        }
-        Ok(permit)
+        Ok(Permit::new(self.inner.clone(), Kind::Journal))
     }
 
     fn check_journal_state(&self, state: &Admission) -> Result<()> {
@@ -402,8 +376,7 @@ impl Store {
 
 impl Admission {
     fn check_journal_capacity(&self) -> Result<()> {
-        let appends = self.journal_slots.unwrap_or(SLOTS);
-        if self.journal_appends >= appends {
+        if self.journal_appends >= SLOTS {
             return Err(Error::ResourceExhausted(
                 "shard append limit reached".into(),
             ));

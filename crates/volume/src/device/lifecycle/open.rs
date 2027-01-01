@@ -4,7 +4,6 @@ use super::{super::*, root::RootSelection};
 enum Repair {
     Apply,
     Refuse,
-    Inspect,
 }
 
 impl Repair {
@@ -14,7 +13,6 @@ impl Repair {
             Self::Refuse => Err(Error::Conflict(
                 "device group requires open-time recovery".into(),
             )),
-            Self::Inspect => Ok(()),
         }
     }
 }
@@ -40,22 +38,6 @@ impl Group {
             default_disk_id(path),
             uuid()?,
             initialize,
-        )
-    }
-
-    pub fn create_self_contained_image_with(
-        path: impl AsRef<Path>,
-        capacity: u64,
-        replica_id: [u8; 16],
-        disk_id: impl Into<String>,
-    ) -> Result<Self> {
-        Self::create_image_with_ids(
-            path.as_ref(),
-            capacity,
-            replica_id,
-            disk_id.into(),
-            uuid()?,
-            Ok,
         )
     }
 
@@ -92,26 +74,12 @@ impl Group {
             false,
         )
     }
-    pub fn format_self_contained_raw_with(
-        path: impl AsRef<Path>,
-        replica_id: [u8; 16],
-        disk_id: impl Into<String>,
-    ) -> Result<Self> {
-        Self::format_raw_inner(path.as_ref(), replica_id, disk_id.into(), false)
-    }
     /// Deployment initialization guard, checked while exclusive ownership is held.
     pub fn format_raw_if_blank(path: impl AsRef<Path>) -> Result<Self> {
         Self::format_self_contained_raw_if_blank(path)
     }
     pub fn format_self_contained_raw_if_blank(path: impl AsRef<Path>) -> Result<Self> {
         Self::format_raw_inner(path.as_ref(), uuid()?, default_disk_id(path.as_ref()), true)
-    }
-    pub fn format_self_contained_raw_if_blank_with(
-        path: impl AsRef<Path>,
-        replica_id: [u8; 16],
-        disk_id: impl Into<String>,
-    ) -> Result<Self> {
-        Self::format_raw_inner(path.as_ref(), replica_id, disk_id.into(), true)
     }
     fn format_raw_inner(
         path: &Path,
@@ -258,10 +226,6 @@ impl Group {
         Self::open_with_repair(paths, Repair::Refuse)
     }
 
-    pub(in crate::device) fn open_image_for_inspection(path: &Path) -> Result<Self> {
-        Self::open_with_repair(&[path.to_path_buf()], Repair::Inspect)
-    }
-
     /// Discover the recoverable membership from a control member before acquiring the group.
     /// A retired control uses the header recorded in its replacement proof.
     pub fn inspect_authoritative_root(path: &Path, header: &DeviceHeader) -> Result<Root> {
@@ -330,11 +294,8 @@ impl Group {
 
     fn open_with_repair(paths: &[PathBuf], repair: Repair) -> Result<Self> {
         direct_io::verify_io_backend()?;
-        let open = |path: &PathBuf| match repair {
-            Repair::Inspect => Physical::open_image_for_inspection(path),
-            Repair::Apply | Repair::Refuse => Physical::open(path),
-        };
-        Self::open_physicals(paths.iter().map(open).collect::<Result<_>>()?, repair)
+        let physicals = paths.iter().map(|path| Physical::open(path));
+        Self::open_physicals(physicals.collect::<Result<_>>()?, repair)
     }
 
     fn open_physicals(physicals: Vec<Physical>, repair: Repair) -> Result<Self> {
@@ -594,6 +555,7 @@ mod tests {
         group.mode.maintenance = true;
         let btree_base = group.block_container().btree_window().0;
         group.replace_device(0, &target, Some(capacity), |_, _| Ok(()))?;
+        let (replaced_root, header) = (group.committed.clone(), group.devices[0].header.clone());
         drop(group);
 
         let paths = std::slice::from_ref(&target);
@@ -614,16 +576,16 @@ mod tests {
         let matching = pending.encode()?;
         file.write_all_at(&matching, btree_base + TARGET_OFFSET)?;
         direct_io::sync_raw_file(&file)?;
+        assert_eq!(
+            Group::inspect_authoritative_root(&target, &header)?,
+            replaced_root
+        );
+        assert_eq!(read_page(TARGET_OFFSET)?, matching);
         assert!(matches!(
             Group::open_without_repair(paths),
             Err(Error::Conflict(_))
         ));
-        let inspected = Group::open_image_for_inspection(&target)?;
-        assert_eq!(
-            (inspected.io_events(), read_page(TARGET_OFFSET)?),
-            (0, matching)
-        );
-        drop(inspected);
+        assert_eq!(read_page(TARGET_OFFSET)?, matching);
         drop(Group::open(paths)?);
         assert_eq!(read_page(TARGET_OFFSET)?, activated.encode()?);
 
@@ -647,11 +609,7 @@ mod tests {
             let encoded = invalid.encode()?;
             file.write_all_at(&encoded, btree_base + TARGET_OFFSET)?;
             direct_io::sync_raw_file(&file)?;
-            for result in [
-                Group::open(paths),
-                Group::open_without_repair(paths),
-                Group::open_image_for_inspection(&target),
-            ] {
+            for result in [Group::open(paths), Group::open_without_repair(paths)] {
                 assert!(
                     matches!(result, Err(Error::Corruption(m)) if m == "replacement activation identity mismatch")
                 );
@@ -675,15 +633,18 @@ mod tests {
         let expected_page = read_page(damaged)?;
         file.write_all_at(&[0; 777], btree_base + damaged)?;
         direct_io::sync_raw_file(&file)?;
+        let torn_page = read_page(damaged)?;
 
         assert_eq!(
             Group::inspect_authoritative_root(&target, &header)?,
             expected_root
         );
+        assert_eq!(read_page(damaged)?, torn_page);
         assert!(matches!(
             Group::open_without_repair(paths),
             Err(Error::Conflict(_))
         ));
+        assert_eq!(read_page(damaged)?, torn_page);
         let repaired = Group::open(paths)?;
         assert_eq!((repaired.io_events(), repaired.root()), (2, Some(newest)));
         drop(repaired);
@@ -727,7 +688,6 @@ mod tests {
             let paths = std::slice::from_ref(&path);
             for result in [
                 Group::inspect_authoritative_root(&path, &header).map(drop),
-                Group::open_image_for_inspection(&path).map(drop),
                 Group::open_without_repair(paths).map(drop),
                 Group::open(paths).map(drop),
             ] {
@@ -735,6 +695,9 @@ mod tests {
                     matches!(result, Err(Error::Corruption(m)) if m == "conflicting commit witnesses")
                 );
             }
+            let mut kept = [0; PAGE_BYTES];
+            file.read_exact_at(&mut kept, btree_base + opposite)?;
+            assert_eq!(kept, witness);
             file.write_all_at(&saved, btree_base + opposite)?;
             direct_io::sync_raw_file(&file)?;
             drop(Group::open_without_repair(paths)?);
@@ -769,6 +732,7 @@ mod tests {
         let btree_base = group.block_container().btree_window().0;
         let root = group.append_page(&[7; PAGE_BYTES])?;
         group.commit_app_data(Some(root))?;
+        let (committed, header) = (group.committed.clone(), group.devices[0].header.clone());
         drop(group);
         let paths = std::slice::from_ref(&path);
         let file = std::fs::OpenOptions::new()
@@ -781,13 +745,16 @@ mod tests {
         for offset in [first, second, format::ACTIVATION_OFFSET] {
             file.write_all_at(&zero, btree_base + offset)?;
             direct_io::sync_raw_file(&file)?;
+            assert_eq!(
+                Group::inspect_authoritative_root(&path, &header)?,
+                committed
+            );
+            file.read_exact_at(&mut page, btree_base + offset)?;
+            assert_eq!(page, zero);
             assert!(matches!(
                 Group::open_without_repair(paths),
                 Err(Error::Conflict(_))
             ));
-            let inspected = Group::open_image_for_inspection(&path)?;
-            assert_eq!((inspected.root(), inspected.io_events()), (Some(root), 0));
-            drop(inspected);
             file.read_exact_at(&mut page, btree_base + offset)?;
             assert_eq!(page, zero);
             let repaired = Group::open(paths)?;

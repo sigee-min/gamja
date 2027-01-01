@@ -216,10 +216,6 @@ impl BlockContainer {
         &self.superblock
     }
 
-    pub(crate) fn raw_file(&self) -> &IoFile {
-        &self.file
-    }
-
     pub fn layout(&self) -> &BlockLayout {
         &self.layout
     }

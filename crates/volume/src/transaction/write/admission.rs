@@ -120,15 +120,10 @@ impl Store {
             || admission.overlay_writers != 0
             || admission.exclusive_cow_writer
             || admission.waiters != 0;
-        let class = model::io::current();
-        if blocked {
-            admission.queue.deny(class);
-        } else {
-            admission.queue.start(class);
-        }
         if blocked {
             return Err(Self::raw_writer_contention(Self::RAW_WRITER_BUSY));
         }
+        admission.queue.start(model::io::current());
         admission.writers = 1;
         admission.exclusive_cow_writer = true;
         Ok(Permit::new_cow_writer(self.inner.clone()))
@@ -293,15 +288,11 @@ impl Store {
             && admission.overlay_writers == 0
             && !admission.exclusive_cow_writer
             && waiting == 0;
-        let fenced_before_admission = self.is_fenced();
-        let draining = admission.is_closed();
-        if fenced_before_admission || draining {
-            admission.queue.deny(class);
-            return Err(if fenced_before_admission {
-                fenced()
-            } else {
-                Error::ResourceExhausted("raw store is draining".into())
-            });
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        if admission.is_closed() {
+            return Err(Error::ResourceExhausted("raw store is draining".into()));
         }
         if immediately {
             admission.queue.start(class);
@@ -312,7 +303,6 @@ impl Store {
                 admission
                     .queue
                     .push(class, waiting, limit, Store::RAW_WRITER_WAITER_LIMIT)?;
-            let began = Instant::now();
             admission.waiters += 1;
             admission.cow_waiters += 1;
             let result = loop {
@@ -345,9 +335,7 @@ impl Store {
             };
             admission.waiters -= 1;
             admission.cow_waiters -= 1;
-            admission
-                .queue
-                .finish(ticket, began.elapsed(), result.is_ok());
+            admission.queue.finish(ticket, result.is_ok());
             if let Err(error) = result {
                 self.inner.changed.notify_all();
                 return Err(error);

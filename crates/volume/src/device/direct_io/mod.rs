@@ -61,9 +61,9 @@ impl DirectOpenFlags {
         }
     }
 
-    pub(crate) const fn open_existing(writable: bool, block_excl: bool) -> Self {
+    pub(crate) const fn open_existing(block_excl: bool) -> Self {
         Self {
-            writable,
+            writable: true,
             create_new: false,
             block_excl,
         }

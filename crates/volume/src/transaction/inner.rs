@@ -181,7 +181,6 @@ pub(crate) struct Admission {
     pub overlay_waiters: usize,
     pub journal_appends: usize,
     pub(super) journal_queue: Option<Box<queue::CommitQueue>>,
-    pub(super) journal_slots: Option<usize>,
     read_views: Arc<ReadViewRegistry>,
     pub waiters: usize,
     pub(super) queue: Box<queue::CommitQueue>,
@@ -201,7 +200,6 @@ impl Admission {
             cow_waiters: 0,
             overlay_waiters: 0,
             journal_appends: 0,
-            journal_slots: None,
             journal_queue: None,
             read_views,
             waiters: 0,
@@ -424,8 +422,7 @@ impl Drop for AdmissionLease {
                     || admission.overlay_waiters != 0))
             || (matches!(self.kind, Kind::Journal)
                 && admission.journal_waiters != 0
-                && (admission.journal_queue.is_some()
-                    || self.inner.journal.node_admission.get().is_none()))
+                && self.inner.journal.node_admission.get().is_none())
         {
             self.inner.changed.notify_all();
         }

@@ -173,14 +173,6 @@ impl Physical {
         Ok(image)
     }
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with_access(path, true)
-    }
-
-    pub(super) fn open_image_for_inspection(path: &Path) -> Result<Self> {
-        Self::open_with_access(path, false)
-    }
-
-    fn open_with_access(path: &Path, writable: bool) -> Result<Self> {
         direct_io::verify_io_backend()?;
         let metadata = fs::metadata(path)?;
         if !metadata.is_file() && !is_block(&metadata) {
@@ -188,15 +180,10 @@ impl Physical {
                 "only regular images and Linux block devices are supported".into(),
             ));
         }
-        if !writable && !metadata.is_file() {
-            return Err(Error::InvalidArgument(
-                "image inspection requires a regular file".into(),
-            ));
-        }
         let block_excl = is_block(&metadata);
         let mut file = IoFile::new(direct_io::open_device_file(
             path,
-            direct_io::DirectOpenFlags::open_existing(writable, block_excl),
+            direct_io::DirectOpenFlags::open_existing(block_excl),
         )?);
         lock(&mut file)?;
         let (image, capacity, logical_sector, physical_sector) = geometry(&file)?;
