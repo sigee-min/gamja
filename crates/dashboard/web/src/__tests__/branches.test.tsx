@@ -1,11 +1,14 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BranchPanel } from '@/components/admin/BranchPanel';
+import { BranchDiffDialog } from '@/components/admin/branches/BranchDiffDialog';
+import { BranchMergeDialog } from '@/components/admin/branches/BranchMergeDialog';
 import { parseAsOfMs } from '@/lib/asOf';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
+import { setLocale } from '@/lib/i18n';
 import type { BranchRef, MergeReport } from '@/lib/types';
 import { DataView } from '@/views/admin/DataView';
 import { FULL_CLUSTER_SNAPSHOT, LIVE_SYNC } from './fixtures';
@@ -377,6 +380,58 @@ describe('Admin branch diff outcomes', () => {
   });
 });
 
+describe('Branch comparison table', () => {
+  const HASH = 'a1b2c3d4'.repeat(8);
+  const ENTRIES = (
+    [
+      [{ service: 's3', bucket: 'docs', key: 'a', version_id: 'v7' }, 'modified', HASH, 'm1', 'b1'],
+      [{ service: 'table', table: 'rag', pk: { id: { S: '1' } } }, 'deleted', null, 'same', 'same'],
+      [{ service: 'rdb', table: 'users', pk: { id: '2' } }, 'added', 'new', undefined, null],
+    ] as const
+  ).map(([key, change, branch_etag, main_etag, base_etag]) => {
+    return { service: key.service, key, change, branch_etag, main_etag, base_etag };
+  });
+  const KEYS = ['docs/a@v7', 'rag:{"id":{"S":"1"}}', 'users:{"id":"2"}'];
+  const VERSIONS = [
+    [HASH, 'm1', 'b1'],
+    ['-', 'same', 'same'],
+    ['new', '-', '-'],
+  ];
+  const EN = ['Key', 'Change', 'In the branch', 'In exp/b'];
+  const KO = ['키', '변경', '브랜치의 버전', 'exp/b의 버전'];
+  afterEach(() => setLocale('en'));
+
+  it.each([
+    ['diff', 'en', EN, ['ChangedAlso changed in exp/b', 'Deleted', 'Added']],
+    ['diff', 'ko', KO, ['변경exp/b에서도 변경됨', '삭제', '추가']],
+    ['conflicts', 'en', [...EN, 'Before the branch'], ['Changed', 'Deleted', 'Added']],
+    ['conflicts', 'ko', [...KO, '브랜치 이전 버전'], ['변경', '삭제', '추가']],
+  ] as const)('shows the same entries as %s in %s', (mode, locale, headings, changes) => {
+    setLocale(locale);
+    const shared = { source: SAMPLE_BRANCH, onClose: vi.fn() };
+    const diff = { target: 'exp/b', branches: [], loading: false, onTargetChange: vi.fn() };
+    const merge = { strategy: 'fail_on_conflict', busy: false, onStrategyChange: vi.fn() } as const;
+    const report = { ...CONFLICT_REPORT, target_branch: 'exp/b', conflicts: ENTRIES };
+    wrap(
+      mode === 'diff' ? (
+        <BranchDiffDialog {...shared} {...diff} entries={{ ok: true, value: ENTRIES }} />
+      ) : (
+        <BranchMergeDialog {...shared} {...merge} conflictReport={report} onSubmit={vi.fn()} />
+      ),
+    );
+    const [head, ...rows] = within(screen.getByRole('table')).getAllByRole('row');
+    expect([...head.children].map((cell) => cell.textContent)).toEqual(headings);
+    rows.forEach((row, i) => {
+      const versions = VERSIONS[i].slice(0, headings.length - 2);
+      const cells = [...row.children];
+      expect(cells.map((c) => c.textContent)).toEqual([KEYS[i], changes[i], ...versions]);
+      const titles = cells.slice(2).map((c) => c.firstElementChild?.getAttribute('title') ?? '-');
+      expect(titles).toEqual(versions);
+    });
+    expect(rows).toHaveLength(ENTRIES.length);
+  });
+});
+
 describe('Admin branch merge outcomes', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -408,24 +463,7 @@ describe('Admin branch merge outcomes', () => {
     await user.click(submit);
 
     expect(await screen.findByRole('group', { name: 'Merge: failed' })).toHaveTextContent('exp/rag-v2 → main');
-    const region = within(dialog).getByRole('region', { name: 'Conflicts (2)' });
-    const conflicts = within(region).getByRole('table');
-    const modified = within(conflicts).getByRole('row', { name: /doc#1/ });
-    expect(within(modified).getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
-      'docs_rag:{"id":{"S":"doc#1"}}',
-      'Changed',
-      'etag-branch-1',
-      'etag-main-1',
-      'etag-base-1',
-    ]);
-    const deleted = within(conflicts).getByRole('row', { name: /doc#2/ });
-    expect(within(deleted).getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
-      'docs_rag:{"id":{"S":"doc#2"}}',
-      'Deleted',
-      '-',
-      'etag-main-2',
-      'etag-base-2',
-    ]);
+    expect(within(dialog).getByRole('region', { name: 'Conflicts (2)' })).toHaveAttribute('tabindex', '0');
     expect(screen.queryByRole('group', { name: 'Merge: done' })).not.toBeInTheDocument();
     expect(api.listAdminBranches).toHaveBeenCalledTimes(1);
     expect(api.mergeAdminBranch).toHaveBeenNthCalledWith(
