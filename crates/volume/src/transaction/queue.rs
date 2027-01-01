@@ -22,11 +22,8 @@ pub struct CommitClassStats {
 
 /// Snapshot of admission queue statistics.
 ///
-/// Cumulative counters cover the lifetime of the queue owner. The owner is a
-/// single [`Store`] for [`Store::commit_queue_stats`] or the shared
-/// [`NodeJournalAdmission`](super::NodeJournalAdmission) coordinator for
-/// [`Store::journal_queue_stats`]. Classes are ordered Block, S3, Nfs,
-/// Background, Control, Other.
+/// Cumulative counters cover the lifetime of the [`Store`] that owns the queue.
+/// Classes are ordered Block, S3, Nfs, Background, Control, Other.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CommitQueueStats {
     pub enabled: bool,

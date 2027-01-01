@@ -165,22 +165,6 @@ impl Cache {
         self.read_with(reader, budget, address, MemoizedPage::verified_arc)
     }
 
-    pub(super) fn peek_verified(&self, address: Address) -> Option<VerifiedPage> {
-        if self.shards.is_empty() {
-            return None;
-        }
-        let hash = address_hash(address);
-        let shard = &self.shards[(hash as usize) & self.shard_mask];
-        let entry = {
-            let guard = shard.lock.try_read()?;
-            guard.get(address, hash)?
-        };
-        let verified = MemoizedPage::verified_arc(&entry.page).ok()?;
-        entry.record_hit();
-        shard.counters.hits.fetch_add(1, Ordering::Relaxed);
-        Some(verified)
-    }
-
     fn read_with<T>(
         &self,
         reader: &SnapshotReader,
