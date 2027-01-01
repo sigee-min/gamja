@@ -10,7 +10,7 @@ use model::OrderedMutexGuard;
 
 use super::{
     DEFAULT_KV_COMMIT_TIMEOUT, DeltaOverlayState, KvCommitFailure, KvGuard, KvOp, group_commit,
-    guard::validate_and_measure_ops, soft_flush_watermark_bytes, state::FlushingEpoch,
+    soft_flush_watermark_bytes, state::FlushingEpoch,
 };
 use crate::{
     Error, Limits, Result,
@@ -278,40 +278,6 @@ impl Store {
                 })?;
             admission = waited.0;
         }
-    }
-
-    /// Commits pure KV mutations under a caller-held [`OverlayWriteGuard`] without re-waiting
-    /// on queued CoW writers.
-    pub fn commit_kv_ops_with_guard(
-        &self,
-        guard: &OverlayWriteGuard<'_>,
-        ops: &[KvOp<'_>],
-        timeout: Duration,
-    ) -> Result<()> {
-        if !guard.active || !std::ptr::eq(guard.store.inner.as_ref(), self.inner.as_ref()) {
-            return Err(Error::InvalidArgument(
-                "overlay write guard belongs to another owner or is inactive".into(),
-            ));
-        }
-        if self.is_fenced() {
-            return Err(fenced());
-        }
-        if ops.is_empty() {
-            return Ok(());
-        }
-        let (added_bytes, wal_bytes) =
-            validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
-        let Some(wal_bytes) = wal_bytes else {
-            return Err(Error::InvalidArgument(
-                "oversized WAL batch requires OverlayWriteGuard::commit_kv_ops".into(),
-            ));
-        };
-        self.inner
-            .delta_overlay
-            .group_committer
-            .submit(self, ops, added_bytes, wal_bytes, deadline_after(timeout)?)
-            .map(drop)
-            .map_err(KvCommitFailure::into_error)
     }
 
     pub(super) fn publish_overlay_state(&self, state: &DeltaOverlayState) {
