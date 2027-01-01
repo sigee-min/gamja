@@ -25,7 +25,6 @@ pub(super) struct Control {
     pub(super) epoch: u32,
     pub(super) sequence: u64,
     pub(super) owner: [u8; 16],
-    pub(super) frozen: Option<[u8; 16]>,
     pub(super) identities: BTreeSet<[u8; 32]>,
 }
 
@@ -41,8 +40,8 @@ impl Control {
         out.u32(self.epoch);
         out.u64(self.sequence);
         out.fixed(&self.owner);
-        out.bool(self.frozen.is_some());
-        out.fixed(&self.frozen.unwrap_or([0; 16]));
+        out.bool(false);
+        out.fixed(&[0; 16]);
         let identity_count =
             u32::try_from(self.identities.len()).map_err(|_| NfsError(RESOURCE))?;
         out.u32(identity_count);
@@ -74,11 +73,10 @@ impl Control {
         let sequence = input.u64()?;
         let owner = input.array()?;
         let present = input.bool()?;
-        let token = input.array()?;
+        let token: [u8; 16] = input.array()?;
         if !present && token != [0; 16] {
             return Err(NfsError(SERVERFAULT));
         }
-        let frozen = if present { Some(token) } else { None };
         let count = input.u32()? as usize;
         if count > 2048 || count.checked_mul(32).is_none_or(|n| n > input.remaining()) {
             return Err(NfsError(SERVERFAULT));
@@ -96,7 +94,6 @@ impl Control {
             epoch,
             sequence,
             owner,
-            frozen,
             identities,
         })
     }

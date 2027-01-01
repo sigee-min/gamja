@@ -103,7 +103,7 @@ async fn empty_store_bootstrap_enables_bound_iam_and_a_missing_guard_table_denie
         node_id: Some("gw-nfs".into()),
         ..Default::default()
     });
-    tokio::task::block_in_place(|| NfsGatewayNode::start(nfs, None)?.shutdown())?;
+    tokio::task::block_in_place(|| NfsGatewayNode::start(nfs)?.shutdown())?;
 
     // Creating a root static key does not create shield_quarantine.
     let creds = mint_akia_creds_root(&authority, "stack-bootstrap-key", ROOT_ALL_POLICY).await;

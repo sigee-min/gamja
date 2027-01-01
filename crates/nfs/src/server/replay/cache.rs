@@ -54,11 +54,6 @@ impl Cache {
         })
     }
 
-    pub fn snapshot<T>(&self, read: impl FnOnce(&ReplayLog) -> io::Result<T>) -> io::Result<T> {
-        let current = self.completed()?;
-        read(&current)
-    }
-
     fn completed(&self) -> io::Result<MutexGuard<'_, ReplayLog>> {
         let completed = self.completed.lock().map_err(|_| unavailable())?;
         if self.execution.is_poisoned() {

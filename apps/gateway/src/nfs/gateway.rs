@@ -48,14 +48,13 @@ pub struct NfsGatewayNode {
 impl NfsGatewayNode {
     /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire `RemoteExports` + `PlatformTableClient`,
     /// enforce explicit `allowed_peers` IP/CIDR allowlist, and start `:2049` + optional `:9090`.
-    pub fn start(config: NfsGatewayConfig, handoff: Option<nfs::HandoffToken>) -> Result<Self> {
-        Self::start_with_projections(config, handoff, None)
+    pub fn start(config: NfsGatewayConfig) -> Result<Self> {
+        Self::start_with_projections(config, None)
     }
 
     /// Start `gamja-gw-nfs` with optional zero-copy [`ProjectionMountContext`] exports under `/proj/<id>`.
     pub fn start_with_projections(
         config: NfsGatewayConfig,
-        handoff: Option<nfs::HandoffToken>,
         projections: Option<ProjectionMountContext>,
     ) -> Result<Self> {
         config.validate()?;
@@ -143,12 +142,7 @@ impl NfsGatewayNode {
             );
         }
 
-        let bound = if let Some(token) = handoff {
-            nfs::Server::bind_handoff(config.base.bind, exports, nfs_cfg, token)?
-        } else {
-            nfs::Server::bind(config.base.bind, exports, nfs_cfg)?
-        };
-        let server = bound.start()?;
+        let server = nfs::Server::bind(config.base.bind, exports, nfs_cfg)?.start()?;
         let nfs_addr = server.local_addr();
 
         let ready = Arc::new(AtomicBool::new(true));
@@ -211,20 +205,13 @@ impl NfsGatewayNode {
         )
     }
 
-    /// Graceful drain without handoff freeze.
+    /// Graceful drain.
     pub fn shutdown(mut self) -> Result<()> {
-        self.shutdown_inner(false).map(|_| ())
+        self.shutdown_inner()
     }
 
-    /// Planned freeze + graceful drain returning an NFSv4.0 `HandoffToken` for zero-downtime replacement.
-    pub fn freeze_and_shutdown(mut self) -> Result<nfs::HandoffToken> {
-        self.shutdown_inner(true)?
-            .ok_or_else(|| Error::Conflict("NFS server was already shut down".into()))
-    }
-
-    fn shutdown_inner(&mut self, freeze: bool) -> Result<Option<nfs::HandoffToken>> {
+    fn shutdown_inner(&mut self) -> Result<()> {
         let mut failure = None;
-        let mut token = None;
         self.ready.store(false, Ordering::Release);
         if let Some(metrics) = &self.metrics {
             metrics.set_ready(false);
@@ -233,18 +220,12 @@ impl NfsGatewayNode {
             capture_error(&mut failure, worker.shutdown(self.drain_timeout));
         }
         if let Some(server) = self.server.take() {
-            if freeze {
-                match server.freeze(self.drain_timeout) {
-                    Ok(tok) => token = Some(tok),
-                    Err(err) => capture_error(&mut failure, Err(Error::Io(err))),
-                }
-            }
             capture_error(&mut failure, server.shutdown().map_err(Error::Io));
         }
         shutdown_all(self.bootstrap.take(), self.metrics.take(), &mut failure);
         match failure {
             Some(err) => Err(err),
-            None => Ok(token),
+            None => Ok(()),
         }
     }
 }
@@ -256,7 +237,7 @@ impl Drop for NfsGatewayNode {
             || self.metrics.is_some()
             || self.bootstrap.is_some()
         {
-            let _ = self.shutdown_inner(false);
+            let _ = self.shutdown_inner();
         }
     }
 }

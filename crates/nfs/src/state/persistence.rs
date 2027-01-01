@@ -1,4 +1,4 @@
-//! Protocol control, per-client recovery, lease, and handoff records stored in `_gamja.nfs.leases`.
+//! Protocol control, per-client recovery, and lease records stored in `_gamja.nfs.leases`.
 use super::control::Control;
 use crate::wire::*;
 use bytes::Bytes;
@@ -13,9 +13,7 @@ use model::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ATOMIC_STATE_BYTES: usize = 60 * 1024;
-const HANDOFF_TTL_SECS: u64 = 86_400;
 const META_EPOCH_KEY: &str = "meta/epoch";
 const CLIENT_KEY_PREFIX: &str = "client/";
 const MAX_RECOVERY_CLIENTS: usize = 2048;
@@ -161,20 +159,6 @@ impl Persistence {
         .map_err(|e| error(op, e))
     }
 
-    fn delete_row(&self, partition_key: &str, record_key: &str) -> Result<()> {
-        let tid = self.table_id()?;
-        self.tables
-            .tables()
-            .delete_item(&DeleteItemReq {
-                table_id: tid,
-                key: Self::key(partition_key, record_key),
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .map_err(|e| error("delete lease row", e))?;
-        Ok(())
-    }
-
     fn delete_row_if_incarnation(
         &self,
         partition_key: &str,
@@ -278,13 +262,7 @@ impl Persistence {
 
     /// Load the export epoch metadata (`meta/epoch`) and all per-client recovery rows (`client/*`),
     /// enforcing strict [`Magic::NfsStatePersistence`] framing with zero unframed fallback.
-    pub fn load_control(&self) -> Result<Option<Bytes>> {
-        Ok(self.load_control_with_incarnations()?.map(|(b, _)| b))
-    }
-
-    pub(crate) fn load_control_with_incarnations(
-        &self,
-    ) -> Result<Option<(Bytes, ClientIncarnations)>> {
+    pub(crate) fn load_control(&self) -> Result<Option<(Bytes, ClientIncarnations)>> {
         let Some((mut control, _)) = self.load_meta_row()? else {
             return Ok(None);
         };
@@ -410,95 +388,6 @@ impl Persistence {
         }
         Ok(())
     }
-
-    pub fn save_handoff(&self, id: [u8; 16], bytes: &[u8]) -> Result<()> {
-        if bytes.len() > MAX_STATE_BYTES {
-            return Err(NfsError(RESOURCE));
-        }
-        if let Some(existing) = self.load_handoff(id)? {
-            if existing.as_ref() != bytes {
-                return Err(NfsError(SERVERFAULT));
-            }
-            return Ok(());
-        }
-        let id_hex = model::hex::encode(&id);
-        let ttl = model::time::now_secs().saturating_add(HANDOFF_TTL_SECS);
-        if bytes.len() <= MAX_ATOMIC_STATE_BYTES {
-            self.put_row(
-                &self.export_hex,
-                &format!("handoff/{id_hex}"),
-                bytes,
-                Some(ttl),
-                None,
-                "write lease row",
-            )?;
-            return Ok(());
-        }
-        for (idx, chunk) in bytes.chunks(MAX_ATOMIC_STATE_BYTES).enumerate() {
-            self.put_row(
-                &self.export_hex,
-                &format!("handoff/{id_hex}/part/{idx:06}"),
-                chunk,
-                Some(ttl),
-                None,
-                "write lease row",
-            )?;
-        }
-        let digest = *blake3::hash(bytes).as_bytes();
-        let manifest = pointer_bytes(bytes.len(), &digest)?;
-        self.put_row(
-            &self.export_hex,
-            &format!("handoff/{id_hex}"),
-            &manifest,
-            Some(ttl),
-            None,
-            "write lease row",
-        )?;
-        Ok(())
-    }
-
-    pub fn load_handoff(&self, id: [u8; 16]) -> Result<Option<Bytes>> {
-        let id_hex = model::hex::encode(&id);
-        let Some((raw, _)) = self.get_bytes(&self.export_hex, &format!("handoff/{id_hex}"))? else {
-            return Ok(None);
-        };
-        if raw.len() == 76 && raw.starts_with(Magic::NfsStatePersistence.as_bytes()) {
-            let (digest, total_len) = handoff_pointer(&raw)?;
-            let mut out = Vec::with_capacity(total_len);
-            let num_parts = total_len.div_ceil(MAX_ATOMIC_STATE_BYTES);
-            for idx in 0..num_parts {
-                let (part, _) = self
-                    .get_bytes(&self.export_hex, &format!("handoff/{id_hex}/part/{idx:06}"))?
-                    .ok_or(NfsError(SERVERFAULT))?;
-                out.extend_from_slice(&part);
-            }
-            if out.len() != total_len || blake3::hash(&out).as_bytes() != &digest {
-                return Err(NfsError(SERVERFAULT));
-            }
-            return Ok(Some(Bytes::from(out)));
-        }
-        if raw.len() > MAX_STATE_BYTES {
-            return Err(NfsError(RESOURCE));
-        }
-        Ok(Some(raw))
-    }
-
-    pub fn remove_handoff(&self, id: [u8; 16]) -> Result<()> {
-        let id_hex = model::hex::encode(&id);
-        let key = format!("handoff/{id_hex}");
-        if let Some((raw, _)) = self.get_bytes(&self.export_hex, &key)?
-            && raw.len() == 76
-            && raw.starts_with(Magic::NfsStatePersistence.as_bytes())
-            && let Ok((_, total_len)) = handoff_pointer(&raw)
-        {
-            let num_parts = total_len.div_ceil(MAX_ATOMIC_STATE_BYTES);
-            for idx in 0..num_parts {
-                let _ =
-                    self.delete_row(&self.export_hex, &format!("handoff/{id_hex}/part/{idx:06}"));
-            }
-        }
-        self.delete_row(&self.export_hex, &key)
-    }
 }
 
 fn client_record_key(id: &[u8; 32]) -> String {
@@ -525,34 +414,6 @@ fn check_monotonic(existing: &Control, target: &Control) -> Result<()> {
         return Err(NfsError(STALE_CLIENTID));
     }
     Ok(())
-}
-
-fn pointer_bytes(len: usize, digest: &[u8; 32]) -> Result<Vec<u8>> {
-    let bytes_len = u32::try_from(len).map_err(|_| NfsError(RESOURCE))?;
-    let mut raw = Magic::NfsStatePersistence.as_bytes().to_vec();
-    raw.extend_from_slice(&bytes_len.to_be_bytes());
-    raw.extend_from_slice(digest);
-    let checksum = blake3::hash(&raw);
-    raw.extend_from_slice(checksum.as_bytes());
-    Ok(raw)
-}
-
-fn handoff_pointer(bytes: &[u8]) -> Result<([u8; 32], usize)> {
-    if bytes.len() != 76
-        || &bytes[..8] != Magic::NfsStatePersistence.as_bytes()
-        || blake3::hash(&bytes[..44]).as_bytes() != &bytes[44..]
-    {
-        return Err(NfsError(SERVERFAULT));
-    }
-    let mut cursor = model::binary::ByteCursor::new(&bytes[8..44]);
-    let length = cursor.read_u32_be().map_err(|_| NfsError(SERVERFAULT))? as usize;
-    if length > MAX_STATE_BYTES {
-        return Err(NfsError(SERVERFAULT));
-    }
-    let digest = cursor
-        .read_bytes::<32>()
-        .map_err(|_| NfsError(SERVERFAULT))?;
-    Ok((digest, length))
 }
 
 /// Status of a protocol-state store failure.

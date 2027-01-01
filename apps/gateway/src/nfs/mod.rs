@@ -20,7 +20,7 @@ impl SyncGateway for NfsGatewayNode {
     const ENDPOINT_LABEL: &'static str = "nfs";
 
     fn start(config: NfsGatewayConfig) -> Result<Self> {
-        Self::start(config, None)
+        Self::start(config)
     }
 
     fn endpoint_addr(&self) -> SocketAddr {

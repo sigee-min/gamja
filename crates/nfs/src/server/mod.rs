@@ -50,68 +50,6 @@ impl StopWaiter {
     }
 }
 
-#[derive(Default)]
-struct Admission {
-    paused: AtomicBool,
-    active: AtomicUsize,
-    quiesce: Mutex<()>,
-    quiescent: Condvar,
-}
-
-impl Admission {
-    fn enter(&self) -> bool {
-        if self.paused.load(Ordering::Acquire) {
-            return false;
-        }
-        // SeqCst pairs with freeze()'s store(paused=true) + load(active) to prevent StoreLoad reordering.
-        self.active.fetch_add(1, Ordering::SeqCst);
-        if self.paused.load(Ordering::SeqCst) {
-            self.leave();
-            return false;
-        }
-        true
-    }
-
-    fn leave(&self) {
-        // SeqCst ensures freeze() either sees active == 0 or we observe paused == true.
-        let previous = self.active.fetch_sub(1, Ordering::SeqCst);
-        if previous == 1 && self.paused.load(Ordering::SeqCst) {
-            let _guard = self.quiesce.lock();
-            self.quiescent.notify_all();
-        }
-    }
-
-    fn freeze(&self, deadline: Instant) -> io::Result<()> {
-        let mut guard = self.quiesce.lock();
-        self.paused.store(true, Ordering::SeqCst);
-        while self.active.load(Ordering::SeqCst) != 0 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "NFS commands did not drain",
-                ));
-            }
-            let wait = self.quiescent.wait_for(&mut guard, remaining);
-            if wait.timed_out() && self.active.load(Ordering::SeqCst) != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "NFS commands did not drain",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn resume(&self) {
-        self.paused.store(false, Ordering::SeqCst);
-    }
-
-    fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
-    }
-}
-
 struct Shared {
     fs: Arc<dyn FileSystem>,
     config: Config,
@@ -126,17 +64,10 @@ struct Shared {
     connections: Mutex<BTreeMap<u64, TcpStream>>,
     replays: replay::Cache,
     stable_writes: stable_write::Inodes,
-    admission: Admission,
-    administration: Mutex<()>,
     reader: Mutex<Option<reads::Lane>>,
     expiry_persister: expiry_persist::ExpiryPersister,
 }
-struct Request<'a>(&'a Shared);
 impl Shared {
-    fn enter(&self) -> io::Result<Option<Request<'_>>> {
-        Ok(self.admission.enter().then(|| Request(self)))
-    }
-
     fn sync_state_flags(&self, state: &State) {
         if state.ensure_serving().is_err() {
             self.fenced.store(true, Ordering::Release);
@@ -167,11 +98,6 @@ impl Shared {
         }
     }
 }
-impl Drop for Request<'_> {
-    fn drop(&mut self) {
-        self.0.admission.leave();
-    }
-}
 impl Drop for Shared {
     fn drop(&mut self) {
         for open in self.state.get_mut().opens.values() {
@@ -196,22 +122,6 @@ impl Server {
         filesystem: Arc<dyn FileSystem>,
         config: Config,
     ) -> io::Result<Self> {
-        Self::bind_inner(address, filesystem, config, None)
-    }
-    pub fn bind_handoff(
-        address: impl ToSocketAddrs,
-        filesystem: Arc<dyn FileSystem>,
-        config: Config,
-        token: crate::HandoffToken,
-    ) -> io::Result<Self> {
-        Self::bind_inner(address, filesystem, config, Some(token))
-    }
-    fn bind_inner(
-        address: impl ToSocketAddrs,
-        filesystem: Arc<dyn FileSystem>,
-        config: Config,
-        token: Option<crate::HandoffToken>,
-    ) -> io::Result<Self> {
         config.validate()?;
         match filesystem.getattr(filesystem.root()) {
             Ok(_) | Err(crate::wire::NfsError(crate::wire::PERM)) => {}
@@ -219,26 +129,15 @@ impl Server {
         }
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
-        let (state, replays) = if let Some(token) = token {
-            State::restore(
-                persistence(&config, filesystem.export_id()),
-                filesystem.as_ref(),
-                &config,
-                &token,
-            )
-            .map_err(io::Error::other)?
-        } else {
-            let state = State::load_tables(
-                config.tables.clone(),
-                filesystem.export_id(),
-                config.max_clients,
-                config.max_states,
-                config.lease,
-            )
-            .map_err(io::Error::other)?;
-            (state, ReplayLog::new(config.max_replay_bytes))
-        };
-        let replays = replay::Cache::new(replays);
+        let state = State::load_tables(
+            config.tables.clone(),
+            filesystem.export_id(),
+            config.max_clients,
+            config.max_states,
+            config.lease,
+        )
+        .map_err(io::Error::other)?;
+        let replays = replay::Cache::new(ReplayLog::new(config.max_replay_bytes));
         let handle_secret = state.secret;
         let grace_cleared = AtomicBool::new(!state.grace());
         Ok(Self {
@@ -257,8 +156,6 @@ impl Server {
                 connections: Mutex::new(BTreeMap::new()),
                 replays,
                 stable_writes: stable_write::Inodes::default(),
-                admission: Admission::default(),
-                administration: Mutex::new(()),
                 reader: Mutex::new(None),
                 expiry_persister: expiry_persist::ExpiryPersister::default(),
             }),
@@ -296,9 +193,7 @@ impl Server {
         while !self.shared.stop.load(Ordering::Acquire) {
             if maintenance.elapsed() >= Duration::from_secs(1) {
                 let mut pending_expiry = None;
-                if let Some(_request) = self.shared.enter()?
-                    && let Some(mut state) = self.shared.state.try_lock()
-                {
+                if let Some(mut state) = self.shared.state.try_lock() {
                     self.shared.sync_state_flags(&state);
                     if state.ensure_serving().is_ok() {
                         if let Ok(pending) = state.reap_expired_in_memory(self.shared.fs.as_ref()) {
@@ -366,32 +261,6 @@ impl RunningServer {
     pub fn local_addr(&self) -> SocketAddr {
         self.address
     }
-    /// Pause admission and maintenance, wait for current commands, and persist full state.
-    /// Timeout/failure deliberately leaves admission paused until explicit resume or shutdown.
-    pub fn freeze(&self, timeout: Duration) -> io::Result<crate::HandoffToken> {
-        let _administration = self.shared.administration.lock();
-        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "handoff timeout overflow")
-        })?;
-        self.shared.admission.freeze(deadline)?;
-        self.shared.expiry_persister.flush();
-        let mut state = self.shared.state.lock();
-        self.shared.replays.snapshot(|replays| {
-            state
-                .freeze_snapshot(replays, &self.shared.config)
-                .map_err(io::Error::other)
-        })
-    }
-    pub fn resume(&self) -> io::Result<()> {
-        let _administration = self.shared.administration.lock();
-        let mut state = self.shared.state.lock();
-        state.cancel_handoff().map_err(io::Error::other)?;
-        self.shared.admission.resume();
-        Ok(())
-    }
-    pub fn is_paused(&self) -> bool {
-        self.shared.admission.is_paused()
-    }
     pub fn shutdown(mut self) -> io::Result<()> {
         self.stop();
         if let Some(thread) = self.thread.take() {
@@ -420,8 +289,4 @@ impl Drop for RunningServer {
             let _ = thread.join();
         }
     }
-}
-
-fn persistence(config: &Config, export: [u8; 16]) -> crate::state::persistence::Persistence {
-    crate::state::persistence::Persistence::native(config.tables.clone(), export)
 }

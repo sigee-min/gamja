@@ -1,5 +1,5 @@
 //! A single spare reader per listener overlaps ready READs without growing a queue.
-use super::{Request, Shared, operations, replay::Read};
+use super::{Shared, operations, replay::Read};
 use crate::{filesystem::FileSystem, state::State, wire::*};
 use std::{
     io::{self, Read as _},
@@ -56,33 +56,30 @@ impl Drop for Lane {
     }
 }
 
-pub(super) fn try_serve<'a>(
+pub(super) fn try_serve(
     bytes: &[u8],
     stream: &mut TcpStream,
-    shared: &'a Shared,
-    request: Request<'a>,
+    shared: &Shared,
     trace: Option<&Arc<super::Trace>>,
-) -> io::Result<Option<Request<'a>>> {
+) -> io::Result<bool> {
     let Ok(shape) = Read::decode(bytes) else {
-        return Ok(Some(request));
+        return Ok(false);
     };
     if let Some(trace) = trace {
         trace.set_operation(super::Operation::Read);
     }
-    serve(shape, stream, shared, request, trace)?;
-    Ok(None)
+    serve(shape, stream, shared, trace)?;
+    Ok(true)
 }
 
 fn serve(
     shape: Read<'_>,
     stream: &mut TcpStream,
     shared: &Shared,
-    request: Request<'_>,
     trace: Option<&Arc<super::Trace>>,
 ) -> io::Result<()> {
     let mut frame = [0; 1536];
     let mut lane = None;
-    let mut second_request = None;
     let mut second = None;
     let mut second_credit = None;
     // At most two final reply buffers replace the former READ data and XDR copies.
@@ -96,13 +93,10 @@ fn serve(
         if spare.is_some()
             && let Some(credit) = shared.extra_record_credit()
         {
-            second_request = shared.enter()?;
-            if second_request.is_some() {
-                stream.read_exact(&mut frame[..size])?;
-                second_credit = credit;
-                second = Some(&frame[4..size]);
-                lane = Some(spare);
-            }
+            stream.read_exact(&mut frame[..size])?;
+            second_credit = credit;
+            second = Some(&frame[4..size]);
+            lane = Some(spare);
         }
     }
 
@@ -161,8 +155,6 @@ fn serve(
     drop(state_held);
     shared.enqueue_expiry_persist(pending_expiry);
     drop(lane);
-    drop(second_request);
-    drop(request);
     drop(storage);
     if let Some(trace) = trace
         && let Some(status) = first_reply

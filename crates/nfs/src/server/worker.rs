@@ -73,18 +73,12 @@ pub(super) fn serve_record(
     bytes: Vec<u8>,
     trace: Option<&Arc<Trace>>,
 ) -> io::Result<()> {
-    let Some(request) = shared.enter()? else {
-        let response = dispatch(&bytes, shared, false);
-        send_record(stream, &response, trace)?;
+    if reads::try_serve(&bytes, stream, shared, trace)? {
         return Ok(());
-    };
-    let Some(request) = reads::try_serve(&bytes, stream, shared, request, trace)? else {
-        return Ok(());
-    };
+    }
     if let Some(response) =
         compound::CompoundExecutor::try_serve_readonly(&bytes, shared, trace.map(Arc::as_ref))?
     {
-        drop(request);
         return send_record(stream, &response, trace);
     }
     let digest = *blake3::hash(&bytes).as_bytes();
@@ -94,11 +88,9 @@ pub(super) fn serve_record(
         trace.set_operation(Operation::Write);
     }
     if let Some(response) = shared.replays.lookup(peer, digest)? {
-        drop(request);
         return send_record(stream, &response, trace);
     }
     let response = process_miss(&bytes, peer, digest, shared, trace.map(Arc::as_ref))?;
-    drop(request);
     send_record(stream, &response, trace)
 }
 
@@ -169,12 +161,12 @@ fn process_miss(
     if let Some(trace) = trace {
         trace.mark_nfs_replay_claim();
     }
-    let response = Bytes::from(dispatch(bytes, shared, true));
+    let response = Bytes::from(dispatch(bytes, shared));
     execute.remember(peer, digest, response.clone())?;
     Ok(response)
 }
 
-pub(super) fn dispatch(bytes: &[u8], shared: &Shared, allow_state: bool) -> Vec<u8> {
+pub(super) fn dispatch(bytes: &[u8], shared: &Shared) -> Vec<u8> {
     let xid = bytes
         .get(..4)
         .and_then(|b| model::binary::read_u32_be(b).ok())
@@ -216,9 +208,6 @@ pub(super) fn dispatch(bytes: &[u8], shared: &Shared, allow_state: bool) -> Vec<
     }
     if call.procedure != 1 {
         return rpc::accepted(call.xid, 3, &[]);
-    }
-    if !allow_state {
-        return rpc::accepted(call.xid, 0, &compound::paused(call.body));
     }
     let trace = request_trace::current();
     let state_wait = trace.as_ref().map(|trace| trace.span(Stage::NfsStateWait));

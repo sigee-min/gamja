@@ -1,11 +1,11 @@
 //! Linux-style machine clientids with independently authenticated AUTH_SYS users.
 use crate::support::*;
 use contracts::files::{FileKind, FileSetAttributes};
-use nfs::{Config, Server, filesystem::*, wire};
+use nfs::{Config, filesystem::*, wire};
 use nfs_v4::{
     ArgOp, AttrRequest, Fattr4, LockOwner4, LockType4, OpenClaim4, OpenFlag4, OpenOwner4, ResOpData,
 };
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 fn fs_mode_666() -> Arc<RealNfsFs> {
     let fs = Arc::new(RealNfsFs::new());
@@ -20,10 +20,9 @@ fn fs_mode_666() -> Arc<RealNfsFs> {
 }
 
 #[test]
-fn machine_clientid_isolates_cross_uid_state_locks_share_deny_and_handoff() {
-    let (fs, cfg) = (fs_mode_666(), Config::with_tables(mem_tables()));
-    let old = start_srv(fs.clone(), cfg.clone());
-    let mut c = Client::connect(old.local_addr());
+fn machine_clientid_isolates_cross_uid_state_locks_and_share_deny() {
+    let srv = start_srv(fs_mode_666(), Config::with_tables(mem_tables()));
+    let mut c = Client::connect(srv.local_addr());
     c.uid = 0;
     let (id, root) = (c.identity(b"machine"), c.root());
 
@@ -83,20 +82,7 @@ fn machine_clientid_isolates_cross_uid_state_locks_share_deny_and_handoff() {
         wire::DENIED
     );
 
-    // Planned handoff preserves user principal binding (GAMJAH02).
-    let tok = old.freeze(Duration::from_secs(2)).unwrap();
-    drop(c);
-    old.shutdown().unwrap();
-
-    let new = Server::bind_handoff("127.0.0.1:0", fs, cfg, tok)
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut c = Client::connect(new.local_addr());
-    c.uid = 502;
-    assert_eq!(c.fh(&file, op_read(open, 0, 32)).status, wire::BAD_STATEID);
     c.uid = 501;
-    assert_eq!(c.fh(&file, op_read(open, 0, 32)).status, 0);
     assert_eq!(c.fh(&file, op_locku(1, lock_st, 0, 6)).status, 0);
     assert_eq!(
         c.call(vec![
@@ -117,7 +103,8 @@ fn machine_clientid_isolates_cross_uid_state_locks_share_deny_and_handoff() {
         .status,
         wire::BAD_STATEID
     );
-    new.shutdown().unwrap();
+    drop(c);
+    srv.shutdown().unwrap();
 
     // Same machine owner name under another UID cannot bypass share_deny.
     let srv = start_srv(fs_mode_666(), Config::with_tables(mem_tables()));
