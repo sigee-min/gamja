@@ -16,14 +16,6 @@ pub struct DeviceQueueLimits {
 }
 
 impl DeviceQueueLimits {
-    /// Construct explicit device-queue submission bounds.
-    pub const fn new(max_inflight: usize, max_transfer_bytes: usize) -> Self {
-        Self {
-            max_inflight,
-            max_transfer_bytes,
-        }
-    }
-
     /// Derive device-queue bounds directly from [`Limits`].
     pub const fn from_limits(limits: &Limits) -> Self {
         Self {
@@ -71,13 +63,7 @@ impl StoreRuntimeProfile {
         }
     }
 
-    /// Attach a shared node-wide [`NodeJournalAdmission`] coordinator to this profile.
-    pub fn with_node_journal_admission(mut self, admission: Arc<NodeJournalAdmission>) -> Self {
-        self.node_journal_admission = Some(admission);
-        self
-    }
-
-    /// Validate all non-zero bounds before opening or configuring a [`Store`].
+    /// Validate all non-zero bounds before opening a [`Store`].
     pub fn validate(&self) -> Result<()> {
         if self.per_shard_memtable_budget == 0 {
             return Err(Error::InvalidArgument(
@@ -114,25 +100,11 @@ impl Store {
             profile.per_shard_memtable_budget,
             profile.decision_clock.clone(),
         )?;
-        store.apply_non_memtable_profile_settings(profile)?;
-        Ok(store)
-    }
-
-    /// Configure an already constructed [`Store`] for serving.
-    ///
-    /// Use [`Self::new_with_profile`] to configure recovery.
-    pub fn apply_runtime_profile(&self, profile: &StoreRuntimeProfile) -> Result<()> {
-        profile.validate()?;
-        self.set_overlay_flush_threshold_bytes(profile.per_shard_memtable_budget)?;
-        self.apply_non_memtable_profile_settings(profile)
-    }
-
-    fn apply_non_memtable_profile_settings(&self, profile: &StoreRuntimeProfile) -> Result<()> {
-        self.set_wal_group_commit_max(profile.wal_group_commit_max)?;
+        store.set_wal_group_commit_max(profile.wal_group_commit_max)?;
         if let Some(admission) = &profile.node_journal_admission {
-            self.attach_node_journal_admission(Arc::clone(admission))?;
+            store.attach_node_journal_admission(Arc::clone(admission))?;
         }
-        self.enable_device_queue_with_queue_limits(profile.device_queue_limits)?;
-        Ok(())
+        store.enable_device_queue_with_queue_limits(profile.device_queue_limits)?;
+        Ok(store)
     }
 }
