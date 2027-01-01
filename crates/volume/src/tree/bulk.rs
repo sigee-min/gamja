@@ -198,27 +198,3 @@ impl Default for BulkBuilder {
         Self::new()
     }
 }
-
-impl Tree {
-    /// Strictly sorted input; bounded buffers per height, O(N) page writes, no complete iterator collect.
-    pub fn bulk_load<W: PageWrite + ?Sized>(
-        writer: &mut W,
-        entries: impl IntoIterator<Item = Result<(Vec<u8>, Vec<u8>)>>,
-    ) -> Result<Self> {
-        let mut builder = BulkBuilder::new();
-        for entry in entries {
-            let (key, value) = entry?;
-            builder.push(writer, &key, &value)?;
-        }
-        builder.finish(writer)
-    }
-    /// Compact a snapshot into newly appended pages without borrowing the reader across writes.
-    pub fn rewrite<W: PageWrite + ?Sized>(&self, writer: &mut W) -> Result<Self> {
-        let mut builder = BulkBuilder::new();
-        let mut cursor = self.cursor(None)?;
-        while let Some((key, value)) = cursor.next(writer)? {
-            builder.push(writer, &key, &value)?;
-        }
-        builder.finish(writer)
-    }
-}
