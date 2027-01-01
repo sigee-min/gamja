@@ -7,18 +7,19 @@ import { ConsoleShell } from '@/components/layout/ConsoleShell';
 import {
   ADMIN_HOME_PAGE,
   ADMIN_PAGES,
+  type AdminPage,
   findPage,
   pageLabel,
   pageSearchValue,
   USER_HOME_PAGE,
   USER_PAGES,
+  type UserPage,
 } from '@/components/layout/consoleNav';
 import { DiagnosticsModals } from '@/components/modals/DiagnosticsModals';
 import { StatusLabel } from '@/components/shared/StatusLabel';
-import { formatAdminHashRoute, parseAdminHashRoute } from '@/lib/adminRouting';
+import { ADMIN_ROUTES, formatHashRoute, parseHashRoute, USER_ROUTES } from '@/lib/hashRoute';
 import { DICT, setLocale } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
-import { formatUserHashRoute, parseUserHashRoute } from '@/lib/userRouting';
 import { ADMIN_SESSION, USER_SESSION } from './fixtures';
 
 const LOCALES: readonly Locale[] = ['en', 'ko'];
@@ -69,48 +70,62 @@ describe('console page metadata (single declaration per page)', () => {
 describe('hash routes derive page membership from metadata', () => {
   it('round-trips every admin page through format and parse, including aliases', () => {
     for (const { id } of ADMIN_PAGES) {
-      const hash = formatAdminHashRoute(id);
+      const hash = formatHashRoute(ADMIN_ROUTES, id);
       expect(hash).toBe(`#/admin/${id}`);
-      expect(parseAdminHashRoute(hash)).toBe(id);
-      expect(parseAdminHashRoute(`${hash}/`)).toBe(id);
-      expect(parseAdminHashRoute(`${hash.toUpperCase()}?tab=x`)).toBe(id);
-      expect(parseAdminHashRoute(`#/${id}`)).toBe(id);
-      expect(parseAdminHashRoute(`#${id}`)).toBe(id);
-    }
-  });
-
-  it('keeps admin boundary semantics for empty, unknown and user hashes', () => {
-    expect(parseAdminHashRoute('')).toBe(ADMIN_HOME_PAGE);
-    expect(parseAdminHashRoute('#/')).toBe(ADMIN_HOME_PAGE);
-    expect(parseAdminHashRoute('#/admin/unknown')).toBe(ADMIN_HOME_PAGE);
-    expect(parseAdminHashRoute('#/admin/buckets')).toBe(ADMIN_HOME_PAGE);
-    expect(parseAdminHashRoute('#/unknown')).toBeNull();
-    for (const { id } of USER_PAGES) {
-      expect(parseAdminHashRoute(formatUserHashRoute(id))).toBeNull();
+      expect(parseHashRoute(ADMIN_ROUTES, hash)).toBe(id);
+      expect(parseHashRoute(ADMIN_ROUTES, `${hash}/`)).toBe(id);
+      expect(parseHashRoute(ADMIN_ROUTES, `${hash.toUpperCase()}?tab=x`)).toBe(id);
+      expect(parseHashRoute(ADMIN_ROUTES, `#/${id}`)).toBe(id);
+      expect(parseHashRoute(ADMIN_ROUTES, `#${id}`)).toBe(id);
     }
   });
 
   it('round-trips every user page through format and parse, including aliases', () => {
     for (const { id } of USER_PAGES) {
-      const hash = formatUserHashRoute(id);
+      const hash = formatHashRoute(USER_ROUTES, id);
       expect(hash).toBe(`#/${id}`);
-      expect(parseUserHashRoute(hash)).toBe(id);
-      expect(parseUserHashRoute(`#/user/${id}/`)).toBe(id);
-      expect(parseUserHashRoute(`${hash.toUpperCase()}?q=1`)).toBe(id);
+      expect(parseHashRoute(USER_ROUTES, hash)).toBe(id);
+      expect(parseHashRoute(USER_ROUTES, `#/user/${id}/`)).toBe(id);
+      expect(parseHashRoute(USER_ROUTES, `${hash.toUpperCase()}?q=1`)).toBe(id);
     }
   });
 
-  it('keeps user boundary semantics for home, retired account alias and unknown hashes', () => {
-    expect(parseUserHashRoute('')).toBe(USER_HOME_PAGE);
-    expect(parseUserHashRoute('#/user')).toBe(USER_HOME_PAGE);
-    expect(parseUserHashRoute('#/user/')).toBe(USER_HOME_PAGE);
-    expect(parseUserHashRoute('#/credentials')).toBe('credentials');
-    expect(parseUserHashRoute('#/user/credentials')).toBe('credentials');
-    expect(parseUserHashRoute('#/account')).toBe(USER_HOME_PAGE);
-    expect(parseUserHashRoute('#/user/account')).toBe(USER_HOME_PAGE);
-    expect(parseUserHashRoute('#/user/unknown')).toBe(USER_HOME_PAGE);
-    expect(parseUserHashRoute('#/overview')).toBe(USER_HOME_PAGE);
-    expect(parseUserHashRoute('#/admin/topology')).toBe(USER_HOME_PAGE);
+  it.each<[hash: string, admin: AdminPage | null, user: UserPage]>([
+    ['', 'overview', 'browser'],
+    ['#', 'overview', 'browser'],
+    ['#/', 'overview', 'browser'],
+    ['#//', 'overview', 'browser'],
+    ['#?tab=x', 'overview', 'browser'],
+    // Only a prefix with a page behind it belongs to the Admin Console.
+    ['#/admin', null, 'browser'],
+    ['#/admin/', null, 'browser'],
+    ['#/user/', null, 'browser'],
+    ['#/Admin/Data/Branches//?a=1?b=2', 'data/branches', 'browser'],
+    ['#/data/branches', 'data/branches', 'browser'],
+    ['#//topology', null, 'browser'],
+    ['#/admin//topology', 'overview', 'browser'],
+    ['#/admin/unknown', 'overview', 'browser'],
+    ['#/admin/topology/unknown', 'overview', 'browser'],
+    ['#/admin/data%2Fbranches', 'overview', 'browser'],
+    ['#/data%2Fbranches', null, 'browser'],
+    ['#/unknown', null, 'browser'],
+    ['#/user/unknown', null, 'browser'],
+    ['#/user/credentials', null, 'credentials'],
+    ['#/%63redentials', null, 'browser'],
+    ['#/User/Browser/?stack=trial', null, 'branches'],
+    ['#/browser?tab=x&stack', null, 'branches'],
+    ['#/browser?tab=x?stack=trial', null, 'browser'],
+    ['#/browser?STACK=trial', null, 'browser'],
+    ['#/files?stack=trial', null, 'files'],
+    // The stack query is read after the fallback to the home page.
+    ['#?stack=trial', 'overview', 'branches'],
+    ['#/unknown?stack=trial', null, 'branches'],
+  ])('reads %j as admin %j and user %j', (hash, admin, user) => {
+    window.location.hash = hash;
+    expect([parseHashRoute(ADMIN_ROUTES, hash), parseHashRoute(USER_ROUTES, hash)]).toEqual([admin, user]);
+    expect([parseHashRoute(ADMIN_ROUTES), parseHashRoute(USER_ROUTES)]).toEqual([admin, user]);
+    vi.stubGlobal('window', undefined);
+    expect([parseHashRoute(ADMIN_ROUTES), parseHashRoute(USER_ROUTES)]).toEqual(['overview', 'browser']);
   });
 });
 

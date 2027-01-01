@@ -21,7 +21,7 @@ import { SessionBoundary } from './SessionBoundary';
 import { useSyncNotifications } from '@/hooks/useSyncNotifications';
 import { t } from '@/lib/i18n';
 import { computeClusterHealth } from '@/views/admin/overview/clusterHealth';
-import { formatAdminHashRoute, parseAdminHashRoute } from '@/lib/adminRouting';
+import { ADMIN_ROUTES, formatHashRoute, parseHashRoute, useHashRoute } from '@/lib/hashRoute';
 
 const OverviewView = lazyView(() =>
   import('@/views/admin/OverviewView').then((m) => ({ default: m.OverviewView })),
@@ -71,13 +71,15 @@ function userPortalHref(preserveHash = true): string {
 function AdminConsoleApp({
   sessionState,
   onPortalRedirect,
-  initialPage,
 }: {
   sessionState: ReadySession;
   onPortalRedirect: (url: string) => void;
-  initialPage: AdminPage;
 }) {
-  const [activePage, setActivePage] = React.useState(initialPage);
+  const openUserPortal = React.useCallback(
+    () => onPortalRedirect(userPortalHref(true)),
+    [onPortalRedirect],
+  );
+  const [activePage, navigate] = useHashRoute(ADMIN_ROUTES, openUserPortal);
   const { phase, session } = sessionState;
   const polling = useConsolePolling({
     phase,
@@ -91,25 +93,6 @@ function AdminConsoleApp({
     clusterId: polling.clusterSnapshot?.cluster_id,
     signal: sessionState.signal,
   });
-
-  React.useEffect(() => {
-    if (phase !== 'ready' || !session?.is_admin) return;
-    const onHashChange = () => {
-      const next = parseAdminHashRoute();
-      if (next === null) {
-        onPortalRedirect(userPortalHref(true));
-        return;
-      }
-      setActivePage(next);
-    };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
-  }, [phase, session?.is_admin, onPortalRedirect]);
-
-  const navigate = React.useCallback((page: AdminPage) => {
-    setActivePage(page);
-    window.location.hash = formatAdminHashRoute(page);
-  }, []);
 
   const activePageDef = findPage(ADMIN_PAGES, activePage);
   const pageTitle = activePageDef ? pageLabel(activePageDef, sessionState.locale) : '';
@@ -130,7 +113,7 @@ function AdminConsoleApp({
         workspace="admin"
         pages={ADMIN_PAGES}
         activePage={activePage}
-        hrefFor={(page) => formatAdminHashRoute(page as AdminPage)}
+        hrefFor={(page) => formatHashRoute(ADMIN_ROUTES, page as AdminPage)}
         counts={{ overview: openIssues }}
         locale={sessionState.locale}
         onWorkspaceChange={(next) => {
@@ -220,14 +203,13 @@ export function AdminApp({ onPortalRedirect = defaultPortalRedirect }: AdminAppP
   return (
     <SessionBoundary
       onSessionReady={(session) => {
-        if (!session.is_admin || parseAdminHashRoute() === null) {
+        if (!session.is_admin || parseHashRoute(ADMIN_ROUTES) === null) {
           onPortalRedirect(userPortalHref(true));
         }
       }}
     >
       {(state) => {
-        const page = parseAdminHashRoute();
-        if (!state.session.is_admin || page === null) {
+        if (!state.session.is_admin || parseHashRoute(ADMIN_ROUTES) === null) {
           return (
             <BootStatusCard
               title={t('boot.redirect')}
@@ -236,11 +218,7 @@ export function AdminApp({ onPortalRedirect = defaultPortalRedirect }: AdminAppP
           );
         }
         return (
-          <AdminConsoleApp
-            sessionState={state}
-            initialPage={page}
-            onPortalRedirect={onPortalRedirect}
-          />
+          <AdminConsoleApp sessionState={state} onPortalRedirect={onPortalRedirect} />
         );
       }}
     </SessionBoundary>
