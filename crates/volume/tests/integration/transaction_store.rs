@@ -1,8 +1,8 @@
 use crate::support::{create_store, drain_forward, open_store};
-use std::{collections::BTreeMap, path::Path, sync::mpsc, thread, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, sync::mpsc, thread, time::Duration};
 use volume::{
-    DEFAULT_KV_COMMIT_TIMEOUT, Error, KvOp, Limits, PAGE_BYTES, Store,
-    device::{FaultAction, FaultInjection, Group},
+    DEFAULT_KV_COMMIT_TIMEOUT, Error, KvOp, Limits, PAGE_BYTES, Store, StoreRuntimeProfile,
+    device::{DeviceQueueRegistry, FaultAction, FaultInjection, Group},
 };
 
 const CAPACITY: u64 = 32 * 1024 * 1024;
@@ -569,6 +569,7 @@ fn delta_overlay_soft_watermark_distributed_flush_and_crash_recovery() {
     // Beside the pending entries, the count of what they can add to the tree is held.
     assert!(mid.used_bytes - mid.cache_bytes - baseline_general > store.overlay_pending_bytes());
     drop(store);
+    DeviceQueueRegistry::new().scope(|| profiled_opens(&path, &limits));
 
     let reopened = open_store(&path, limits.clone());
     let expected: Vec<(Vec<u8>, Vec<u8>)> =
@@ -596,6 +597,65 @@ fn delta_overlay_soft_watermark_distributed_flush_and_crash_recovery() {
         drain_forward(&reopened2.snapshot().unwrap()),
         model.into_iter().collect::<Vec<_>>()
     );
+}
+
+struct FixedClock(u64);
+impl model::time::Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+}
+
+/// `path` holds three acknowledged writes that only the overlay log has.
+fn profiled_opens(path: &Path, limits: &Limits) {
+    let mut profile = StoreRuntimeProfile::from_limits(limits);
+    profile.decision_clock = Arc::new(FixedClock(7));
+    profile.per_shard_memtable_budget = 1;
+    profile.wal_group_commit_max = 3;
+    let open = |path: &Path, profile: &StoreRuntimeProfile| {
+        let group = Group::open(&[path.to_path_buf()]).unwrap();
+        Store::new_with_profile(group, limits.clone(), profile)
+    };
+    let image = std::fs::read(path).unwrap();
+    type Zero = fn(&mut StoreRuntimeProfile);
+    let zeroes: [(&str, Zero); 4] = [
+        ("memtable_budget", |p| p.per_shard_memtable_budget = 0),
+        ("group_commit_max", |p| p.wal_group_commit_max = 0),
+        ("queue_limits", |p| p.device_queue_limits.max_inflight = 0),
+        ("queue_limits", |p| {
+            p.device_queue_limits.max_transfer_bytes = 0
+        }),
+    ];
+    for (bound, zero) in zeroes {
+        let mut invalid = profile.clone();
+        zero(&mut invalid);
+        let refused = open(path, &invalid).err().unwrap();
+        assert!(matches!(&refused, Error::InvalidArgument(text) if text.contains(bound)));
+        assert!(std::fs::read(path).unwrap() == image, "{bound}");
+    }
+    let node = create(&path.with_extension("node"), limits.clone())
+        .create_node_journal_admission(1, Duration::ZERO)
+        .unwrap();
+    // One byte makes recovery flush the log; the larger threshold keeps it pending.
+    for (threshold, pending, shared) in [(1, 0, None), (1 << 20, 3, Some(node))] {
+        let copy = path.with_extension(threshold.to_string());
+        std::fs::write(&copy, &image).unwrap();
+        profile.per_shard_memtable_budget = threshold;
+        profile.node_journal_admission = shared.clone();
+        let store = open(&copy, &profile).unwrap();
+        assert_eq!(store.overlay_flush_threshold_bytes(), threshold);
+        assert_eq!(store.overlay_pending_ops(), pending);
+        assert_eq!(store.wal_group_commit_max(), 3);
+        let attached = store.node_journal_admission().map(Arc::as_ptr);
+        assert_eq!(attached, shared.as_ref().map(Arc::as_ptr));
+        assert_eq!(store.device_io_stats().unwrap().len(), 1);
+        let deadline = model::KvCommitDeadline {
+            operation: model::OperationId(1),
+            before_ms: 8,
+        };
+        let decided = store.commit_kv_ops_before(1, deadline, &[], &[], Duration::from_secs(5));
+        assert!(decided.unwrap());
+    }
 }
 
 mod scale {
