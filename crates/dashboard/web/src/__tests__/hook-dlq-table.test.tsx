@@ -9,7 +9,8 @@ import * as api from '@/lib/api';
 import { setLocale } from '@/lib/i18n';
 import type { HookDlqEntry } from '@/lib/types';
 import { DlqTab } from '@/views/admin/automation/DlqTab';
-import { DlqCard } from '@/views/user/webhooks/DlqCard';
+import { UserWebhooksView } from '@/views/user/UserWebhooksView';
+import { createDeferred } from './deferred';
 
 vi.mock('@/lib/api', async () => {
   const actual = await vi.importActual<typeof import('@/lib/api')>('@/lib/api');
@@ -17,6 +18,9 @@ vi.mock('@/lib/api', async () => {
     ...actual,
     getHookDlq: vi.fn(),
     replayHookDlq: vi.fn(),
+    getUserWebhooks: vi.fn(),
+    getUserWebhookDlq: vi.fn(),
+    replayUserWebhookDlq: vi.fn(),
   };
 });
 
@@ -226,7 +230,7 @@ describe('HookDlqTable (shared presentational DLQ component)', () => {
   });
 });
 
-describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
+describe('Admin DlqTab and user tab integration over HookDlqTable', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setLocale('en');
@@ -309,58 +313,94 @@ describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
     expect(api.replayHookDlq).toHaveBeenCalledTimes(3);
   });
 
-  it('preserves distinct admin vs user localization in Korean', () => {
+  it('keeps the Korean names of the admin tab', () => {
     setLocale('ko');
     const entries = makeEntries(6);
 
-    const { unmount } = wrap(
-      <DlqTab dlq={entries} csrfToken="csrf-admin" onReload={vi.fn().mockResolvedValue(undefined)} />,
-    );
+    wrap(<DlqTab dlq={entries} csrfToken="csrf-admin" onReload={vi.fn().mockResolvedValue(undefined)} />);
     expect(screen.getByText('실패한 전달 6건')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '모두 다시 보내기' })).toBeInTheDocument();
     expect(screen.getByRole('navigation', { name: '실패한 전달 페이지 이동' })).toBeInTheDocument();
-    unmount();
-
-    wrap(
-      <DlqCard
-        dlq={entries}
-        busyDlqId={null}
-        replayingAll={false}
-        onReplayOne={vi.fn()}
-        onReplayAll={vi.fn()}
-      />,
-    );
-    expect(screen.getByText('실패한 전달')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '모두 재전송' })).toBeInTheDocument();
-    expect(screen.getByRole('navigation', { name: '웹훅 DLQ 페이지 이동' })).toBeInTheDocument();
   });
 
-  it('preserves user DlqCard callbacks and pagination without invoking admin APIs', async () => {
+  it.each([
+    ['en', 'ko', 'Failed deliveries', 'Replay', 'Replay All', 'Refresh', 'User webhook DLQ pagination', '도착하지 않은 이벤트', 'Replaying All...', 'Dead-letter queue is empty.'],
+    ['ko', 'en', '실패한 전달', '재전송', '모두 재전송', '새로고침', '웹훅 DLQ 페이지 이동', 'Event that did not arrive', '모두 재전송 중...', 'DLQ가 비어 있습니다.'],
+  ] as const)('names the user tab in %s over a page in %s', async (locale, page, title, replay, all, refresh, pages, own, busy, empty) => {
+    setLocale(page);
+    vi.mocked(api.getUserWebhooks).mockResolvedValue({
+      hooks: [{ id: 'hook-1', name: 'Orders', preset: 'webhook', url: 'https://example.com', enabled: true, filter: { event_types: [], min_severity: 'info', subjects: [] }, dedup_window_secs: 0 }],
+    });
+    vi.mocked(api.getUserWebhookDlq).mockResolvedValue({ entries: makeEntries(6) });
+    wrap(<UserWebhooksView csrfToken="csrf-user" locale={locale} />);
+    await userEvent.click(screen.getByRole('tab', { name: title }));
+
+    expect(await screen.findByRole('heading', { name: title })).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: pages })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: own })).toBeInTheDocument();
+    const names = screen.getAllByRole('button').slice(0, 3).map((button) => button.textContent);
+    expect(names).toEqual([all, refresh, replay]);
+    const cells = screen.getAllByRole('row').slice(1, 3).map((row) => within(row).getAllByRole('cell')[1].textContent);
+    expect(cells).toEqual(['Ordershook-1', 'hook-2']);
+    const replayed = createDeferred<unknown>();
+    vi.mocked(api.replayUserWebhookDlq).mockReturnValue(replayed.promise);
+    await userEvent.click(screen.getByRole('button', { name: all }));
+    expect(screen.getByRole('button', { name: busy })).toBeDisabled();
+    vi.mocked(api.getUserWebhookDlq).mockResolvedValue({ entries: [] });
+    await act(async () => replayed.resolve({}));
+    expect(await screen.findByText(empty)).toBeInTheDocument();
+  });
+
+  it('locks, pages and replays in the user tab without an admin request', async () => {
     const user = userEvent.setup();
-    const onReplayOne = vi.fn();
-    const onReplayAll = vi.fn();
-    const entries = makeEntries(6);
+    const list = vi.mocked(api.getUserWebhookDlq).mockResolvedValue({ entries: makeEntries(7), next_cursor: 'c2' });
+    vi.mocked(api.getUserWebhooks).mockResolvedValue({ hooks: [] });
+    const press = (name: string, at = 0) => user.click(screen.getAllByRole('button', { name })[at]);
+    const locked = () =>
+      screen.getAllByRole<HTMLButtonElement>('button', { name: /^(Repl|Refresh)/ }).map((button) => Number(button.disabled)).join('');
+    const openTab = (name: string) => user.click(screen.getByRole('tab', { name }));
+    wrap(<UserWebhooksView csrfToken="csrf-user" locale="en" />);
+    await openTab('Failed deliveries');
+    await screen.findByText('dlq-1');
 
-    wrap(
-      <DlqCard
-        dlq={entries}
-        busyDlqId={null}
-        replayingAll={false}
-        onReplayOne={onReplayOne}
-        onReplayAll={onReplayAll}
-      />,
-    );
+    // The first "Next page" is the server's, the second one the table's own.
+    await press('Next page', 1);
+    const refresh = createDeferred<never>();
+    list.mockReturnValueOnce(refresh.promise);
+    await press('Refresh');
+    expect(locked()).toBe('0100');
+    await act(async () => refresh.reject(new api.ApiError(503)));
+    expect(locked()).toBe('0000');
+    expect(screen.getByText('dlq-7')).toBeInTheDocument();
+    expect(api.getUserWebhooks).toHaveBeenCalledTimes(1);
 
-    expect(screen.getByText('Failed deliveries')).toBeInTheDocument();
-    const nav = screen.getByRole('navigation', { name: 'User webhook DLQ pagination' });
-    await user.click(within(nav).getByRole('button', { name: 'Next page' }));
-    expect(screen.getByText('dlq-6')).toBeInTheDocument();
+    const replay = createDeferred<unknown>();
+    vi.mocked(api.replayUserWebhookDlq).mockReturnValue(replay.promise);
+    await press('Replay');
+    expect(locked()).toBe('0010');
+    expect(api.replayUserWebhookDlq).toHaveBeenLastCalledWith('dlq-6', 'csrf-user');
+    await press('Replay All');
+    expect(locked()).toBe('1011');
+    expect(screen.getByRole('button', { name: 'Replaying All...' })).toBeInTheDocument();
+    expect(api.replayUserWebhookDlq).toHaveBeenLastCalledWith('dlq-1', 'csrf-user');
+    list.mockResolvedValue({ entries: makeEntries(7) });
+    await act(async () => replay.resolve({}));
+    await waitFor(() => expect(locked()).toBe('0000'));
+    expect(screen.getByText('dlq-7')).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Replay' }));
-    expect(onReplayOne).toHaveBeenCalledWith('dlq-6');
-
-    await user.click(screen.getByRole('button', { name: 'Replay All' }));
-    expect(onReplayAll).toHaveBeenCalledTimes(1);
+    list.mockResolvedValue({ entries: makeEntries(7), next_cursor: 'c2' });
+    await press('Refresh');
+    await user.click((await screen.findAllByRole('button', { name: 'Next page' }))[0]);
+    expect(await screen.findByText('dlq-1')).toBeInTheDocument();
+    expect(list).toHaveBeenLastCalledWith(undefined, 'c2');
+    await press('Next page', 1);
+    const requests = list.mock.calls.length;
+    await openTab('Webhooks');
+    await openTab('Failed deliveries');
+    expect(screen.getByText('dlq-1')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'First page' })).toHaveLength(2);
+    expect(list).toHaveBeenCalledTimes(requests);
+    expect(api.getHookDlq).not.toHaveBeenCalled();
     expect(api.replayHookDlq).not.toHaveBeenCalled();
   });
 });

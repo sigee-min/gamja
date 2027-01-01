@@ -1,9 +1,10 @@
-import { Check, Plus } from 'lucide-react';
+import { Check, Plus, RefreshCw } from 'lucide-react';
 import { Pager } from '@/components/shared/CursorPager';
 import * as React from 'react';
 import { PageTabs } from '@/components/layout/PageTabs';
 import { FormField } from '@/components/shared/FormField';
 import { HookCreateSheet, type HookFields } from '@/components/shared/HookCreateSheet';
+import { HookDlqTable } from '@/components/shared/HookDlqTable';
 import { ResourceView } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -12,7 +13,6 @@ import { Switch } from '@/components/ui/switch';
 import { TabsContent } from '@/components/ui/tabs';
 import { t } from '@/lib/i18n';
 import type { HookPreset, Locale } from '@/lib/types';
-import { DlqCard } from './webhooks/DlqCard';
 import { TableCard } from './webhooks/TableCard';
 import { useUserWebhooks } from './webhooks/useUserWebhooks';
 
@@ -125,16 +125,41 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
           subject={t('userView.failed_deliveries', undefined, locale)}
         >
           {({ entries }) => (
-            <DlqCard
-              dlq={entries}
-              hooks={hooksResource.data ?? []}
-              busyDlqId={busyDlqId}
+            <HookDlqTable
+              entries={entries}
+              busyEntryId={busyDlqId}
               replayingAll={replayingAll}
-              refreshing={dlqResource.refreshing}
-              locale={locale}
-              onRefresh={() => void dlqResource.reload()}
               onReplayOne={(id) => void replayOne(id)}
               onReplayAll={() => void replayAll()}
+              headerActions={
+                <Button
+                  size="sm"
+                  onClick={() => void dlqResource.reload()}
+                  disabled={dlqResource.refreshing}
+                  icon={RefreshCw}
+                >
+                  {t('nav.refresh', undefined, locale)}
+                </Button>
+              }
+              renderWebhook={(id) => {
+                const name = hooksResource.data?.find((hook) => hook.id === id)?.name;
+                return (
+                  name && (
+                    <>
+                      <div className="font-medium">{name}</div>
+                      <div className="font-code text-xs text-ink3">{id}</div>
+                    </>
+                  )
+                );
+              }}
+              labels={{
+                title: t('userView.failed_deliveries', undefined, locale),
+                replayAll: t('webhooks.replay_all', undefined, locale),
+                replayingAll: t('webhooks.replaying_all', undefined, locale),
+                replay: t('webhooks.replay', undefined, locale),
+                emptyMessage: t('empty.dlq', undefined, locale),
+                paginationAriaLabel: t('webhooks.dlq_pagination', undefined, locale),
+              }}
             />
           )}
         </ResourceView>
