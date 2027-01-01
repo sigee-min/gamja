@@ -77,6 +77,15 @@ impl UserRouterState {
         }
         let HybridSearchReq(query) = serde_json::from_value(input)
             .map_err(|_| rejection(400, "Invalid hybrid search request"))?;
+        // Nothing is signed or leased for a fusion or filter that the contract refuses.
+        if query.fusion.validate().is_err()
+            || query
+                .payload_filter
+                .as_ref()
+                .is_some_and(|filter| filter.validate().is_err())
+        {
+            return Err(rejection(400, "Invalid hybrid search request"));
+        }
         let ns = resolve_caller_namespace(&self.authority, auth).await?;
         let pool = ops.pool.clone();
         let ctrl = ops.controller.clone();

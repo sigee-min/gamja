@@ -742,6 +742,29 @@
     "vector_spfresh_merges_total": 2,
     "vector_rabitq4_fastscan_queries_total": 4100
   },
+  "hybrid_search_request": {
+    "dense_index": "vec_idx",
+    "dense_vector": [
+      0.1,
+      0.2,
+      0.3,
+      0.4
+    ],
+    "explain": true,
+    "fusion": null,
+    "include_item": true,
+    "payload_filter": {
+      "Eq": {
+        "attribute": "tenant",
+        "value": {
+          "Keyword": " 007 "
+        }
+      }
+    },
+    "sparse_index": null,
+    "text_query": null,
+    "top_k": 10
+  },
   "hybrid_search_response": {
     "table": "docs_rag",
     "table_id": 42,

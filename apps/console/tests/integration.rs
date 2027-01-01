@@ -291,7 +291,7 @@ async fn console_direct_table_search_hooks_sse_and_unconfigured_autopilot() -> R
 
     adm.run_cases(&format!(
         r#"
-POST /console/api/tables/docs-vec/hybrid-search | 200 | {{"dense_index":"emb_idx","dense_vector":[0.1,0.2,0.3],"sparse_index":"bm25_body","text_query":"nvme","payload_filter":{{"Eq":{{"attribute":"tenant","value":"acme"}}}},"top_k":5,"explain":true}} | {{"items":[{{"dense_rank":1}}],"plan":{{"execution_path":"PayloadPreFilterExact"}}}}
+POST /console/api/tables/docs-vec/hybrid-search | 200 | {{"dense_index":"emb_idx","dense_vector":[0.1,0.2,0.3],"sparse_index":"bm25_body","text_query":"nvme","payload_filter":{{"Eq":{{"attribute":"tenant","value":{{"Keyword":"acme"}}}}}},"top_k":5,"explain":true}} | {{"items":[{{"dense_rank":1}}],"plan":{{"execution_path":"PayloadPreFilterExact"}}}}
 POST /console/api/tables/docs-vec/multivec-search | 200 | {{"index_name":"mv_colbert","query_vectors":[[0.5,0.5],[0.1,0.9]],"top_k":5,"explain":true}} | {{"plan":{{"execution_path":"MultiVectorMaxSim"}}}}
 GET /console/api/autopilot/status | 200 | - | {{"enabled":false,"configured":false,"standalone":true,"mode":"disabled"}}
 GET /console/api/autopilot/prescriptions | 200 | - | {{"configured":false}}
