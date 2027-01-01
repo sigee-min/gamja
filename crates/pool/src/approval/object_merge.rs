@@ -3,7 +3,9 @@
 //! cursor all move in the same checkpoint writer, including during recovery.
 use super::{
     Footprint, Runtime,
-    runtime::{EncodedDecision, Job, PreparedPayload, PreparedWrite, Reference},
+    runtime::{
+        EncodedDecision, Job, PreparedPayload, PreparedWrite, Reference, refuse_system_dataset,
+    },
     slot_window::{ProjectedKind, ProjectionWindow},
 };
 use crate::{
@@ -259,6 +261,7 @@ impl Runtime {
             ));
         }
         contracts::object_meta::validate_application_metadata(metadata)?;
+        refuse_system_dataset(dataset)?;
         // One entry orders the merge and then decides it.
         let barrier = self.enter_barrier(
             self.namespace_footprint(dataset, &[key])?,

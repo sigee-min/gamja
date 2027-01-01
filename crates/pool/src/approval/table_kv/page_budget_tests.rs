@@ -2086,6 +2086,39 @@ mod seeded_schedule {
                     accepted: 0,
                 };
                 if life == 0 {
+                    // The protocol dataset takes no merge, and its delete still waits for one.
+                    let (rt, system) = (driver.rt.clone(), crate::SYSTEM_DATASET);
+                    let ctx = MergeCtx {
+                        merge_id: "system".into(),
+                        source_branch: contracts::branch::BranchId::parse("system")?,
+                        target_branch: contracts::branch::BranchId::main(),
+                        strategy: contracts::branch::MergeStrategy::PreferBranch,
+                        now_ms: 1,
+                        cursor: contracts::branch_cow::branch_obj_key(system, "k")?,
+                    };
+                    let merged = rt.merge_object(ObjectMerge {
+                        dataset: system,
+                        key: "k",
+                        condition: ObjectCondition::Any,
+                        receipt: None,
+                        metadata: b"",
+                        ctx: &ctx,
+                    });
+                    assert!(matches!(merged, Err(Error::InvalidArgument(_))));
+                    let held = rt.namespace_footprint(system, &["p/other"])?;
+                    let held = rt.enter_barrier(held, Charge::CONTROL)?;
+                    let objects = rt.approved_protocol_objects("p", |_| Ok(()))?;
+                    let ((send, done), (arrived, at)) = (mpsc::channel(), mpsc::channel());
+                    driver.start(
+                        move || objects.delete_object(system, "row", ObjectCondition::Any),
+                        move |result| drop(send.send(result)),
+                        arrived,
+                    );
+                    assert!(at.recv_timeout(Duration::from_secs(20)).is_ok());
+                    assert!(done.recv_timeout(Duration::from_millis(200)).is_err());
+                    drop(held);
+                    done.recv_timeout(Duration::from_secs(20))
+                        .expect("delete")?;
                     let rt = driver.rt.clone();
                     let inodes = driver.finish(move || -> Result<Vec<u64>> {
                         for d in 1..=3 {

@@ -1,5 +1,5 @@
 //! User `ObjectService` / `ObjectPublication` / `ObjectCloning` over shared `Runtime`.
-use super::Runtime;
+use super::{Runtime, runtime::refuse_system_dataset};
 use crate::object_approval;
 use bytes::Bytes;
 use contracts::{
@@ -482,6 +482,7 @@ impl ObjectService for SharedObjects {
 
     fn rename_object(&self, dataset: DatasetId, source: &str, target: &str) -> Result<()> {
         self.runtime.require_writable()?;
+        refuse_system_dataset(dataset)?;
         let footprint = self
             .runtime
             .namespace_footprint(dataset, &[source, target])?;

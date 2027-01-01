@@ -332,7 +332,34 @@ fn waiting_deletes_of_one_dataset_leave_room_for_another() {
                 .delete_object(FLOOD, &object.key, ObjectCondition::Any)
                 .unwrap();
         }
+        // Only the protocol's own handle deletes a protocol object.
+        const SYSTEM: DatasetId = pool::SYSTEM_DATASET;
+        let any = ObjectCondition::Any;
+        let system = rt.approved_protocol_objects("p", |_| Ok(())).unwrap();
+        system
+            .put_object_bytes(SYSTEM, "row", b"body", ObjectCondition::Missing, &[])
+            .unwrap();
+        let row = system.head_object(SYSTEM, "row").unwrap();
+        let bytes = || rt.durable_dataset_bytes_all().unwrap();
+        let credit = bytes();
+        let refused = [
+            objects.delete_object(SYSTEM, "p/row", any),
+            system.rename_object(SYSTEM, "row", "moved"),
+        ];
+        let kept = (system.head_object(SYSTEM, "row"), bytes());
+        let deleted = [(); 2].map(|()| system.delete_object(SYSTEM, "row", any));
+        let gone = (system.head_object(SYSTEM, "row"), bytes());
         stop.store(true, Ordering::SeqCst);
         dispatcher.join().unwrap();
+        assert!(
+            refused
+                .iter()
+                .all(|r| matches!(r, Err(Error::InvalidArgument(_))))
+        );
+        assert_eq!((kept.0.unwrap(), kept.1), (row, credit.clone()));
+        deleted.into_iter().for_each(|result| result.unwrap());
+        assert!(matches!(gone.0, Err(Error::NotFound)));
+        assert_eq!(gone.1, credit);
+        assert!(!credit.contains_key(&SYSTEM));
     });
 }

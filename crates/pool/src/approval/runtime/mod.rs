@@ -11,6 +11,7 @@ mod quota;
 pub use block::{Block, BlockWrite};
 pub(crate) use dispatch::{EncodedDecision, PreparedPayload, PreparedWrite, Reference};
 pub use handles::Completion;
+pub(super) use handles::refuse_system_dataset;
 
 use super::Footprint;
 use crate::{Files, Pool, SharedPool, block as pool_block};

@@ -18,13 +18,20 @@ use volume::{
     journal::approval::{Access, BarrierGuard, Charge, Receipt, Service},
 };
 
+/// Refuses the protocol dataset where only user datasets are served. A delete
+/// does not ask: the handle in front of it decides who may act.
+pub(in crate::approval) fn refuse_system_dataset(dataset: DatasetId) -> Result<()> {
+    if dataset == crate::SYSTEM_DATASET {
+        return Err(Error::InvalidArgument(
+            "dataset is reserved for protocol state".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Runtime {
     pub(crate) fn object_footprint(&self, dataset: DatasetId, key: &str) -> Result<Footprint> {
-        if dataset == crate::SYSTEM_DATASET {
-            return Err(Error::InvalidArgument(
-                "dataset is reserved for protocol state".into(),
-            ));
-        }
+        refuse_system_dataset(dataset)?;
         self.scoped_footprint(dataset, key)
     }
 
@@ -80,11 +87,6 @@ impl Runtime {
         dataset: DatasetId,
         keys: &[&str],
     ) -> Result<Footprint> {
-        if dataset == crate::SYSTEM_DATASET {
-            return Err(Error::InvalidArgument(
-                "dataset is reserved for protocol state".into(),
-            ));
-        }
         let mut accesses = keys
             .iter()
             .map(|key| self.object_access(dataset, key))
@@ -123,11 +125,7 @@ impl Runtime {
         first: &str,
         second: &str,
     ) -> Result<Footprint> {
-        if dataset == crate::SYSTEM_DATASET {
-            return Err(Error::InvalidArgument(
-                "dataset is reserved for protocol state".into(),
-            ));
-        }
+        refuse_system_dataset(dataset)?;
         Ok(Footprint::two(
             self.object_access(dataset, first)?,
             self.object_access(dataset, second)?,
