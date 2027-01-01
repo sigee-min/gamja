@@ -233,7 +233,8 @@ struct Schedule<F, D, const SLOTS: usize> {
 impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
     /// Slots that only control work can take.
     const CONTROL_SLOTS: usize = SLOTS / 8;
-    /// Entries one service can hold, so another service still enters.
+    /// Entries one service can hold, so another service still enters, and one
+    /// owner can hold over all services, so another owner still enters.
     const SERVICE_SLOTS: usize = SLOTS - SLOTS / 4;
     /// Entries one owner can hold in a service, so another owner still enters it.
     const OWNER_SLOTS: usize = SLOTS - 3 * SLOTS / 8;
@@ -264,7 +265,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         let Some(service) = charge.service else {
             return Ok(());
         };
-        let (mut data, mut shared, mut owned) = (0, 0, 0);
+        let (mut data, mut shared, mut owned, mut own) = (0, 0, 0, 0);
         let (mut bytes, mut own_bytes) = (0usize, 0usize);
         for held in self.entries.iter().flatten().map(|entry| entry.charge) {
             let Some(other) = held.service else {
@@ -273,6 +274,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
             data += 1;
             bytes = bytes.saturating_add(held.bytes);
             if held.owner == charge.owner {
+                own += 1;
                 own_bytes = own_bytes.saturating_add(held.bytes);
             }
             if other == service {
@@ -287,6 +289,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         if data >= SLOTS - Self::CONTROL_SLOTS
             || shared >= Self::SERVICE_SLOTS
             || owned >= Self::OWNER_SLOTS
+            || own >= Self::SERVICE_SLOTS
             || over(bytes, 4)
             || over(own_bytes, 3)
         {

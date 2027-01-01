@@ -441,6 +441,26 @@ fn one_owner_or_service_leaves_room_for_others_and_for_control() -> Result<()> {
     for receipt in first {
         schedule.cancel(receipt)?;
     }
+    // One owner spread over services still leaves room for another owner.
+    // The large unit keeps the byte limits out of it.
+    for services in [
+        &[Service::Object, Service::Keyed][..],
+        &[Service::Files, Service::Block, Service::Keyed],
+    ] {
+        let mut spread = Schedule::<[Access<u64>; 1], (), 64>::new(0, 1024)?;
+        let (last, first) = services.split_last().expect("services");
+        for (at, &service) in first.iter().enumerate() {
+            for key in 0..20 {
+                spread.register_canonical(whole(at as u64 * 20 + key, true), data(service, 1))?;
+            }
+        }
+        assert_eq!(
+            fill(&mut spread, data(*last, 1)).len(),
+            48 - 20 * first.len()
+        );
+        assert_eq!(fill(&mut spread, data(Service::Object, 2)).len(), 8);
+        assert_eq!(fill(&mut spread, Charge::CONTROL).len(), 8);
+    }
     // Bytes: one owner holds three largest requests, all data four.
     let large = |owner| Charge {
         bytes: 16,
