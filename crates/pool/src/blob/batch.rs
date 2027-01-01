@@ -76,7 +76,7 @@ pub(crate) fn materialize_and_store_extents(
                 });
             } else if let Some(ptr) = blob
                 .fabric()
-                .and_then(|f| f.cas_index().lookup_live_ptr(ContentId(chunk.hash.0)))
+                .and_then(|f| f.dedup_candidate(ContentId(chunk.hash.0)))
             {
                 if ptr.raw_len != chunk.logical {
                     return Err(Error::corruption("slab deduplicated chunk length differs"));

@@ -8,9 +8,11 @@ use super::{
     cas::CasIndex,
     cas_pins::SlabWritePinGuard,
     codec::DeltaIndex,
+    compaction::Listing,
+    format::SlabBinding,
     packer::{PackedStripe, StripePacker, replica_slab_prefix},
     reader::{ReadOpts, ReadStats, Reader},
-    topology::{PlacementPlan, plan_placement_with_policy},
+    topology::{PlacementPlan, plan_placement_for_binding},
     transport::ShardTransport,
     wal::MetaWal,
     writer::{StripeDir, StripeRecord},
@@ -20,7 +22,7 @@ use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
     slab::forward::MoveLedger,
-    slab::{ExtentPtr, Generation, SlabId, SlabLoc, SlabRef, StoreId},
+    slab::{ContentId, ExtentPtr, Generation, SlabId, SlabLoc, SlabRef, StoreId},
 };
 use model::{Error, Result, cache::ClockCache, cdc::FastCdcParams};
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
@@ -168,6 +170,8 @@ pub struct SlabFabric {
     pub(super) restore: Mutex<()>,
     /// Where the last pass over the shards of replaced disks stopped.
     pub(super) released_after: Mutex<Option<(ReplicaId, SlabRef, u8)>>,
+    /// How far the slab lists of the other members' disks are read.
+    pub(super) listing: Mutex<Listing>,
     pub(super) cached_volume_capacity: AtomicU64,
     pub(super) replica_prefix: u32,
     pub(super) next_local_seq: Arc<AtomicU32>,
@@ -178,10 +182,10 @@ pub struct SlabFabric {
     pub(super) packer: Mutex<StripePacker>,
     pub(super) compaction_packer: Mutex<Option<StripePacker>>,
     pub(super) slab_plans: Mutex<ClockCache<SlabRef, Arc<PlacementPlan>>>,
-    pub(super) slab_profiles: Mutex<HashMap<SlabRef, contracts::ops::StorageProfile>>,
     pub(super) retired_slabs: RwLock<HashSet<SlabRef>>,
     pub(super) abandoned_slabs: Mutex<HashMap<SlabRef, Arc<SlabLoc>>>,
     pub(super) superseded_shards: AtomicU64,
+    pub(super) unlinked_bytes: AtomicU64,
     pub(super) pending_deletes: Mutex<HashMap<SlabRef, Arc<SlabLoc>>>,
     pub(super) directory: Arc<StripeDir>,
     /// The order of every lane that shares this fabric.
@@ -204,7 +208,7 @@ impl SlabFabric {
             ));
         }
         let directory = Arc::new(StripeDir::new());
-        let cas = Arc::new(CasIndex::new());
+        let cas = Arc::new(CasIndex::new(Arc::clone(&directory)));
         let pending_deletes = Mutex::new(HashMap::new());
         let wal = match &config.meta_ring {
             Some((ring, store)) => Some(MetaWal::open_and_replay_ring(
@@ -265,16 +269,17 @@ impl SlabFabric {
             Arc::clone(&unhealthy_replicas),
             Arc::clone(&shared_config),
         );
-        let packer =
-            StripePacker::with_shared_seq(origin, replica_prefix, Arc::clone(&next_local_seq));
-        let replayed_slab_profiles = wal
-            .as_ref()
-            .map(MetaWal::slab_profiles_snapshot)
-            .unwrap_or_default();
+        let packer = StripePacker::with_shared_seq(
+            origin,
+            replica_prefix,
+            Arc::clone(&next_local_seq),
+            Arc::new(SlabBinding::General),
+        );
         let fabric = Self {
             config: shared_config,
             restore: Mutex::new(()),
             released_after: Mutex::default(),
+            listing: Mutex::default(),
             admission: RwLock::new(PlacementAdmission {
                 generation: PlacementGeneration::new(),
                 blocked: false,
@@ -290,10 +295,10 @@ impl SlabFabric {
             packer: Mutex::new(packer),
             compaction_packer: Mutex::new(None),
             slab_plans: Mutex::new(ClockCache::new(SLAB_PLAN_CACHE_CAPACITY)),
-            slab_profiles: Mutex::new(replayed_slab_profiles),
             retired_slabs: RwLock::new(reconciled.retired_slabs),
             abandoned_slabs: Mutex::new(reconciled.abandoned_slabs),
             superseded_shards: AtomicU64::new(0),
+            unlinked_bytes: AtomicU64::new(0),
             pending_deletes,
             directory,
             ledgers: Mutex::default(),
@@ -304,7 +309,11 @@ impl SlabFabric {
             origin,
             metrics: WriteMetrics::default(),
         };
+        fabric.forget_listing();
         fabric.load_forwards()?;
+        if fabric.wal.is_some() {
+            fabric.nominate_unpublished_tails()?;
+        }
         fabric.transport.bind_allocations(Arc::clone(&fabric.cas));
         // Best-effort startup replay of any physical shard deletes interrupted after MetaWal commit;
         // transient transport failures remain queued and retry idempotently on subsequent compactions.
@@ -332,10 +341,8 @@ impl SlabFabric {
             .as_ref()
             .ok_or_else(|| Error::Conflict("acquisition requires MetaWal".into()))?;
         self.checkpoint_wal_if_needed()?;
-        // The receipt keeps the pointer it was decided with; the pin follows moves.
-        let place = self.resolve(&ptr);
-        wal.pin_frame(&self.cas, &[place], true, Some((token, ptr)))?;
-        self.checkpoint_wal_if_needed()
+        wal.pin_frame(&self.cas, &[ptr], true, Some((token, ptr)))?;
+        Ok(())
     }
 
     pub fn acquisition_marker(&self, token: &[u8; 32]) -> Option<ExtentPtr> {
@@ -375,9 +382,25 @@ impl SlabFabric {
         }
         let cached_map = resolve_cluster_map(&targets, cluster_map)?;
         let fault_tolerance = usize::from(targets.len() >= 2);
+        // Each disk with whether it is silent; draining changes no content.
+        let health = |targets: &[ReplicaTarget]| -> BTreeMap<_, _> {
+            let disks = targets.iter();
+            disks.map(|t| (t.replica, t.unhealthy)).collect()
+        };
+        let before = health(&self.targets_snapshot());
+        let after = health(&targets);
         self.rotate_placement(|admission| {
             self.install_targets(admission, targets, cached_map, fault_tolerance, false);
         });
+        if before != after {
+            // A disk that is new or back may hold what no list showed.
+            let back: BTreeSet<_> = after
+                .iter()
+                .filter(|&(disk, &silent)| !silent && before.get(disk) != Some(&false))
+                .map(|(&disk, _)| disk)
+                .collect();
+            self.relist(&back);
+        }
         Ok(())
     }
 
@@ -526,6 +549,7 @@ impl SlabFabric {
             self.slab_plans.lock().clear();
             admission.advance(admission.blocked);
         });
+        self.forget_listing();
     }
 
     /// Held while new fragments on `disks` are published. A write placed on a
@@ -557,6 +581,22 @@ impl SlabFabric {
     /// Expose the underlying [`CasIndex`] for epoch/state diagnostics.
     pub fn cas_index(&self) -> &CasIndex {
         &self.cas
+    }
+
+    /// A copy of `content` that a write in the present scope may refer to instead of
+    /// storing it. A slab first met through a pointer is asked for what it was opened
+    /// for; a copy bound to a profile, or of unknown binding, never serves another write.
+    pub fn dedup_candidate(&self, content: ContentId) -> Option<ExtentPtr> {
+        if super::profile_write::active_profile_write_scope().is_some() {
+            return None;
+        }
+        self.cas.lookup_live_ptr(content).or_else(|| {
+            let unknown = self.cas.unknown_slabs(content);
+            unknown.into_iter().find_map(|slab| {
+                self.reader.discover_slab_directory(slab).ok()?;
+                self.cas.lookup_live_ptr(content)
+            })
+        })
     }
 
     /// Expose the underlying [`ReadCache`] for hit/miss/promotion checks.
@@ -668,53 +708,46 @@ impl SlabFabric {
         self.metrics.zero_extents.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn ensure_plan_for_slab(&self, slab_id: SlabRef) -> Result<Arc<PlacementPlan>> {
+    pub(super) fn ensure_plan_for_slab(
+        &self,
+        slab_id: SlabRef,
+        binding: &SlabBinding,
+    ) -> Result<Arc<PlacementPlan>> {
         let admission = self.admitted_placement()?;
-        self.plan_under_admission(slab_id, &admission)
+        self.plan_under_admission(slab_id, binding, &admission)
     }
 
     pub(super) fn plan_for_admission(
         &self,
         slab_id: SlabRef,
+        binding: &SlabBinding,
     ) -> Result<(PlacementGeneration, Arc<PlacementPlan>)> {
         let admission = self.admitted_placement()?;
-        let plan = self.plan_under_admission(slab_id, &admission)?;
+        let plan = self.plan_under_admission(slab_id, binding, &admission)?;
         Ok((admission.generation.clone(), plan))
     }
 
     fn plan_under_admission(
         &self,
         slab_id: SlabRef,
+        binding: &SlabBinding,
         admission: &PlacementAdmission,
     ) -> Result<Arc<PlacementPlan>> {
         if let Some(existing) = self.slab_plans.lock().get(&slab_id) {
             return Ok(Arc::clone(existing));
         }
-        let bound_profile = self.slab_profiles.lock().get(&slab_id).cloned();
         let plan = {
             let cfg = self.config.read();
             let (targets, map) =
                 placement_view(&admission.excluded, &cfg.targets, cfg.cluster_map.as_ref())?;
-            if let Some(storage_profile) = bound_profile.as_ref() {
-                Arc::new(super::topology::plan_placement_for_storage_profile(
-                    slab_id,
-                    &targets,
-                    map.as_deref(),
-                    cfg.primary_hint,
-                    cfg.fault_tolerance,
-                    storage_profile,
-                )?)
-            } else {
-                let policy = cfg.placement_policy.load();
-                Arc::new(plan_placement_with_policy(
-                    slab_id,
-                    &targets,
-                    map.as_deref(),
-                    cfg.primary_hint,
-                    cfg.fault_tolerance,
-                    &policy,
-                )?)
-            }
+            Arc::new(plan_placement_for_binding(
+                slab_id,
+                &targets,
+                map.as_deref(),
+                (cfg.primary_hint, cfg.fault_tolerance),
+                &cfg.placement_policy.load(),
+                binding,
+            )?)
         };
         let mut plans = self.slab_plans.lock();
         if let Some(existing) = plans.get(&slab_id) {
@@ -733,7 +766,7 @@ impl SlabFabric {
         if !packer.has_pending() {
             return Ok(None);
         }
-        let plan = self.ensure_plan_for_slab(packer.active_slab_id())?;
+        let plan = self.ensure_plan_for_slab(packer.active_slab_id(), packer.binding())?;
         let packed = packer.flush_with_profile(plan.profile)?;
         if let Some(packed) = &packed {
             slab_pins.pin(packed.header.slab_id)?;

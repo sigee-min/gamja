@@ -4,18 +4,18 @@
 use super::{
     format::{SegmentHeader, SlabDescribePayload, SlabShardStripeFrame, SlabShardStripeLocation},
     store::{SlabConfig, SlabFabric},
-    transport::{LocalSlabShard, ShardTransport},
+    transport::{Answer, LocalSlabShard, ShardTransport, Survey},
 };
 use arc_swap::ArcSwap;
 use contracts::{
     replication::ReplicaId,
-    slab::{SlabAppendItem, SlabRef, SlabShardIo},
+    slab::{MAX_SEGMENT_HEADER_BYTES, SLAB_LIST_PAGE, SlabAppendItem, SlabRef, SlabShardIo},
 };
 use model::{Error, ErrorKind, Result};
 use parking_lot::Mutex;
 use placement::{MediaClass, TierRole, replication::ReplicaTarget};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -208,16 +208,19 @@ impl BlockTransport {
     /// delete a fragment between admission and the disk operation.
     fn while_open<T>(
         &self,
+        copy: bool,
         slabs: impl IntoIterator<Item = SlabRef>,
         write: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let state = self.allocations.load();
         let projected = state.as_ref().map(|cas| cas.forwards.read());
-        if projected
-            .as_ref()
-            .is_some_and(|order| slabs.into_iter().any(|slab| order.retired(slab)))
-        {
-            return Err(Error::conflict("retired slab"));
+        if projected.as_ref().is_some_and(|order| {
+            slabs.into_iter().any(|slab| match copy {
+                true => order.retired(slab),
+                false => order.sealed(slab),
+            })
+        }) {
+            return Err(Error::conflict("the slab takes no new stripe"));
         }
         write()
     }
@@ -239,6 +242,23 @@ impl BlockTransport {
     }
 }
 
+impl BlockTransport {
+    fn write_one(&self, copy: bool, item: SlabAppendItem<'_>) -> Result<u64> {
+        self.while_open(copy, [item.slab_id], || {
+            let entry = self.healthy_entry(item.replica)?;
+            self.run_disk_op(&entry, || {
+                entry.slab_region.append_stripe(
+                    item.slab_id,
+                    item.shard_index,
+                    item.segment_header,
+                    item.stripe_header,
+                    item.data,
+                )
+            })
+        })
+    }
+}
+
 impl SlabShardIo for BlockTransport {
     fn append_stripe(
         &self,
@@ -249,22 +269,39 @@ impl SlabShardIo for BlockTransport {
         stripe_header: &[u8],
         data: &[u8],
     ) -> Result<u64> {
-        self.while_open([slab_id], || {
-            let entry = self.healthy_entry(replica)?;
-            self.run_disk_op(&entry, || {
-                entry.slab_region.append_stripe(
-                    slab_id,
-                    shard_index,
-                    segment_header,
-                    stripe_header,
-                    data,
-                )
-            })
-        })
+        let item = SlabAppendItem {
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        };
+        self.write_one(false, item)
+    }
+
+    fn copy_stripe(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabRef,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        let item = SlabAppendItem {
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        };
+        self.write_one(true, item)
     }
 
     fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
-        self.while_open(items.iter().map(|item| item.slab_id), || {
+        self.while_open(false, items.iter().map(|item| item.slab_id), || {
             let mut grouped: BTreeMap<ReplicaId, Vec<(usize, &SlabAppendItem<'_>)>> =
                 BTreeMap::new();
             for (idx, item) in items.iter().enumerate() {
@@ -317,7 +354,7 @@ impl SlabShardIo for BlockTransport {
         offset: u64,
         data: &[u8],
     ) -> Result<()> {
-        self.while_open([slab_id], || {
+        self.while_open(true, [slab_id], || {
             let entry = self.healthy_entry(replica)?;
             self.run_disk_op(&entry, || {
                 entry
@@ -333,7 +370,7 @@ impl ShardTransport for BlockTransport {
         self.allocations.store(Some(cas));
     }
 
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<()> {
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<u64> {
         let entry = self.healthy_entry(replica)?;
         self.run_disk_op(&entry, || {
             entry.slab_region.delete_shard(slab_id, shard_index)
@@ -342,6 +379,17 @@ impl ShardTransport for BlockTransport {
 
     fn is_local_disk(&self, replica: ReplicaId) -> bool {
         self.owns_replica(replica)
+    }
+
+    fn survey_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Answer> {
+        // Read before the stripes: projecting a seal waits for every write that
+        // was admitted without it, and later ones are refused.
+        let state = self.allocations.load();
+        let sealed = state
+            .as_ref()
+            .is_some_and(|cas| cas.forwards.read().sealed(slab_id));
+        let found = self.describe_slab(replica, slab_id)?;
+        Ok(Answer::Held(Survey { sealed, found }))
     }
 
     fn describe_slab(
@@ -360,11 +408,12 @@ impl ShardTransport for BlockTransport {
             return Ok(None);
         }
         shards.sort_unstable_by_key(|(idx, _)| *idx);
-        let mut location = None;
+        let mut opening = None;
         let mut stripes = Vec::new();
         for (shard_idx, written_bytes) in shards {
+            let at = (slab_id, shard_idx, written_bytes);
             let Some(seg_buf) =
-                self.read_len_prefixed_slot(&entry, slab_id, shard_idx, 0, written_bytes)?
+                self.read_len_prefixed_slot(&entry, at, 0, MAX_SEGMENT_HEADER_BYTES)?
             else {
                 continue;
             };
@@ -374,13 +423,11 @@ impl ShardTransport for BlockTransport {
             if seg_hdr.slab_id != slab_id || seg_hdr.shard_index != shard_idx {
                 continue;
             }
-            if location.is_none() {
-                location = Some(seg_hdr.location);
+            if opening.is_none() {
+                opening = Some((seg_hdr.location, seg_hdr.binding));
             }
             let mut pos = 4 + (seg_buf.len() as u64);
-            while let Some(frame_buf) =
-                self.read_len_prefixed_slot(&entry, slab_id, shard_idx, pos, written_bytes)?
-            {
+            while let Some(frame_buf) = self.read_len_prefixed_slot(&entry, at, pos, 4096)? {
                 let Ok(frame) = SlabShardStripeFrame::decode(&frame_buf) else {
                     break;
                 };
@@ -397,13 +444,24 @@ impl ShardTransport for BlockTransport {
                 pos = next_pos;
             }
         }
-        let Some(loc) = location else {
+        let Some((location, binding)) = opening else {
             return Ok(None);
         };
         Ok(Some(SlabDescribePayload {
-            location: loc,
+            location,
+            binding,
             stripes,
         }))
+    }
+
+    fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {
+        let shards = self.healthy_entry(replica)?.slab_region.list_shards();
+        let above: BTreeSet<SlabRef> = shards
+            .into_iter()
+            .map(|(slab, _, _)| slab)
+            .filter(|&slab| slab > after)
+            .collect();
+        Ok(above.into_iter().take(SLAB_LIST_PAGE).collect())
     }
 
     fn is_healthy(&self, replica: ReplicaId) -> bool {
@@ -422,10 +480,9 @@ impl BlockTransport {
     fn read_len_prefixed_slot(
         &self,
         entry: &BlockDiskEntry,
-        slab_id: SlabRef,
-        shard_idx: u8,
+        (slab_id, shard_idx, written_bytes): (SlabRef, u8, u64),
         pos: u64,
-        written_bytes: u64,
+        max: usize,
     ) -> Result<Option<Vec<u8>>> {
         if pos + 4 > written_bytes {
             return Ok(None);
@@ -440,7 +497,7 @@ impl BlockTransport {
             Err(err) => return Err(err),
         };
         let len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]) as usize;
-        if len == 0 || len > 4096 || pos + 4 + (len as u64) > written_bytes {
+        if len == 0 || len > max || pos + 4 + (len as u64) > written_bytes {
             return Ok(None);
         }
         match self.run_disk_op(entry, || {

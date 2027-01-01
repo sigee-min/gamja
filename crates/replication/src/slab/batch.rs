@@ -11,7 +11,7 @@ use super::{
     store::{SLAB_STREAM_WINDOW_BYTES, SLAB_STREAM_WINDOW_CHUNKS, SlabFabric},
 };
 use bytes::Bytes;
-use contracts::slab::{Codec, ContentId, ExtentPtr, MAX_CHUNK_BYTES, SlabPort};
+use contracts::slab::{BasePtr, Codec, ContentId, ExtentPtr, MAX_CHUNK_BYTES, SlabPort};
 use model::{Error, Result, cdc::Sketch, exec::global_fanout_pool};
 use std::{
     collections::{HashMap, HashSet},
@@ -48,7 +48,7 @@ struct MissArenaJob {
 struct StagedBatch {
     stripes: Vec<PackedStripe>,
     base_candidates: Vec<usize>,
-    delta_bases: HashSet<ContentId>,
+    delta_bases: HashSet<BasePtr>,
 }
 
 impl SlabFabric {
@@ -61,12 +61,12 @@ impl SlabFabric {
         }
 
         // Stage A/B (`C-1`): Single fused pass: bounds -> `is_all_zero` (0 BLAKE3) ->
-        // `ContentId::from_bytes` -> intra-batch dedup -> `cas.pin_n`.
+        // `ContentId::from_bytes` -> intra-batch dedup -> `cas.hold`.
         let mut unique_items: Vec<UniqueBatchChunk<'_>> = Vec::with_capacity(chunks.len());
         let mut seen: HashMap<ContentId, usize> = HashMap::with_capacity(chunks.len());
         let mut order: Vec<OrderSlot> = Vec::with_capacity(chunks.len());
         let mut resolved: Vec<Option<ExtentPtr>> = Vec::with_capacity(chunks.len());
-        let mut hit_indices: Vec<usize> = Vec::new();
+        let mut hits: Vec<(usize, ExtentPtr)> = Vec::new();
         let mut miss_indices: Vec<usize> = Vec::new();
 
         for &(raw, sketch) in chunks {
@@ -89,9 +89,9 @@ impl SlabFabric {
             let u_idx = unique_items.len();
             seen.insert(cid, u_idx);
             resolved.push(None);
-            if let Some(hit) = self.cas.lookup_live_ptr(cid) {
+            if let Some(hit) = self.dedup_candidate(cid) {
                 self.writable(hit.slab_id)?;
-                hit_indices.push(u_idx);
+                hits.push((u_idx, hit));
             } else {
                 self.settled(cid)?;
                 miss_indices.push(u_idx);
@@ -106,27 +106,19 @@ impl SlabFabric {
         }
 
         let mut committed_hit_rollback: Vec<ExtentPtr> = Vec::new();
-        if !hit_indices.is_empty() {
-            let reqs: Vec<(usize, ContentId, u64)> = hit_indices
+        if !hits.is_empty() {
+            let reqs: Vec<(usize, ExtentPtr, u64)> = hits
                 .iter()
-                .map(|&u_idx| {
-                    (
-                        u_idx,
-                        unique_items[u_idx].cid,
-                        u64::from(unique_items[u_idx].ref_delta),
-                    )
-                })
+                .map(|&(u_idx, hit)| (u_idx, hit, u64::from(unique_items[u_idx].ref_delta)))
                 .collect();
             let (pinned, vanished) = if let Some(wal) = &self.wal {
                 self.checkpoint_wal_if_needed()?;
-                let res = wal.apply_pin_hits(&self.cas, &reqs)?;
-                self.checkpoint_wal_if_needed()?;
-                res
+                wal.apply_pin_hits(&self.cas, &reqs)?
             } else {
                 let mut pinned = Vec::with_capacity(reqs.len());
                 let mut vanished = Vec::new();
-                for (u_idx, cid, count) in reqs {
-                    if let Some(ptr) = self.cas.pin_n(cid, count) {
+                for (u_idx, hit, count) in reqs {
+                    if let Some(ptr) = self.cas.hold(&hit, count) {
                         pinned.push((u_idx, ptr, count));
                     } else {
                         vanished.push(u_idx);
@@ -180,10 +172,8 @@ impl SlabFabric {
         // durable WAL refcounts until `MetaWal` publication completes; if a base was already
         // lost between encoding windows, drop the stale stripes and re-stage standalone chunks.
         // A base in a closed slab is as lost as a released one.
-        let open = staged.delta_bases.iter().all(|&base| {
-            let held = self.cas.entry_ptr(base);
-            held.is_some_and(|held| self.writable(held.slab_id).is_ok())
-        });
+        let mut bases = staged.delta_bases.iter();
+        let open = bases.all(|base| self.writable(base.slab_id).is_ok());
         let pinned = open.then(|| self.cas.try_pin_live_bases(&staged.delta_bases));
         let (staged, base_pin_guard) = match pinned.flatten() {
             Some(guard) => (staged, Some(guard)),
@@ -215,7 +205,6 @@ impl SlabFabric {
         let mut committed_ptrs: Vec<(ExtentPtr, u64)> = Vec::new();
         let commit_res = self.commit_packed_stripes_batch(
             staged.stripes,
-            &[],
             epoch_at_probe,
             max_slab_bytes,
             (&mut resolved, &mut committed_ptrs),
@@ -302,60 +291,46 @@ impl SlabFabric {
         (resolved, slab_pins): (&mut [Option<ExtentPtr>], &mut SlabWritePinGuard<'_>),
         staged: &mut StagedBatch,
     ) -> Result<()> {
-        let mut packer = self.packer.lock();
-        self.ensure_open_packer_slab(&mut packer);
-        let result = (|| -> Result<()> {
-            for item in encoded {
-                let unique = &unique_items[item.unique_idx];
-                match item.encoded {
-                    EncodedChunk::Zero { raw_len } => {
-                        resolved[item.unique_idx] = Some(ExtentPtr::zero(raw_len));
+        let mut chunks = Vec::new();
+        for item in encoded {
+            let unique = &unique_items[item.unique_idx];
+            match item.encoded {
+                EncodedChunk::Zero { raw_len } => {
+                    resolved[item.unique_idx] = Some(ExtentPtr::zero(raw_len));
+                }
+                EncodedChunk::Payload {
+                    codec,
+                    stored_bytes,
+                    raw_len,
+                    delta_base,
+                } => {
+                    if let Some(base) = delta_base {
+                        staged.delta_bases.insert(base);
                     }
-                    EncodedChunk::Payload {
+                    if codec == Codec::Zstd
+                        && delta_base.is_none()
+                        && raw_len >= 4096
+                        && unique.sketch != Sketch::ZERO
+                    {
+                        staged.base_candidates.push(item.unique_idx);
+                    }
+                    chunks.push(StagedChunk {
+                        content_id: unique.cid,
                         codec,
-                        stored_bytes,
                         raw_len,
+                        stored_len: stored_bytes.len() as u32,
                         delta_base,
-                    } => {
-                        if let Some(base) = delta_base {
-                            staged.delta_bases.insert(base.content_id);
-                        }
-                        if codec == Codec::Zstd
-                            && delta_base.is_none()
-                            && raw_len >= 4096
-                            && unique.sketch != Sketch::ZERO
-                        {
-                            staged.base_candidates.push(item.unique_idx);
-                        }
-                        let chunk = StagedChunk {
-                            content_id: unique.cid,
-                            codec,
-                            raw_len,
-                            stored_len: stored_bytes.len() as u32,
-                            delta_base,
-                            stored_bytes,
-                            unique_idx: item.unique_idx as u32,
-                            refs: unique.ref_delta,
-                        };
-                        let plan = self.ensure_plan_for_slab(packer.active_slab_id())?;
-                        if let Some(packed) = packer.push_chunk(chunk, plan.profile)? {
-                            slab_pins.pin(packed.header.slab_id)?;
-                            staged.stripes.push(packed);
-                        }
-                    }
+                        stored_bytes,
+                        unique_idx: item.unique_idx as u32,
+                        refs: unique.ref_delta,
+                    });
                 }
             }
-            // A rotation can leave a tail even after staging a full-stripe prefix.
-            // Flush it privately before releasing the shared packer.
-            if let Some(packed) = self.take_packer_flush(&mut packer, slab_pins)? {
-                staged.stripes.push(packed);
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            packer.discard_pending();
         }
-        result
+        let mut packer = self.packer.lock();
+        let stripes = self.pack_chunks(&mut packer, chunks, slab_pins)?;
+        staged.stripes.extend(stripes);
+        Ok(())
     }
 
     fn pre_encode_window(
@@ -474,7 +449,7 @@ fn encode_for_batch(
     allow_delta: bool,
 ) -> Result<PreEncodedChunk> {
     let encoded = encode_chunk(raw, sketch, delta_index, |base_ptr| {
-        allow_delta && cas.is_live_base(base_ptr.content_id)
+        allow_delta && cas.is_live_base(base_ptr)
     })?;
     Ok(PreEncodedChunk {
         unique_idx,

@@ -64,7 +64,7 @@ impl Chunk {
         let bytes = raw.as_slice();
         let logical = model::binary::checked_u32_len(bytes.len(), "blob_chunk_logical_bytes")?;
         let hash = ChunkId::from_bytes(bytes);
-        if let Some(ptr) = fabric.and_then(|f| f.cas_index().lookup_live_ptr(ContentId(hash.0))) {
+        if let Some(ptr) = fabric.and_then(|f| f.dedup_candidate(ContentId(hash.0))) {
             if ptr.raw_len != logical {
                 return Err(Error::corruption(
                     "hash collision or incorrect native deduplication candidate",

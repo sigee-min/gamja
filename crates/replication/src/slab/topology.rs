@@ -1,7 +1,7 @@
 //! Adaptive topology erasure profile selector and Primary `Shard-0` affinity placement.
 #![forbid(unsafe_code)]
 
-use super::format::{ErasureProfile, SLAB_STRIPE_ALIGN_BYTES};
+use super::format::{ErasureProfile, SLAB_STRIPE_ALIGN_BYTES, SlabBinding};
 use contracts::{
     replication::{ErasurePolicy, ErasureScheme, ReplicaId},
     slab::{ShardLoc, SlabLoc, SlabRef},
@@ -16,6 +16,7 @@ pub struct PlacementPlan {
     pub profile: ErasureProfile,
     pub write_quorum: usize,
     pub location: Arc<SlabLoc>,
+    pub binding: Arc<SlabBinding>,
     pub targets: Vec<ReplicaTarget>,
 }
 
@@ -189,6 +190,7 @@ pub fn plan_placement_with_policy(
         profile,
         write_quorum,
         location,
+        binding: Arc::new(SlabBinding::General),
         targets: chosen,
     })
 }
@@ -217,6 +219,7 @@ pub fn plan_placement_for_storage_profile(
         ));
     }
     let policy = PlacementPolicy::from_storage_profile(storage_profile)?;
+    let binding = Arc::new(SlabBinding::Profile(storage_profile.clone()));
     if matches!(
         storage_profile.protection,
         contracts::ops::StorageProtectionPolicy::Adaptive
@@ -241,7 +244,7 @@ pub fn plan_placement_for_storage_profile(
         } else {
             std::borrow::Cow::Borrowed(targets)
         };
-        let plan = plan_placement_with_policy(
+        let mut plan = plan_placement_with_policy(
             slab_id,
             &effective_targets,
             cluster_map,
@@ -266,6 +269,7 @@ pub fn plan_placement_for_storage_profile(
             ));
         }
         verify_disjoint_plan_targets(&plan.targets)?;
+        plan.binding = binding;
         return Ok(plan);
     }
 
@@ -401,8 +405,39 @@ pub fn plan_placement_for_storage_profile(
         profile: erasure_profile,
         write_quorum,
         location,
+        binding,
         targets: chosen,
     })
+}
+
+/// Plan `slab_id` for what it is opened for: a bound slab by its own profile,
+/// any other by the present policy.
+pub(super) fn plan_placement_for_binding(
+    slab_id: SlabRef,
+    targets: &[ReplicaTarget],
+    cluster_map: Option<&ClusterMap>,
+    (primary_hint, fault_tolerance): (Option<ReplicaId>, usize),
+    policy: &PlacementPolicy,
+    binding: &SlabBinding,
+) -> Result<PlacementPlan> {
+    match binding {
+        SlabBinding::General => plan_placement_with_policy(
+            slab_id,
+            targets,
+            cluster_map,
+            primary_hint,
+            fault_tolerance,
+            policy,
+        ),
+        SlabBinding::Profile(profile) => plan_placement_for_storage_profile(
+            slab_id,
+            targets,
+            cluster_map,
+            primary_hint,
+            fault_tolerance,
+            profile,
+        ),
+    }
 }
 
 fn targets_with_known_backing(targets: &[ReplicaTarget]) -> std::borrow::Cow<'_, [ReplicaTarget]> {

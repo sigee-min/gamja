@@ -117,6 +117,16 @@ async fn dispatch_extension_route(
         remote_addr: _,
         body,
     } = request;
+    // The turn lasts as long as the work, whoever stops waiting for it.
+    let turn = match route.gate() {
+        Some(gate) => match gate.enter().await {
+            Ok(turn) => Some(turn),
+            Err(busy) => {
+                return reject_pre_body(body, response(200, Bytes::from_static(busy))).await;
+            }
+        },
+        None => None,
+    };
     let (mut prepared, payload) = super::super::or_reply!(
         work::prepare_message_bytes(body, state, route.io_class(), route.max_body_bytes()).await
     );
@@ -147,7 +157,11 @@ async fn dispatch_extension_route(
     let limit = state.config.request_timeout;
     let outcome = if let Some(panicked) = route.blocking_polls() {
         // The task owns the permit and runs to the end, whoever stops waiting for it.
-        let task = tokio::spawn(poll_on_blocking_pool(prepared, future, panicked));
+        let work = poll_on_blocking_pool(prepared, future, panicked);
+        let task = tokio::spawn(async move {
+            let _turn = turn;
+            work.await
+        });
         timeout(limit, task).await.map(|done| {
             done.unwrap_or_else(|_| Err(Error::OutcomeUnknown("RPC task failed".into())))
         })

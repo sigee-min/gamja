@@ -2,11 +2,14 @@
 
 mod cycle;
 mod execute;
+pub(super) use execute::Pass;
+pub(in crate::gc::online) use execute::mark_pending;
 
 use super::OnlineGcEngine;
 use crate::gc::online::AdaptiveThresholdTier;
 use contracts::agent::{OnlineGcReport, OnlineGcRequest};
 use model::{Error, Result, io};
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use volume::SegmentRef;
 
@@ -25,6 +28,11 @@ pub(super) struct CompactionSummary {
     pub(super) slab_reclaimed_bytes: u64,
     pub(super) pruned_manifest_blocks: u64,
     pub(super) released_slab_extents: u64,
+    pub(super) partial_dead_bytes: u64,
+    /// Slabs left without a size, by reason.
+    pub(super) unsized_slabs: BTreeMap<&'static str, u64>,
+    pub(super) held: BTreeMap<&'static str, u64>,
+    pub(super) roots: BTreeMap<&'static str, u64>,
     pub(super) cas_skipped: u64,
 }
 

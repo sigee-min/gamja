@@ -28,7 +28,6 @@ impl MetaWal {
         let mut st = self.state.lock();
         self.write_and_sync(&mut st, w.as_bytes())?;
         st.resolve_reservations([slab_id]);
-        st.slab_profiles.remove(&slab_id);
         pending_deletes.lock().remove(&slab_id);
         Ok(())
     }

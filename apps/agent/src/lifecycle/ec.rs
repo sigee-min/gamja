@@ -2,7 +2,6 @@ use super::cluster::ReplicationCluster;
 use contracts::{
     agent::{MaintenanceKind, SealSegmentReport, SealSegmentRequest},
     replication::ReconcileReport,
-    slab::SlabPort,
 };
 use model::Result;
 
@@ -18,14 +17,14 @@ impl ReplicationCluster {
         self.require_active_primary()?;
         let _maint = (!req.dry_run).then(|| self.enter_maintenance(MaintenanceKind::AutoSealer));
         let _guard = self.locks.auto_seal_lock.lock();
-        self.seal_active_and_compact(req.dry_run)
+        self.seal_active(req.dry_run)
     }
 
     pub fn trigger_auto_seal(&self) -> Result<SealSegmentReport> {
         self.require_active_primary()?;
         let _maint = self.enter_maintenance(MaintenanceKind::AutoSealer);
         let _guard = self.locks.auto_seal_lock.lock();
-        self.seal_active_and_compact(false)
+        self.seal_active(false)
     }
 
     pub fn try_auto_seal_tick(&self) -> Result<Option<SealSegmentReport>> {
@@ -36,10 +35,10 @@ impl ReplicationCluster {
             return Ok(None);
         };
         let _maint = self.enter_maintenance(MaintenanceKind::AutoSealer);
-        self.seal_active_and_compact(false).map(Some)
+        self.seal_active(false).map(Some)
     }
 
-    fn seal_active_and_compact(&self, dry_run: bool) -> Result<SealSegmentReport> {
+    fn seal_active(&self, dry_run: bool) -> Result<SealSegmentReport> {
         if dry_run {
             let slabs = self.engines.slab_fabric.directory().slab_count();
             return Ok(SealSegmentReport::dry_run(
@@ -55,7 +54,7 @@ impl ReplicationCluster {
                 return Err(err);
             }
         };
-        // Counted before compaction, which can fail or already remove the slab just sealed.
+        // Counted here: the collector moves a sealed slab on a later pass.
         let sealed_stripes = self
             .engines
             .slab_fabric
@@ -74,18 +73,9 @@ impl ReplicationCluster {
             stats.sealed_bytes_total = stats.sealed_bytes_total.saturating_add(bytes_sealed);
             stats.last_seal_unix_ms = self.engines.clock.now_ms();
         }
-        let compact = match self.engines.slab_fabric.compact() {
-            Ok(rep) => rep,
-            Err(err) => {
-                self.repair.auto_seal_stats.lock().errors_total += 1;
-                return Err(err);
-            }
-        };
         Ok(SealSegmentReport {
             segments_sealed,
             bytes_sealed,
-            compacted_slabs: compact.compacted_slabs as u64,
-            reclaimed_bytes: compact.reclaimed_bytes,
             inventory: None,
         })
     }

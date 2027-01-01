@@ -306,6 +306,12 @@ impl SlabRpcHandler for CountingSlabHandler {
     fn describe_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Vec<u8>> {
         self.inner.describe_slab(replica, slab_id)
     }
+    fn survey_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Vec<u8>> {
+        self.inner.survey_slab(replica, slab_id)
+    }
+    fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {
+        self.inner.list_slabs(replica, after)
+    }
 }
 
 struct TcpSlabClientTransport {
@@ -378,7 +384,7 @@ impl SlabShardIo for TcpSlabClientTransport {
 }
 
 impl ShardTransport for TcpSlabClientTransport {
-    fn delete_shard(&self, _: ReplicaId, _: SlabRef, _: u8) -> Result<()> {
+    fn delete_shard(&self, _: ReplicaId, _: SlabRef, _: u8) -> Result<u64> {
         Err(Error::NotFound)
     }
     fn describe_slab(
@@ -903,7 +909,12 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             Err(Error::OutcomeUnknown(_))
         ));
         assert!(matches!(
-            peer.append_batch(&[it(rr, 2, &[0u8; 4097], b"p0")]),
+            peer.append_batch(&[it(
+                rr,
+                2,
+                &[0u8; contracts::slab::MAX_SEGMENT_HEADER_BYTES + 1],
+                b"p0"
+            )]),
             Err(Error::InvalidArgument(_))
         ));
         let rpc_svc = gamja_agent::runtime::SlabRpcService::new(

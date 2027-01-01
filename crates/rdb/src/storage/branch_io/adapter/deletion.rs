@@ -114,9 +114,8 @@ impl RdbBranchAdapter<'_> {
             .transpose()
             .map_err(Error::backend)?;
         let port = self.engine.store_router.durability_for_store(&store)?;
-        let slab = self.engine.slab.as_ref();
         for (prefix, is_ohist) in &prefixes {
-            delete_overlay_prefix_with_toast(port.as_ref(), &store, prefix, *is_ohist, slab)?;
+            delete_overlay_prefix_with_toast(port.as_ref(), &store, prefix, *is_ohist)?;
         }
         self.commit(
             &store,
@@ -130,7 +129,7 @@ impl RdbBranchAdapter<'_> {
             ],
         )?;
         pin_cache_for_store(store.id()).note_pin_deleted();
-        prune_unpinned_rdb_history_durable(&writer, &store, slab, port.as_ref(), floor)?;
+        prune_unpinned_rdb_history_durable(&writer, &store, port.as_ref(), floor)?;
         drop(writer);
         if let Some((db, indexes)) = cleanup {
             self.engine

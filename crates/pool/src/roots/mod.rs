@@ -53,13 +53,19 @@ pub fn visit_filesystem_live_receipts(
     source: &volume::Snapshot,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
-    visit_filesystem_catalogue(source, &mut |dataset| {
-        let transaction =
-            volume::kv::Database::read_from_snapshot(source.try_clone()?, &namespace(dataset))?;
-        filesystem::roots::visit_snapshot_receipts(&transaction, dataset, &mut |root| {
-            emit(RootReference {
-                receipt: root.receipt,
-            })
+    visit_filesystem_catalogue(source, &mut |dataset| visit_dataset(source, dataset, emit))
+}
+
+fn visit_dataset(
+    source: &volume::Snapshot,
+    dataset: DatasetId,
+    emit: &mut dyn FnMut(RootReference) -> Result<()>,
+) -> Result<()> {
+    let transaction =
+        volume::kv::Database::read_from_snapshot(source.try_clone()?, &namespace(dataset))?;
+    filesystem::roots::visit_snapshot_receipts(&transaction, dataset, &mut |root| {
+        emit(RootReference {
+            receipt: root.receipt,
         })
     })
 }
@@ -78,23 +84,78 @@ pub fn visit_live_receipts(
     source: &volume::Snapshot,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
-    if source
-        .get_with(FORMAT_KEY, |raw| format::check(Some(raw)))?
-        .is_none()
-    {
-        format::check(None)?;
-    }
-    let pins = PinBounds::read(source)?;
-    crate::branch::visit_branch_owned_receipts(source, pins.branch.is_some(), emit)?;
-    crate::backup::worm::roots::visit_worm_lock_receipts(source, emit)?;
-    visit_pinned_stage_receipts(source, pins, emit)?;
-    visit_projection_live_receipts(source, emit)?;
-    for namespace in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
-        let transaction = volume::kv::Database::read_from_snapshot(source.try_clone()?, namespace)?;
-        filesystem::metadata::visit_snapshot_receipts(&transaction, &mut |receipt| {
-            emit(RootReference { receipt })
-        })?;
-    }
-    visit_filesystem_live_receipts(source, emit)?;
+    let mut cursor = ReceiptCursor::default();
+    while !cursor.step(source, &mut |_, root| emit(root))? {}
     Ok(())
+}
+
+/// Advance a single root domain, then one filesystem registration per step.
+#[derive(Default)]
+pub(crate) struct ReceiptCursor {
+    domain: usize,
+    pins: PinBounds,
+    objects: filesystem::metadata::ReceiptCursor,
+    after: Option<Vec<u8>>,
+}
+impl ReceiptCursor {
+    pub(crate) fn step(
+        &mut self,
+        source: &volume::Snapshot,
+        emit: &mut dyn FnMut(&'static str, RootReference) -> Result<()>,
+    ) -> Result<bool> {
+        match self.domain {
+            0 => {
+                if source
+                    .get_with(FORMAT_KEY, |raw| format::check(Some(raw)))?
+                    .is_none()
+                {
+                    format::check(None)?;
+                }
+                self.pins = PinBounds::read(source)?;
+                crate::branch::visit_branch_owned_receipts(
+                    source,
+                    self.pins.branch.is_some(),
+                    &mut |r| emit("branch", r),
+                )?;
+            }
+            1 => crate::backup::worm::roots::visit_worm_lock_receipts(source, &mut |r| {
+                emit("worm", r)
+            })?,
+            2 => pinned::visit_pinned_committed_stages(source, self.pins, &mut |p| {
+                emit(
+                    p.domains.reason(),
+                    RootReference {
+                        receipt: p.stage.receipt(p.dataset, p.operation)?,
+                    },
+                )
+            })?,
+            3 => visit_projection_live_receipts(source, &mut |r| emit("projection", r))?,
+            4 | 5 => {
+                let namespace =
+                    [b"metadata".as_slice(), b"system_metadata".as_slice()][self.domain - 4];
+                let transaction =
+                    volume::kv::Database::read_from_snapshot(source.try_clone()?, namespace)?;
+                if !self.objects.step(&transaction, &mut |receipt| {
+                    emit("metadata", RootReference { receipt })
+                })? {
+                    return Ok(false);
+                }
+                self.objects = Default::default();
+            }
+            _ => {
+                let page = source.scan_prefix(CATALOGUE, self.after.as_deref(), 1)?;
+                for (key, value) in &page.entries {
+                    visit_dataset(
+                        source,
+                        decode_filesystem_catalogue_entry(key, value)?,
+                        &mut |r| emit("filesystem", r),
+                    )?;
+                }
+                self.after = page.next_cursor.clone();
+                return Ok(self.after.is_none());
+            }
+        }
+        self.domain += 1;
+        Ok(false)
+    }
 }

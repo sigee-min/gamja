@@ -5,9 +5,8 @@ use crate::{
     exec::RdbEngine,
     storage::{
         branch_io::{
-            LogicalMutation, ReclaimFence, ReclaimPage, Retirement, StoreCommitGuard,
-            has_reclaim_page, preflight, prune_history, prune_unpinned_rdb_history_durable,
-            scan_prefix_all, store_commit_lock,
+            LogicalMutation, ReclaimFence, ReclaimPage, Retirement, StoreCommitGuard, preflight,
+            prune_history, prune_unpinned_rdb_history_durable, scan_prefix_all, store_commit_lock,
         },
         keys::{
             index_prefix, is_rdb_row_key, table_all_indexes_prefix, table_row_prefix,
@@ -132,22 +131,6 @@ impl RdbEngine {
         }
     }
 
-    pub(super) fn drain_reclaim(
-        &self,
-        store: &Store,
-        fence: &mut ReclaimFence<'_>,
-    ) -> model::Result<()> {
-        if has_reclaim_page(
-            store,
-            contracts::slab::release_intent::RELEASE_INTENT_PREFIX,
-            None,
-        )? {
-            fence
-                .run(|_| volume::drain_slab_release_intents(store, self.slab.as_ref()).map(drop))?;
-        }
-        Ok(())
-    }
-
     pub(super) fn reclaim_main_prefixes(
         &self,
         guard: Option<&StoreCommitGuard<'_>>,
@@ -157,7 +140,7 @@ impl RdbEngine {
         fence: &mut ReclaimFence<'_>,
     ) -> RdbResult<()> {
         let durability = self.store_router.durability_for_store(store)?;
-        let (dur, slab) = (durability.as_ref(), self.slab.as_ref());
+        let dur = durability.as_ref();
         if pins_active || fence.checkpoint.is_some() {
             // The serialized commit preserves pinned pre-images and can
             // atomically publish signed progress alongside release intents.
@@ -192,10 +175,9 @@ impl RdbEngine {
                             .map(drop)
                             .map_err(model::Error::backend)
                     })?;
-                    self.drain_reclaim(store, fence)?;
                 }
                 if !pins_active {
-                    prune_history(guard, store, slab, dur, None, prefix, fence)?;
+                    prune_history(guard, store, dur, None, prefix, fence)?;
                 }
             }
             return Ok(());
@@ -216,14 +198,12 @@ impl RdbEngine {
                     }
                     ops.push(KvOp::Delete(k));
                 }
-                if retired.commit(store, dur, 0, &snap, &ops, None)? {
-                    volume::drain_slab_release_intents(store, slab)?;
-                }
+                retired.commit(store, dur, 0, &snap, &ops, None)?;
             }
         }
         // Also prune any residual unpinned RDB history keys + TOAST extents.
         let guard = guard.ok_or_else(|| model::Error::conflict("missing history guard"))?;
-        prune_unpinned_rdb_history_durable(guard, store, slab, dur, None)?;
+        prune_unpinned_rdb_history_durable(guard, store, dur, None)?;
         Ok(())
     }
 
@@ -253,7 +233,6 @@ impl RdbEngine {
                     None,
                 )?;
                 remaining = &remaining[count..];
-                volume::drain_slab_release_intents(store, self.slab.as_ref())?;
             }
         }
         Ok(())

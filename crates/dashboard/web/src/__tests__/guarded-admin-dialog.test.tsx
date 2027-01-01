@@ -277,8 +277,8 @@ const SAID: [AdminOpAction, en: RegExp, ko: RegExp, enRow?: string, koRow?: stri
   ['repl_reconcile', /^node-2 checks .* rebuilds shards/, /^node-2 노드가 .* 샤드를 다시 만듭니다/],
   ['gc_trigger', /nothing uses any more is deleted for good/, /더 이상 쓰이지 않는 데이터를 영구 삭제/, 'Time limit10 min', '제한 시간10분'],
   ['gc_trigger', /^Test run: nothing is deleted/, /^시험 실행이므로 아무것도 삭제하지 않습니다/, 'Time limit5 s', '제한 시간5초'],
-  ['seal_segment', /^node-2 permanently closes the data segment that is active when this action runs\. .*different one than now.*compacts closed segments.*less than half/, /실행되는 시점에 node-2 노드에서 활성 상태인 .*지금과 다른 세그먼트일 수 있습니다.*절반이 안 되는/],
-  ['seal_segment', /^Test run: no segment is closed and nothing is compacted\. node-2 only reports/, /^시험 실행이므로 세그먼트를 닫거나 정리하지 않습니다\. node-2 노드가/],
+  ['seal_segment', /^node-2 permanently closes the data segment that is active when this action runs\. .*different one than now.*freed later by garbage collection/, /실행되는 시점에 node-2 노드에서 활성 상태인 .*지금과 다른 세그먼트일 수 있습니다.*가비지 컬렉션이 회수/],
+  ['seal_segment', /^Test run: no segment is closed\. node-2 only reports/, /^시험 실행이므로 세그먼트를 닫지 않습니다\. node-2 노드가/],
   ['device_op', /^node-2 uses all the space of device 1\./, /장치 1의 전체 공간을 사용합니다/],
   ['device_op', /^Device 1 of node-2 grows to 9,007,199,254,740,993 bytes/, /장치 1 크기를 9,007,199,254,740,993바이트로 늘립니다/],
   ['device_op', /spare device 0, which must be blank/, /예비 장치 0에 .* 비어 있어야 합니다/],
@@ -440,7 +440,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     });
   });
 
-  const NONE = { segments_sealed: '0', bytes_sealed: '0', compacted_slabs: '0', reclaimed_bytes: '0', inventory: null };
+  const NONE = { segments_sealed: '0', bytes_sealed: '0', inventory: null };
   const FOUND = { indexed_slabs: '48', sealed_slabs_total: '9007199254740993', sealed_bytes_total: '18446744073709551615' };
   const askToSeal = (dry_run: boolean, previewed = dry_run) =>
     openServerDialog({ ...SERVER_PREVIEW, action: 'seal_segment', impact: { dry_run: previewed } }, { action: 'seal_segment', target_node_id: 'node-7', dry_run });
@@ -453,11 +453,11 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
   };
 
   it.each<['en' | 'ko', boolean, object, string, string]>([
-    ['en', true, { ...NONE, inventory: FOUND }, 'Close data segment (test run): donenode-7 · Test run · audit #7Test run: nothing was closed or compacted. The totals count from the start of the node.', '48|9,007,199,254,740,993|18,446,744,073,709,551,615'],
-    ['ko', true, { ...NONE, inventory: FOUND }, '데이터 세그먼트 닫기 (시험 실행): 완료node-7 · 시험 실행 · 감사 기록 #7시험 실행이므로 아무것도 닫거나 정리하지 않았습니다. 누적값은 노드가 시작한 뒤부터 셉니다.', '48|9,007,199,254,740,993|18,446,744,073,709,551,615'],
-    ['en', false, NONE, 'Close data segment: donenode-7 · Real run · audit #7The active segment held no data, so nothing was closed. No closed segment needed compacting.', '0|0|0|0'],
-    ['en', false, { ...NONE, segments_sealed: '1', bytes_sealed: '9007199254740993' }, 'Close data segment: donenode-7 · Real run · audit #7The active segment was closed. No closed segment needed compacting.', '1|9,007,199,254,740,993|0|0'],
-    ['ko', false, { ...NONE, segments_sealed: '1', bytes_sealed: '8', compacted_slabs: '2', reclaimed_bytes: '6' }, '데이터 세그먼트 닫기: 완료node-7 · 실제 실행 · 감사 기록 #7활성 세그먼트를 닫았습니다. 닫힌 세그먼트를 정리했습니다.', '1|8|2|6'],
+    ['en', true, { ...NONE, inventory: FOUND }, 'Close data segment (test run): donenode-7 · Test run · audit #7Test run: nothing was closed. The totals count from the start of the node.', '48|9,007,199,254,740,993|18,446,744,073,709,551,615'],
+    ['ko', true, { ...NONE, inventory: FOUND }, '데이터 세그먼트 닫기 (시험 실행): 완료node-7 · 시험 실행 · 감사 기록 #7시험 실행이므로 아무것도 닫지 않았습니다. 누적값은 노드가 시작한 뒤부터 셉니다.', '48|9,007,199,254,740,993|18,446,744,073,709,551,615'],
+    ['en', false, NONE, 'Close data segment: donenode-7 · Real run · audit #7The active segment held no data, so nothing was closed.', '0|0'],
+    ['en', false, { ...NONE, segments_sealed: '1', bytes_sealed: '9007199254740993' }, 'Close data segment: donenode-7 · Real run · audit #7The active segment was closed.', '1|9,007,199,254,740,993'],
+    ['ko', false, { ...NONE, segments_sealed: '1', bytes_sealed: '8' }, '데이터 세그먼트 닫기: 완료node-7 · 실제 실행 · 감사 기록 #7활성 세그먼트를 닫았습니다.', '1|8'],
   ])('says in %s with dry_run %s what closing a segment did, in exact counts: %j', async (locale, dryRun, report, said, values) => {
     setLocale(locale);
     const result = await seal(dryRun, report);
@@ -470,7 +470,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
   it.each<[boolean, unknown]>([
     [true, undefined], [false, null], [false, 'sealed segments=5'], [false, []], [true, NONE], [false, { ...NONE, inventory: FOUND }],
     [true, { ...NONE, segments_sealed: '1', inventory: FOUND }], [true, { ...NONE, inventory: { ...FOUND, indexed_slabs: 48 } }],
-    [false, { ...NONE, bytes_sealed: undefined }], [false, { ...NONE, compacted_slabs: '-1' }], [false, { ...NONE, detail: '' }],
+    [false, { ...NONE, bytes_sealed: undefined }], [false, { ...NONE, segments_sealed: '-1' }], [false, { ...NONE, detail: '' }],
   ])('invents no count when a reply with dry_run %s has the report %j', async (dryRun, payload) => {
     const result = await seal(dryRun, payload);
     fireEvent.click(within(result).getByRole('button', { name: 'Show details' })); // Only a card that stays has it.

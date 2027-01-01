@@ -12,7 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use contracts::{
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabPort},
+    slab::{Codec, ContentId, ExtentPtr, SlabPort},
     table::{
         AbortTransactReq, BatchGetReq, BatchGetResp, CommitTransactReq, DeleteItemReq,
         DeleteItemResp, EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq,
@@ -83,9 +83,6 @@ impl SlabPort for TestSlab {
     fn release(&self, _: &ExtentPtr) -> Result<()> {
         // Keep extents available to older snapshots until the test directory is removed.
         Ok(())
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        unreachable!("the fixture does not compact extents")
     }
 }
 

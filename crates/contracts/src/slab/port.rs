@@ -180,9 +180,6 @@ pub trait SlabPort: Send + Sync {
         None
     }
 
-    /// Compact slabs with `< 50%` live bytes using non-cache-polluting reads.
-    fn compact(&self) -> Result<CompactReport>;
-
     /// Optional shard placement hint (including `Shard-0` primary affinity) for `1-hop` reads.
     fn locate(&self, slab_id: SlabRef) -> Option<SlabLoc> {
         let _ = slab_id;
@@ -240,7 +237,6 @@ macro_rules! delegate_slab_port {
                 fn pin_owner(&self) -> Option<u32> {
                     (**self).pin_owner()
                 }
-                fn compact(&self) -> Result<CompactReport> { (**self).compact() }
                 fn locate(&self, slab_id: SlabRef) -> Option<SlabLoc> { (**self).locate(slab_id) }
             }
         )+

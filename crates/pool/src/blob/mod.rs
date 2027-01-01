@@ -11,7 +11,6 @@ pub(crate) mod journal;
 pub(crate) mod keys;
 mod oneshot;
 mod read;
-mod reclaim;
 pub(crate) mod references;
 mod stage;
 mod stats;

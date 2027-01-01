@@ -1,14 +1,15 @@
 //! One resolver from a stored pointer to the bytes, fed by the ledger's move
 //! rows, and the one place a decided move is applied to a member.
-use super::store::SlabFabric;
+use super::{cas::place, store::SlabFabric};
 use contracts::{
     replication::ReplicaId,
     slab::{
         ContentId, ExtentPtr, ShardLoc, SlabLoc, SlabRef,
         forward::{
             CLOSED_KEY, MoveLedger, OPEN_PREFIX, PAGE_BYTES, PREFIX, Piece, Plan, RETIRED_KEY,
-            ROW_PIECES, RowKey, Write, decode_closed, decode_row, encode_row, open_bit, open_key,
-            open_page, parse_row_key, retired_after, retired_version, row_key,
+            ROW_PIECES, RowKey, SEALED_PREFIX, Write, decode_closed, decode_row, encode_row,
+            open_bit, open_key, open_page, parse_row_key, retired_after, retired_version, row_key,
+            sealed_key, sealed_page,
         },
     },
 };
@@ -24,11 +25,58 @@ pub(super) type Lanes = Vec<(Arc<dyn MoveLedger>, Plan)>;
 pub(super) struct Forwards {
     /// Pieces of a row are in source offset order.
     rows: BTreeMap<RowKey, Vec<Piece>>,
-    open: HashMap<SlabRef, Vec<u8>>,
+    open: Bits,
+    sealed: Bits,
     /// Projected retirement version.
     retired: Vec<u8>,
     /// Slabs some lane closed, each with the newest version a closing names;
     pub(super) closed: HashMap<SlabRef, u64>,
+}
+
+/// Pages of one bit a slab, cleared by an ordered decision.
+#[derive(Default)]
+struct Bits(HashMap<SlabRef, Vec<u8>>);
+
+impl Bits {
+    fn cleared(&self, slab: SlabRef) -> bool {
+        let (page, bit) = open_bit(slab);
+        self.0
+            .get(&page)
+            .is_some_and(|bits| bits[bit / 8] & (1 << (bit % 8)) == 0)
+    }
+
+    /// The rows that clear the bits of `slabs`.
+    fn clear(&self, slabs: &[SlabRef], key: fn(SlabRef) -> Vec<u8>) -> Vec<Write> {
+        let mut pages = BTreeMap::new();
+        for &slab in slabs {
+            let (page, bit) = open_bit(slab);
+            let bits = pages.entry(page).or_insert_with(|| {
+                let held = self.0.get(&page).cloned();
+                held.unwrap_or_else(|| vec![0xff; PAGE_BYTES])
+            });
+            bits[bit / 8] &= !(1 << (bit % 8));
+        }
+        pages
+            .into_iter()
+            .map(|(page, bits)| Write {
+                key: key(page),
+                before: self.0.get(&page).cloned(),
+                after: Some(bits),
+            })
+            .collect()
+    }
+
+    /// A delayed snapshot must never set a bit again.
+    fn project(&mut self, page: SlabRef, list: &[u8]) -> Result<()> {
+        if list.len() != PAGE_BYTES {
+            return Err(Error::corruption("bad slab bit page"));
+        }
+        let bits = self.0.entry(page).or_insert_with(|| vec![0xff; PAGE_BYTES]);
+        for (held, projected) in bits.iter_mut().zip(list) {
+            *held &= projected;
+        }
+        Ok(())
+    }
 }
 
 impl Forwards {
@@ -40,19 +88,26 @@ impl Forwards {
         (source == slab && piece.content == content).then_some((piece.to, piece.at))
     }
 
-    /// Without moves this is one emptiness check. A row already names the
-    /// newest place, so a lookup is one step.
+    /// The address after every move of it. A finished move has rewritten the
+    /// rows that pointed into its source, so one row answers; a move still
+    /// being decided leaves one more to follow.
+    fn follow(&self, mut at: (SlabRef, u32), content: ContentId) -> (SlabRef, u32) {
+        while let Some(to) = self.place(at.0, at.1, content) {
+            at = to;
+        }
+        at
+    }
+
+    /// Without moves this is one emptiness check.
     pub(super) fn resolve(&self, mut ptr: ExtentPtr) -> ExtentPtr {
         if self.rows.is_empty() {
             return ptr;
         }
-        if let Some(to) = self.place(ptr.slab_id, ptr.byte_offset, ptr.content_id) {
-            (ptr.slab_id, ptr.byte_offset) = to;
-        }
-        if let Some(base) = &mut ptr.delta_base
-            && let Some(to) = self.place(base.slab_id, base.byte_offset, base.content_id)
-        {
-            (base.slab_id, base.byte_offset) = to;
+        (ptr.slab_id, ptr.byte_offset) =
+            self.follow((ptr.slab_id, ptr.byte_offset), ptr.content_id);
+        if let Some(base) = &mut ptr.delta_base {
+            (base.slab_id, base.byte_offset) =
+                self.follow((base.slab_id, base.byte_offset), base.content_id);
         }
         ptr
     }
@@ -61,37 +116,38 @@ impl Forwards {
         self.retired.clone()
     }
 
-    /// The rows one decision writes to move `source`: a new row for each moved
-    /// stripe, every row that points into `source` rewritten to follow, and the
+    /// The rows a move of `source` writes: new rows for the moved
+    /// chunks in source offset order, however many stripes held them (a row per
+    /// stripe outgrows one decision), every row that points into `source` rewritten to follow, and the
     /// retired list with `source` added. A chunk that is no longer live drops
     /// out, and an empty row is deleted.
     pub(super) fn plan(
         &self,
         listed: Vec<u8>,
         source: SlabRef,
-        stripes: &[Vec<(ExtentPtr, ExtentPtr)>],
+        moved_chunks: &[(ExtentPtr, ExtentPtr)],
     ) -> Vec<Write> {
         let mut writes = Vec::new();
-        let mut moved = HashMap::new();
-        for stripe in stripes {
-            for chunk in stripe.chunks(ROW_PIECES) {
-                let pieces: Vec<Piece> = chunk
-                    .iter()
-                    .map(|(old, new)| Piece {
-                        content: old.content_id,
-                        from: old.byte_offset,
-                        to: new.slab_id,
-                        at: new.byte_offset,
-                    })
-                    .collect();
-                writes.push(Write {
-                    key: row_key((source, pieces[0].from)),
-                    before: None,
-                    after: Some(encode_row(&pieces)),
-                });
-            }
-            moved.extend(stripe.iter().map(|(old, new)| (old.byte_offset, *new)));
+        for chunk in moved_chunks.chunks(ROW_PIECES) {
+            let pieces: Vec<Piece> = chunk
+                .iter()
+                .map(|(old, new)| Piece {
+                    content: old.content_id,
+                    from: old.byte_offset,
+                    to: new.slab_id,
+                    at: new.byte_offset,
+                })
+                .collect();
+            writes.push(Write {
+                key: row_key((source, pieces[0].from)),
+                before: None,
+                after: Some(encode_row(&pieces)),
+            });
         }
+        let moved: HashMap<_, _> = moved_chunks
+            .iter()
+            .map(|(old, new)| (old.byte_offset, *new))
+            .collect();
         for (&key, pieces) in &self.rows {
             if !pieces.iter().any(|piece| piece.to == source) {
                 continue;
@@ -100,8 +156,11 @@ impl Forwards {
                 if piece.to != source {
                     return Some(*piece);
                 }
-                let new = moved.get(&piece.at)?;
-                let (to, at) = (new.slab_id, new.byte_offset);
+                // An earlier pass of this move may have decided the chunk.
+                let (to, at) = match moved.get(&piece.at) {
+                    Some(new) => (new.slab_id, new.byte_offset),
+                    None => self.place(source, piece.at, piece.content)?,
+                };
                 Some(Piece { to, at, ..*piece })
             };
             let after: Vec<Piece> = pieces.iter().filter_map(follow).collect();
@@ -123,32 +182,16 @@ impl Forwards {
 
 impl Forwards {
     pub(super) fn retired(&self, slab: SlabRef) -> bool {
-        let (page, bit) = open_bit(slab);
-        self.open
-            .get(&page)
-            .is_some_and(|bits| bits[bit / 8] & (1 << (bit % 8)) == 0)
+        self.open.cleared(slab)
+    }
+
+    /// Whether no new stripe may be added to the slab.
+    pub(super) fn sealed(&self, slab: SlabRef) -> bool {
+        self.sealed.cleared(slab) || self.retired(slab)
     }
 
     fn retire(&self, listed: Vec<u8>, retired: &[SlabRef]) -> Vec<Write> {
-        let mut pages = BTreeMap::new();
-        for &slab in retired {
-            let (page, bit) = open_bit(slab);
-            let bits = pages.entry(page).or_insert_with(|| {
-                self.open
-                    .get(&page)
-                    .cloned()
-                    .unwrap_or_else(|| vec![0xff; PAGE_BYTES])
-            });
-            bits[bit / 8] &= !(1 << (bit % 8));
-        }
-        let mut rows: Vec<_> = pages
-            .into_iter()
-            .map(|(page, bits)| Write {
-                key: open_key(page),
-                before: self.open.get(&page).cloned(),
-                after: Some(bits),
-            })
-            .collect();
+        let mut rows = self.open.clear(retired, open_key);
         rows.push(Write {
             key: RETIRED_KEY.to_vec(),
             after: Some(retired_after(&listed)),
@@ -167,6 +210,8 @@ impl SlabFabric {
     /// Before admitting a writer, restore missing counts from all lanes sharing
     /// this CAS. Unclassified local pins are never subtracted by a recount.
     pub fn restore_body_counts(&self) -> Result<()> {
+        // What the lists showed before this takeover proves nothing now.
+        self.forget_listing();
         let lanes: Vec<_> = self.ledgers.lock().values().cloned().collect();
         let mut owners = HashMap::<ExtentPtr, u64>::new();
         for lane in lanes {
@@ -197,7 +242,7 @@ impl SlabFabric {
                 {
                     continue;
                 }
-                let mut current = self.cas.refcount_of(ptr.content_id).unwrap_or_default();
+                let mut current = self.cas.refs_at(place(&ptr));
                 if current == 0 {
                     inserts.push(ptr);
                     current = 1;
@@ -206,15 +251,9 @@ impl SlabFabric {
                         wal.apply_pins(&self.cas, &inserts, true)?;
                         inserts.clear();
                     }
-                } else if self.cas.entry_ptr(ptr.content_id).is_none_or(|held| {
-                    (held.slab_id, held.byte_offset) != (ptr.slab_id, ptr.byte_offset)
-                }) {
-                    return Err(Error::conflict(
-                        "different placements for the same acquisition",
-                    ));
                 }
                 if needed > current {
-                    hits.push((0, ptr.content_id, needed - current));
+                    hits.push((0, ptr, needed - current));
                 }
             }
         }
@@ -229,6 +268,24 @@ impl SlabFabric {
             }
         }
         Ok(())
+    }
+
+    /// Order no new stripe into `slabs`, in the order that moves and retires
+    /// them. Without one nothing is sealed.
+    pub(super) fn seal(&self, slabs: &[SlabRef]) -> Result<()> {
+        let rows = {
+            let forwards = self.cas.forwards.read();
+            let open = slabs.iter().copied();
+            let open: Vec<_> = open.filter(|&slab| !forwards.sealed(slab)).collect();
+            forwards.sealed.clear(&open, sealed_key)
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        match self.move_plan()? {
+            Some(lanes) => lanes[0].0.decide(&lanes[0].1, &rows),
+            None => Ok(()),
+        }
     }
 
     /// Every lane that shares this fabric adds its order. Without one nothing
@@ -325,7 +382,7 @@ impl SlabFabric {
         };
         let snapshot = store.snapshot()?;
         let mut rows = Vec::new();
-        for prefix in [PREFIX, OPEN_PREFIX] {
+        for prefix in [PREFIX, OPEN_PREFIX, SEALED_PREFIX] {
             let mut after = None;
             loop {
                 let page = snapshot.scan_prefix(prefix, after.as_deref(), 128)?;
@@ -352,6 +409,7 @@ impl SlabFabric {
     /// slabs. Applying it again changes nothing.
     pub fn project_moves(&self, rows: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
         let mut relocations = Vec::new();
+        let mut sources = Vec::new();
         {
             let mut forwards = self.cas.forwards.write();
             for (key, value) in rows {
@@ -364,17 +422,11 @@ impl SlabFabric {
                     continue;
                 }
                 if let Some(page) = open_page(key) {
-                    if list.len() != PAGE_BYTES {
-                        return Err(Error::corruption("bad slab open page"));
-                    }
-                    // A delayed snapshot must never reopen a retired slot.
-                    let bits = forwards
-                        .open
-                        .entry(page)
-                        .or_insert_with(|| vec![0xff; PAGE_BYTES]);
-                    for (held, projected) in bits.iter_mut().zip(list) {
-                        *held &= projected;
-                    }
+                    forwards.open.project(page, list)?;
+                    continue;
+                }
+                if let Some(page) = sealed_page(key) {
+                    forwards.sealed.project(page, list)?;
                     continue;
                 }
                 if key == RETIRED_KEY {
@@ -394,17 +446,17 @@ impl SlabFabric {
                     continue;
                 };
                 let pieces = decode_row(value)?;
-                for piece in &pieces {
-                    let old = self.cas.entry_ptr(piece.content);
-                    if let Some(old) = old
-                        && (old.slab_id, old.byte_offset) == (key.0, piece.from)
-                    {
-                        let mut new = old;
-                        (new.slab_id, new.byte_offset) = (piece.to, piece.at);
-                        relocations.push((old, new));
-                    }
-                }
+                sources.extend(pieces.iter().map(|p| (key.0, p.from, p.content)));
                 forwards.rows.insert(key, pieces);
+            }
+            // Against every row just read: a member that projects several
+            // moves at once takes an entry to its last place.
+            for (slab, from, content) in sources {
+                if let Some(old) = self.cas.entry_at((content, slab, from)) {
+                    let mut new = old;
+                    (new.slab_id, new.byte_offset) = forwards.follow((slab, from), content);
+                    relocations.push((old, new));
+                }
             }
         }
         // A slab is retired only once no entry here names it, so the entries
@@ -430,14 +482,14 @@ impl SlabFabric {
                 }
             }
             self.slab_plans.lock().remove(&slab);
-            self.slab_profiles.lock().remove(&slab);
+            self.forget_unsized(slab);
         }
         Ok(())
     }
 
     /// What this member still holds of each listed slab, claimed for retirement.
     fn own_fragments(&self) -> Result<Vec<(SlabRef, Option<Arc<SlabLoc>>)>> {
-        if self.cas.forwards.read().open.is_empty() {
+        if self.cas.forwards.read().open.0.is_empty() {
             return Ok(Vec::new());
         }
         let local = self.transport.list_local_shards()?;
@@ -449,6 +501,8 @@ impl SlabFabric {
         listed.extend(local.iter().map(|entry| entry.slab_id));
         listed.extend(self.abandoned_slabs.lock().keys().copied());
         listed.retain(|&slab| self.cas.forwards.read().retired(slab));
+        let retired = |slab| self.cas.forwards.read().retired(slab);
+        listed.extend(self.cas.counted_where(retired));
         let targets = self.targets_snapshot();
         // A location names the node of its disk; an unlisted disk is still ours.
         let node = |replica| {
@@ -483,7 +537,7 @@ impl SlabFabric {
             // An abandoned slab holds a reservation, which its retirement resolves.
             let nothing_left = shards.is_empty()
                 && known.is_none()
-                && self.cas.slab_usage(slab).is_none()
+                && self.cas.slab_live_extents(slab).is_none()
                 && !self.abandoned_slabs.lock().contains_key(&slab);
             if nothing_left || !self.cas.claim_retirement(slab) {
                 continue;

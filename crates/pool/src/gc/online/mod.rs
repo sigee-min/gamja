@@ -1,19 +1,6 @@
-//! 3-phase non-blocking epoch-guarded online background GC engine.
-//!
-//! - **Phase 1 (Non-blocking Mark, `io::Class::Background`)**: Captures an ordinary read
-//!   `Snapshot(G_mark)` and computes exact per-segment live/dead byte counts using the disk-backed
-//!   exact fixed-page mark table (`OnlineMarks`: 25B keys + BLAKE3 per page, `O(1)` RAM).
-//! - **Phase 2 (CAS Micro-Batch Compaction, `io::Class::Background`)**: Copies surviving chunks
-//!   out of candidate closed mixed segments (selected by adaptive disk-pressure threshold) in
-//!   small bounded batches with token-bucket bandwidth throttling (`max_bytes_per_sec`), swapping
-//!   locators via normal `Store` write transactions with CAS (skipping concurrently modified or
-//!   deleted keys) -> **0ms read/write pause**.
-//! - **Phase 3 (Epoch-Deferred Reclamation)**: Conservatively retains all segments allocated
-//!   at/after `G_mark` and all active write cursors; verifies zero remaining tree/payload
-//!   references in a fresh snapshot `G_retire`, enqueues unreachable closed segments into
-//!   `Store::retire_closed_segments(..., G_retire)`, expires zombie snapshot pins under pressure,
-//!   and releases eligible segments via `Store::reclaim_eligible_segments` only once
-//!   `min_active_reader_gen > G_retire`.
+//! Online physical collection. Each shard resumes a pinned mark, conditionally
+//! retires unreferenced manifests, settles durable releases and verifies closed
+//! segments. Reader epochs defer reuse until their last live view is gone.
 
 mod engine;
 mod plan;
@@ -39,9 +26,6 @@ const DEFAULT_MAX_SEGMENTS_PER_RUN: usize = 4;
 const DEFAULT_MAX_MARK_PAGES: u64 = 262_144;
 const DEFAULT_MAX_PROBES: u64 = 4096;
 const DEFAULT_TX_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-pub(super) const MAX_PRUNE_CAS_RETRIES: usize = 3;
-pub(super) const MAX_CHECKPOINT_SETTLE_ROUNDS: usize = 8;
-
 /// Adaptive live-ratio compaction threshold tier driven by live disk occupancy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AdaptiveThresholdTier {

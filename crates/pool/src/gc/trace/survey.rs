@@ -18,32 +18,30 @@ impl Survey {
     }
 }
 
-/// Single authoritative snapshot survey bounding the online GC exact mark table.
-pub(crate) fn survey_snapshot(source: &Snapshot, check: &dyn Fn() -> Result<()>) -> Result<Survey> {
-    let mut survey = Survey::default();
-    let mut rows = source.try_clone()?.export(None)?;
-    while let Some(row) = rows.next_row()? {
-        if survey.rows.is_multiple_of(256) {
-            check()?;
+impl Survey {
+    pub(crate) fn observe(&mut self, key: &[u8]) -> Result<()> {
+        use branch::keys;
+        if key.starts_with(keys::HIST) {
+            keys::decode_branch_hist_key(key)?;
         }
-        add(&mut survey.rows, 1)?;
-        if row.key().starts_with(contracts::branch_cow::pins::PREFIX)
-            || row.key().starts_with(crate::backup::WORM_PIN_PREFIX)
+        if key.starts_with(keys::OHIST) {
+            keys::decode_branch_ohist_key(key)?;
+        }
+        add(&mut self.rows, 1)?;
+        if key.starts_with(contracts::branch_cow::pins::PREFIX)
+            || key.starts_with(crate::backup::WORM_PIN_PREFIX)
         {
-            add(&mut survey.branch_pins, 1)?;
+            add(&mut self.branch_pins, 1)?;
         }
-        if let Some(kind) = row
-            .key()
+        match key
             .strip_prefix(native::PREFIX)
-            .and_then(|key| key.first())
+            .and_then(|k| k.first())
             .copied()
         {
-            match kind {
-                native::SHARED_MANIFEST => add(&mut survey.shared_manifests, 1)?,
-                native::STAGE => add(&mut survey.stages, 1)?,
-                _ => {}
-            }
+            Some(native::SHARED_MANIFEST) => add(&mut self.shared_manifests, 1)?,
+            Some(native::STAGE) => add(&mut self.stages, 1)?,
+            _ => {}
         }
+        Ok(())
     }
-    Ok(survey)
 }

@@ -8,7 +8,9 @@ use contracts::{
     slab::{SlabAppendItem, SlabRef, SlabShardIo},
 };
 use model::{Error, ErrorKind, Result, cache::ShardedCache};
-use replication::slab::{BlockTransport, LocalSlabShard, ShardTransport, SlabDescribePayload};
+use replication::slab::{
+    Answer, BlockTransport, LocalSlabShard, ShardTransport, SlabDescribePayload,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     net::SocketAddr,
@@ -99,13 +101,32 @@ impl SlabShardIo for LocalSlabBackend {
         self.block
             .repair_range(replica, slab_id, shard_index, offset, data)
     }
+
+    fn copy_stripe(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabRef,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        self.block.copy_stripe(
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        )
+    }
 }
 
 impl ShardTransport for LocalSlabBackend {
     fn bind_allocations(&self, cas: Arc<replication::slab::CasIndex>) {
         self.block.bind_allocations(cas);
     }
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<()> {
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<u64> {
         self.block.delete_shard(replica, slab_id, shard_index)
     }
 
@@ -119,6 +140,14 @@ impl ShardTransport for LocalSlabBackend {
         slab_id: SlabRef,
     ) -> Result<Option<SlabDescribePayload>> {
         self.block.describe_slab(replica, slab_id)
+    }
+
+    fn survey_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Answer> {
+        self.block.survey_slab(replica, slab_id)
+    }
+
+    fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {
+        self.block.list_slabs(replica, after)
     }
 
     fn is_healthy(&self, replica: ReplicaId) -> bool {
@@ -252,6 +281,41 @@ impl SlabShardIo for PeerTransport {
         self.note_peer_result(replica, res)
     }
 
+    fn copy_stripe(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabRef,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        let item = SlabAppendItem {
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        };
+        if self.local.owns_replica(replica) {
+            return self.local.copy_stripe(
+                replica,
+                slab_id,
+                shard_index,
+                segment_header,
+                stripe_header,
+                data,
+            );
+        }
+        let addr = self.peer_addr(replica)?;
+        let res = self
+            .pool
+            .slab_client(addr, self.rpc_timeout)?
+            .copy_stripe(&item);
+        self.note_peer_result(replica, res)
+    }
+
     fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
         if items.is_empty() {
             return Ok(Vec::new());
@@ -335,7 +399,7 @@ impl ShardTransport for PeerTransport {
     fn bind_allocations(&self, cas: Arc<replication::slab::CasIndex>) {
         self.local.bind_allocations(cas);
     }
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<()> {
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<u64> {
         self.local.delete_shard(replica, slab_id, shard_index)
     }
 
@@ -369,6 +433,27 @@ impl ShardTransport for PeerTransport {
         } else {
             Ok(Some(SlabDescribePayload::decode(&raw)?))
         }
+    }
+
+    fn survey_slab(&self, replica: ReplicaId, slab_id: SlabRef) -> Result<Answer> {
+        if self.local.owns_replica(replica) {
+            return self.local.survey_slab(replica, slab_id);
+        }
+        let addr = self.peer_addr(replica)?;
+        let res = self
+            .pool
+            .slab_client(addr, self.rpc_timeout)?
+            .survey_slab(replica, slab_id);
+        Answer::decode(&self.note_peer_result(replica, res)?)
+    }
+
+    fn list_slabs(&self, replica: ReplicaId, after: SlabRef) -> Result<Vec<SlabRef>> {
+        if self.local.owns_replica(replica) {
+            return self.local.list_slabs(replica, after);
+        }
+        let addr = self.peer_addr(replica)?;
+        let client = self.pool.slab_client(addr, self.rpc_timeout)?;
+        self.note_peer_result(replica, client.list_slabs(replica, after))
     }
 
     fn is_healthy(&self, replica: ReplicaId) -> bool {

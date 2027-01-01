@@ -158,8 +158,8 @@ fn worm_held_retirement_defers_without_head_of_line_blocking_unrelated_retiremen
         .catalog
         .delete(Kind::Bucket, &free_bucket.name, free_bucket.revision)?;
 
-    // Reopen and drain: the WORM-held dataset must defer in PurgeBlobs while the unrelated
-    // dataset completes to exact zero residue.
+    // Reopen and drain: the WORM-held dataset must defer in ReleaseRoute while the unrelated
+    // dataset completes to namespace cleanup.
     let tables = fixture.catalog.claim_tables.get().unwrap().clone();
     drop((worm, held_shard, free_shard, fixture));
     let fixture = RetireFixture::reopen(dir.path())?;
@@ -168,7 +168,7 @@ fn worm_held_retirement_defers_without_head_of_line_blocking_unrelated_retiremen
     assert!(steps > 0);
     assert_eq!(finalized, vec![free_ds]);
 
-    // Unrelated dataset reached exact zero residue and its retirement record is gone.
+    // Unrelated dataset reached namespace cleanup and its retirement record is gone.
     assert!(fixture.catalog.records.load(&free_key)?.is_none());
     for shard in &*fixture.catalog.microstore_router.shards() {
         assert!(shard.pool().dataset_residual_counts(free_ds)?.is_zero());
@@ -180,14 +180,14 @@ fn worm_held_retirement_defers_without_head_of_line_blocking_unrelated_retiremen
         );
     }
 
-    // WORM-held dataset stays pending in PurgeBlobs, unchanged, and fenced across shards.
+    // WORM-held dataset stays pending in ReleaseRoute, unchanged, and fenced across shards.
     let held_raw = fixture
         .catalog
         .records
         .load(&held_key)?
         .expect("WORM-held retirement record must stay pending");
     let held_rec: RetiredRecord = decode(&held_raw)?;
-    assert_eq!(held_rec.phase, RetirePhase::PurgeBlobs);
+    assert_eq!(held_rec.phase, RetirePhase::ReleaseRoute);
     for shard in &*fixture.catalog.microstore_router.shards() {
         assert!(
             shard

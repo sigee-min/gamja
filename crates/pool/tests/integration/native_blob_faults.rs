@@ -205,12 +205,11 @@ fn checkpoint_reopen_restores_complete_state_or_nothing() -> Result<()> {
     let open = || open_test_slab_fabric(&f.store, &f.path);
     let (id, total) = (1u64.to_be_bytes(), 7u64.to_be_bytes());
     let slab = test_slab(1).to_bytes();
-    // Checkpoint start, allocation fence, profile binding and total 7, all of slab 1.
-    let bind = [&[21][..], &slab, b"\0\x01p", &id, b"\0\x01c", &[0; 7], &id].concat();
-    let good = [&[0, 0, 0, 4, 16, 18][..], &id, &bind, &[11], &slab, &total].concat();
+    // Checkpoint start, allocation fence and total 7, all of slab 1.
+    let good = [&[0, 0, 0, 3, 16, 18][..], &id, &[11], &slab, &total].concat();
     let unknown = [&good[..good.len() - 41], &[255], &good[good.len() - 40..]].concat();
-    let plain = [&[0, 0, 0, 3][..], &good[5..]].concat();
-    let repeated = [&[0, 0, 0, 5, 16][..], &good[4..]].concat();
+    let plain = [&[0, 0, 0, 2][..], &good[5..]].concat();
+    let repeated = [&[0, 0, 0, 4, 16][..], &good[4..]].concat();
     // Zero chunks stands for a ring snapshot; otherwise a store checkpoint of that shape.
     let install = |bytes: &[u8], chunks: u32, length: usize| {
         if chunks == 0 {

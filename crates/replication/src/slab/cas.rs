@@ -2,13 +2,16 @@
 //! with 16-shard slab usage tracking, `O(1)` atomic accounting, and `O(K_slab)` retirement.
 #![forbid(unsafe_code)]
 
-use crate::slab::{cas_pins::BasePinTable, forward::Forwards};
-use contracts::slab::{Codec, ContentId, ExtentPtr, SlabRef};
+use crate::slab::{cas_pins::BasePinTable, dir::StripeDir, format::SlabBinding, forward::Forwards};
+use contracts::slab::{BasePtr, Codec, ContentId, ExtentPtr, SLAB_BYTES, SlabRef};
 use model::{CachePadded, Error, Result};
 use parking_lot::{Mutex, RwLock};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 const CAS_SHARDS: usize = 64;
@@ -21,6 +24,29 @@ const SLAB_SHARD_MASK: usize = SLAB_SHARDS - 1;
 pub enum CasState {
     Live,
     Draining,
+}
+
+/// One stored copy: a reference counts for the copy it names, so two slabs that
+/// hold the same content are never counted or moved for each other.
+pub(super) type Place = (ContentId, SlabRef, u32);
+
+pub(super) fn place(ptr: &ExtentPtr) -> Place {
+    (ptr.content_id, ptr.slab_id, ptr.byte_offset)
+}
+
+/// Whether the chunk is stored at a place at all.
+pub(super) fn is_counted(ptr: &ExtentPtr) -> bool {
+    ptr.codec != Codec::Zero && ptr.raw_len != 0 && ptr.content_id != ContentId::ZERO
+}
+
+type EntryShard = BTreeMap<Place, CasEntry>;
+
+/// Every copy of `content_id` in its shard.
+fn copies(shard: &EntryShard, content_id: ContentId) -> impl Iterator<Item = &CasEntry> + use<'_> {
+    shard
+        .range((content_id, SlabRef::ZERO, 0)..)
+        .take_while(move |(key, _)| key.0 == content_id)
+        .map(|(_, entry)| entry)
 }
 
 #[derive(Clone, Debug)]
@@ -41,15 +67,15 @@ fn sub_sat(atom: &AtomicU64, delta: u64) {
 #[derive(Default)]
 pub(super) struct SlabUsage {
     pub(super) total_stored_bytes: u64,
+    pub(super) unpublished_tail: bool,
+    /// Known only from a peer's slab list: never recorded, rebuilt at any time.
+    /// Its size is 0 until every holder answered.
+    pub(super) listed: bool,
     pub(super) live_stored_bytes: AtomicU64,
     pub(super) live_extents: AtomicU64,
     pub(super) draining: AtomicBool,
     pub(super) retired: AtomicBool,
-    pub(super) is_profile_bound: AtomicBool,
-    pub(super) extents: HashMap<ContentId, ExtentPtr>,
-    /// Profile-isolated extents keyed by `(byte_offset, content_id)` so cross-profile writes
-    /// with identical content never share or collide on the global `entries` dedup table.
-    pub(super) profile_entries: HashMap<(u32, ContentId), (ExtentPtr, u64)>,
+    pub(super) extents: HashMap<(u32, ContentId), ExtentPtr>,
 }
 
 impl SlabUsage {
@@ -69,7 +95,7 @@ impl SlabUsage {
 struct SlabReleaseDelta {
     extents_dec: u64,
     bytes_dec: u64,
-    removed_cids: Vec<ContentId>,
+    removed: Vec<(u32, ContentId)>,
 }
 
 #[inline]
@@ -91,9 +117,12 @@ pub struct CasIndex {
     pub(super) epoch: CachePadded<AtomicU64>,
     dedup_hits: CachePadded<AtomicU64>,
     total_stored_bytes: CachePadded<AtomicU64>,
+    listed_bytes: AtomicU64,
+    /// A peer's slab list is not read to its end.
+    pub(super) unproven: AtomicBool,
     pub(super) live_stored_bytes: CachePadded<AtomicU64>,
-    pub(super) entries: [CachePadded<RwLock<HashMap<ContentId, CasEntry>>>; CAS_SHARDS],
-    pub(super) slabs: [CachePadded<RwLock<HashMap<SlabRef, SlabUsage>>>; SLAB_SHARDS],
+    pub(super) entries: [CachePadded<RwLock<EntryShard>>; CAS_SHARDS],
+    pub(super) slabs: [CachePadded<RwLock<BTreeMap<SlabRef, SlabUsage>>>; SLAB_SHARDS],
     pub(super) acquisitions: Mutex<HashMap<[u8; 32], ExtentPtr>>,
     pub(super) unreceipted: Mutex<std::collections::BTreeSet<[u8; 32]>>,
     pub(super) terminal: Mutex<std::collections::BTreeSet<[u8; 32]>>,
@@ -102,23 +131,22 @@ pub struct CasIndex {
     pub(super) base_pins: BasePinTable,
     /// Where moved chunks lie, fed by the ledger's move rows.
     pub(super) forwards: RwLock<Forwards>,
-}
-
-impl Default for CasIndex {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Tells what a slab was opened for; a leaf lock below every lock here.
+    directory: Arc<StripeDir>,
 }
 
 impl CasIndex {
-    pub fn new() -> Self {
+    pub fn new(directory: Arc<StripeDir>) -> Self {
         Self {
+            directory,
             epoch: CachePadded::new(AtomicU64::new(1)),
             dedup_hits: CachePadded::new(AtomicU64::new(0)),
             total_stored_bytes: CachePadded::new(AtomicU64::new(0)),
+            listed_bytes: AtomicU64::new(0),
+            unproven: AtomicBool::new(false),
             live_stored_bytes: CachePadded::new(AtomicU64::new(0)),
-            entries: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
-            slabs: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
+            entries: std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))),
+            slabs: std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))),
             acquisitions: Mutex::default(),
             unreceipted: Mutex::default(),
             terminal: Mutex::default(),
@@ -139,82 +167,90 @@ impl CasIndex {
         self.dedup_hits.load(Ordering::Relaxed)
     }
 
-    /// Probe CAS for `content_id` and pin by `1`.
-    pub fn pin(&self, content_id: ContentId) -> Option<ExtentPtr> {
-        self.pin_n(content_id, 1)
+    /// Whether `slab_id` is known to be a general slab. Only such a slab shares
+    /// its copies; one bound to a profile, or not known here, never does.
+    pub(super) fn is_shared(&self, slab_id: SlabRef) -> bool {
+        slab_id.is_zero()
+            || self
+                .directory
+                .binding(slab_id)
+                .is_some_and(|binding| *binding == SlabBinding::General)
     }
 
-    /// Probe CAS for `content_id` and atomically pin by `count` (`SF-3` intra-batch dedup).
-    pub fn pin_n(&self, content_id: ContentId, count: u64) -> Option<ExtentPtr> {
-        let count = count.max(1);
-        let idx = entry_shard(content_id);
-        let mut shard = self.entries[idx].write();
-        let entry = shard.get_mut(&content_id)?;
-        if entry.state != CasState::Live {
-            return None;
-        }
-        let ptr = entry.ptr;
-        let slabs = self.slabs[slab_shard(ptr.slab_id)].read();
-        if !ptr.slab_id.is_zero() && slabs.get(&ptr.slab_id).is_none_or(SlabUsage::is_closed) {
-            return None;
-        }
-        let prev_rc = entry.refcount;
-        entry.refcount = prev_rc.saturating_add(count);
-        if !ptr.slab_id.is_zero()
-            && let Some(usage) = slabs.get(&ptr.slab_id)
-        {
-            usage.live_extents.fetch_add(count, Ordering::AcqRel);
-            if prev_rc == 0 {
-                let bytes = u64::from(ptr.stored_len);
-                usage.live_stored_bytes.fetch_add(bytes, Ordering::AcqRel);
-                self.live_stored_bytes.fetch_add(bytes, Ordering::AcqRel);
-            }
-        }
-        drop(slabs);
-        drop(shard);
-        self.dedup_hits.fetch_add(count, Ordering::Relaxed);
-        Some(ptr)
-    }
-
-    /// Read-only lookup of a `Live` extent pointer (without mutating refcounts).
-    pub fn lookup_live_ptr(&self, content_id: ContentId) -> Option<ExtentPtr> {
-        let shard = self.entries[entry_shard(content_id)].read();
-        let entry = shard.get(&content_id)?;
-        if entry.state != CasState::Live {
-            return None;
-        }
-        if !entry.ptr.slab_id.is_zero()
-            && self.slabs[slab_shard(entry.ptr.slab_id)]
+    fn is_open(&self, slab_id: SlabRef) -> bool {
+        slab_id.is_zero()
+            || self.slabs[slab_shard(slab_id)]
                 .read()
-                .get(&entry.ptr.slab_id)
-                .is_none_or(SlabUsage::is_closed)
+                .get(&slab_id)
+                .is_some_and(|usage| !usage.is_closed())
+    }
+
+    /// Add `count` references to the live copy at exactly the place `ptr` names.
+    pub(super) fn hold(&self, ptr: &ExtentPtr, count: u64) -> Option<ExtentPtr> {
+        let count = count.max(1);
+        let mut shard = self.entries[entry_shard(ptr.content_id)].write();
+        let entry = shard.get_mut(&place(ptr))?;
+        if entry.state != CasState::Live
+            || entry.ptr.raw_len != ptr.raw_len
+            || !self.is_open(ptr.slab_id)
         {
             return None;
         }
+        self.add_refs(entry, count);
+        self.dedup_hits.fetch_add(count, Ordering::Relaxed);
         Some(entry.ptr)
     }
 
-    /// Where the entry points, whatever its state: a move also carries the
-    /// entries its own drain holds.
-    pub(super) fn entry_ptr(&self, content_id: ContentId) -> Option<ExtentPtr> {
-        let shard = self.entries[entry_shard(content_id)].read();
-        shard.get(&content_id).map(|entry| entry.ptr)
+    fn add_refs(&self, entry: &mut CasEntry, count: u64) {
+        entry.refcount = entry.refcount.saturating_add(count);
+        let slab_id = entry.ptr.slab_id;
+        if let Some(usage) = self.slabs[slab_shard(slab_id)].read().get(&slab_id) {
+            usage.live_extents.fetch_add(count, Ordering::AcqRel);
+        }
     }
 
-    /// Check whether `content_id` is currently a `Live` non-delta base in an open slab.
-    pub(super) fn is_live_base(&self, content_id: ContentId) -> bool {
+    /// A `Live` copy of `content_id` any general write may refer to.
+    pub fn lookup_live_ptr(&self, content_id: ContentId) -> Option<ExtentPtr> {
         let shard = self.entries[entry_shard(content_id)].read();
-        let Some(entry) = shard.get(&content_id) else {
-            return false;
-        };
-        if entry.state != CasState::Live || entry.ptr.codec == Codec::Delta {
-            return false;
-        }
-        entry.ptr.slab_id.is_zero()
-            || !self.slabs[slab_shard(entry.ptr.slab_id)]
-                .read()
-                .get(&entry.ptr.slab_id)
-                .is_none_or(SlabUsage::is_closed)
+        copies(&shard, content_id)
+            .filter(|entry| entry.state == CasState::Live)
+            .map(|entry| entry.ptr)
+            .find(|ptr| self.is_open(ptr.slab_id) && self.is_shared(ptr.slab_id))
+    }
+
+    /// Slabs that hold a copy of `content_id` and whose binding is not known here.
+    pub(super) fn unknown_slabs(&self, content_id: ContentId) -> Vec<SlabRef> {
+        let shard = self.entries[entry_shard(content_id)].read();
+        copies(&shard, content_id)
+            .map(|entry| entry.ptr.slab_id)
+            .filter(|&slab| !slab.is_zero() && self.directory.binding(slab).is_none())
+            .collect()
+    }
+
+    /// The copy at exactly the place `ptr` names, whatever its state: a move
+    /// also carries the entries its own drain holds.
+    pub(super) fn entry_at(&self, at: Place) -> Option<ExtentPtr> {
+        let shard = self.entries[entry_shard(at.0)].read();
+        shard.get(&at).map(|entry| entry.ptr)
+    }
+
+    /// References to the copy at exactly this place.
+    pub(super) fn refs_at(&self, at: Place) -> u64 {
+        let shard = self.entries[entry_shard(at.0)].read();
+        shard.get(&at).map_or(0, |entry| entry.refcount)
+    }
+
+    /// Whether `base` is still a live copy in an open slab that new deltas may use.
+    pub(super) fn is_live_base(&self, base: &BasePtr) -> bool {
+        self.is_live_at(place(&base.into_ptr())) && self.is_shared(base.slab_id)
+    }
+
+    pub(super) fn is_live_at(&self, at: Place) -> bool {
+        let shard = self.entries[entry_shard(at.0)].read();
+        shard
+            .get(&at)
+            .is_some_and(|entry| entry.state == CasState::Live)
+            && self.is_open(at.1)
     }
 
     /// Record total stored bytes added to `slab_id` when a stripe flushes.
@@ -224,6 +260,12 @@ impl CasIndex {
         }
         let mut slabs = self.slabs[slab_shard(slab_id)].write();
         let usage = slabs.entry(slab_id).or_default();
+        if std::mem::take(&mut usage.listed) {
+            sub_sat(
+                &self.listed_bytes,
+                std::mem::take(&mut usage.total_stored_bytes),
+            );
+        }
         usage.total_stored_bytes = usage.total_stored_bytes.saturating_add(stored_bytes);
         self.total_stored_bytes
             .fetch_add(stored_bytes, Ordering::AcqRel);
@@ -235,26 +277,16 @@ impl CasIndex {
         batch_seen: Option<&HashMap<ContentId, ExtentPtr>>,
     ) -> Result<()> {
         ptr.validate()?;
-        if !ptr.slab_id.is_zero()
-            && self.slabs[slab_shard(ptr.slab_id)]
-                .read()
-                .get(&ptr.slab_id)
-                .is_some_and(SlabUsage::is_closed)
-        {
+        if self.slab_is_closed(ptr.slab_id) {
             return Err(Error::Conflict(
                 "target slab transitioned to Draining during concurrent write".into(),
             ));
         }
         if let Some(base) = ptr.delta_base {
-            let base_ok = batch_seen.is_some_and(|m| m.contains_key(&base.content_id)) || {
-                let base_shard = self.entries[entry_shard(base.content_id)].read();
-                let slabs = self.slabs[slab_shard(base.slab_id)].read();
-                base_shard.get(&base.content_id).is_some_and(|e| {
-                    e.state == CasState::Live
-                        && slabs.get(&e.ptr.slab_id).is_some_and(|s| !s.is_closed())
-                })
-            };
-            if !base_ok {
+            let staged = batch_seen.and_then(|seen| seen.get(&base.content_id));
+            if staged.is_none_or(|held| place(held) != place(&base.into_ptr()))
+                && !self.is_live_at(place(&base.into_ptr()))
+            {
                 return Err(Error::Conflict(
                     "delta base chunk is not Live at commit time".into(),
                 ));
@@ -263,7 +295,8 @@ impl CasIndex {
         Ok(())
     }
 
-    /// Validate and resolve what [`Self::insert_live`] will commit without mutating CAS state.
+    /// Where a chunk written to a general slab is published: at a copy that
+    /// already serves every general write, or where it was written.
     pub(super) fn preview_insert_live(
         &self,
         ptr: ExtentPtr,
@@ -281,14 +314,11 @@ impl CasIndex {
         Ok(ptr)
     }
 
-    /// Commit a freshly written `Live` extent into the CAS index with `refcount = 1`.
-    pub fn commit_live(&self, ptr: ExtentPtr, expected_epoch: Option<u64>) -> Result<ExtentPtr> {
-        self.insert_live(ptr, expected_epoch, 1)
-    }
-
-    /// Commit a freshly written `Live` extent into the CAS index with `refs` logical references.
+    /// Count `refs` logical references to the copy at exactly the place `ptr` names,
+    /// entering it if it is not counted here yet.
     ///
-    /// Fails closed if `ptr.slab_id` became `Draining` before commit.
+    /// Fails closed if `ptr.slab_id` became `Draining` before a new entry; an entry a
+    /// move already holds goes with that move, references and all.
     pub fn insert_live(
         &self,
         ptr: ExtentPtr,
@@ -296,35 +326,24 @@ impl CasIndex {
         refs: u64,
     ) -> Result<ExtentPtr> {
         let refs = refs.max(1);
-        self.validate_insert_preconditions(ptr, None)?;
+        ptr.validate()?;
+        let at = place(&ptr);
+        if self.entry_at(at).is_none() {
+            self.validate_insert_preconditions(ptr, None)?;
+        }
 
         let _ = expected_epoch;
         let epoch = self.epoch.load(Ordering::Acquire);
-        let idx = entry_shard(ptr.content_id);
-        let mut shard = self.entries[idx].write();
-
-        // If another writer raced and already committed a Live entry for the same ContentId,
-        // deduplicate to the existing Live entry if it is still healthy.
-        if let Some(existing) = shard.get_mut(&ptr.content_id)
-            && matches!(existing.state, CasState::Live | CasState::Draining)
-        {
-            let existing_ptr = existing.ptr;
-            let slabs = self.slabs[slab_shard(existing_ptr.slab_id)].read();
-            if existing.state == CasState::Draining
-                || !slabs
-                    .get(&existing_ptr.slab_id)
-                    .is_some_and(SlabUsage::is_closed)
-            {
-                existing.refcount = existing.refcount.saturating_add(refs);
-                if let Some(usage) = slabs.get(&existing_ptr.slab_id) {
-                    usage.live_extents.fetch_add(refs, Ordering::AcqRel);
-                }
-                return Ok(existing_ptr);
+        let mut shard = self.entries[entry_shard(ptr.content_id)].write();
+        if let Some(existing) = shard.get_mut(&at) {
+            if existing.ptr.raw_len != ptr.raw_len {
+                return Err(Error::corruption("one place holds two chunk lengths"));
             }
+            self.add_refs(existing, refs);
+            return Ok(existing.ptr);
         }
-
         shard.insert(
-            ptr.content_id,
+            at,
             CasEntry {
                 ptr,
                 state: CasState::Live,
@@ -333,30 +352,82 @@ impl CasIndex {
             },
         );
         drop(shard);
-
-        if !ptr.slab_id.is_zero() {
-            let mut slabs = self.slabs[slab_shard(ptr.slab_id)].write();
-            let usage = slabs.entry(ptr.slab_id).or_default();
-            let bytes = u64::from(ptr.stored_len);
-            usage.live_stored_bytes.fetch_add(bytes, Ordering::AcqRel);
-            usage.live_extents.fetch_add(refs, Ordering::AcqRel);
-            usage.extents.insert(ptr.content_id, ptr);
-            self.live_stored_bytes.fetch_add(bytes, Ordering::AcqRel);
-        }
+        self.count_extent(ptr, refs);
         if let Some(base) = ptr.delta_base {
-            let mut base_shard = self.entries[entry_shard(base.content_id)].write();
-            if let Some(base_entry) = base_shard.get_mut(&base.content_id) {
-                base_entry.refcount = base_entry.refcount.saturating_add(1);
-            }
-            drop(base_shard);
-            if let Some(base_usage) = self.slabs[slab_shard(base.slab_id)]
-                .read()
-                .get(&base.slab_id)
-            {
-                base_usage.live_extents.fetch_add(1, Ordering::AcqRel);
+            let base = place(&base.into_ptr());
+            let mut shard = self.entries[entry_shard(base.0)].write();
+            if let Some(entry) = shard.get_mut(&base) {
+                self.add_refs(entry, 1);
             }
         }
         Ok(ptr)
+    }
+
+    /// Account a new entry to its slab.
+    pub(super) fn count_extent(&self, ptr: ExtentPtr, refs: u64) {
+        if ptr.slab_id.is_zero() {
+            return;
+        }
+        let mut slabs = self.slabs[slab_shard(ptr.slab_id)].write();
+        let usage = slabs.entry(ptr.slab_id).or_default();
+        let bytes = u64::from(ptr.stored_len);
+        usage.live_stored_bytes.fetch_add(bytes, Ordering::AcqRel);
+        usage.live_extents.fetch_add(refs, Ordering::AcqRel);
+        usage.extents.insert((ptr.byte_offset, ptr.content_id), ptr);
+        self.live_stored_bytes.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    /// The counted copy `ptr` stands for after every move. Retiring the last place
+    /// of a copy drops its move rows everywhere, also for a member that has not
+    /// let go yet; its count is then in a retired slab, where every count only
+    /// has to reach zero. `free` says whether a place has a count left to take.
+    pub(super) fn counted(&self, ptr: ExtentPtr, free: impl Fn(Place) -> bool) -> ExtentPtr {
+        let forwards = self.forwards.read();
+        let find = |mut ptr: ExtentPtr| {
+            if !free(place(&ptr)) && forwards.retired(ptr.slab_id) {
+                let shard = self.entries[entry_shard(ptr.content_id)].read();
+                let held = copies(&shard, ptr.content_id)
+                    .map(|entry| entry.ptr)
+                    .find(|held| {
+                        held.raw_len == ptr.raw_len
+                            && forwards.retired(held.slab_id)
+                            && free(place(held))
+                    });
+                if let Some(held) = held {
+                    (ptr.slab_id, ptr.byte_offset) = (held.slab_id, held.byte_offset);
+                }
+            }
+            ptr
+        };
+        let mut ptr = find(forwards.resolve(ptr));
+        if let Some(base) = &mut ptr.delta_base {
+            let held = find(base.into_ptr());
+            (base.slab_id, base.byte_offset) = (held.slab_id, held.byte_offset);
+        }
+        ptr
+    }
+
+    /// The place each release of a batch takes its count from. The log names
+    /// these places, because replay runs before the move ledger loads.
+    pub(super) fn named(&self, ptrs: &[ExtentPtr]) -> Vec<ExtentPtr> {
+        let mut taken = HashMap::<Place, u64>::new();
+        ptrs.iter()
+            .map(|ptr| {
+                if !is_counted(ptr) {
+                    return *ptr;
+                }
+                let ptr = self.counted(*ptr, |at| {
+                    self.refs_at(at) > taken.get(&at).copied().unwrap_or(0)
+                });
+                *taken.entry(place(&ptr)).or_default() += 1;
+                if let Some(base) = ptr.delta_base
+                    && self.refs_at(place(&ptr)) == taken[&place(&ptr)]
+                {
+                    *taken.entry(place(&base.into_ptr())).or_default() += 1;
+                }
+                ptr
+            })
+            .collect()
     }
 
     /// Follow move rows, then release only the named allocation and byte offset.
@@ -364,161 +435,13 @@ impl CasIndex {
         self.release_batch(std::slice::from_ref(ptr))
     }
 
-    /// Return `true` when `slab_id` is isolated under a bound `StorageProfile`.
-    pub fn is_profile_slab(&self, slab_id: SlabRef) -> bool {
-        !slab_id.is_zero()
-            && self.slabs[slab_shard(slab_id)]
-                .read()
-                .get(&slab_id)
-                .is_some_and(|u| u.is_profile_bound.load(Ordering::Acquire))
-    }
-
-    /// Mark `slab_id` as isolated under a bound `StorageProfile`.
-    pub fn mark_slab_profile_bound(&self, slab_id: SlabRef) {
-        if slab_id.is_zero() {
-            return;
-        }
-        let mut slabs = self.slabs[slab_shard(slab_id)].write();
-        let usage = slabs.entry(slab_id).or_default();
-        usage.is_profile_bound.store(true, Ordering::Release);
-    }
-
-    /// Commit a freshly written extent into a profile-isolated slab without touching the global
-    /// `ContentId` deduplication index.
-    pub fn insert_profile_live(&self, ptr: ExtentPtr, refs: u64) -> Result<ExtentPtr> {
-        let refs = refs.max(1);
-        ptr.validate()?;
-        if ptr.slab_id.is_zero() {
-            return Err(Error::InvalidArgument(
-                "profile-bound extent requires non-zero SlabRef".into(),
-            ));
-        }
-        if ptr.delta_base.is_some() {
-            return Err(Error::InvalidArgument(
-                "profile-bound extent cannot depend on a delta base".into(),
-            ));
-        }
-        let mut slabs = self.slabs[slab_shard(ptr.slab_id)].write();
-        let usage = slabs.entry(ptr.slab_id).or_default();
-        if usage.is_closed() {
-            return Err(Error::Conflict(
-                "target profile slab transitioned to Draining during concurrent write".into(),
-            ));
-        }
-        usage.is_profile_bound.store(true, Ordering::Release);
-        let key = (ptr.byte_offset, ptr.content_id);
-        match usage.profile_entries.get_mut(&key) {
-            Some((existing, rc)) => {
-                *rc = rc.saturating_add(refs);
-                usage.live_extents.fetch_add(refs, Ordering::AcqRel);
-                Ok(*existing)
-            }
-            None => {
-                usage.profile_entries.insert(key, (ptr, refs));
-                let bytes = u64::from(ptr.stored_len);
-                usage.live_stored_bytes.fetch_add(bytes, Ordering::AcqRel);
-                usage.live_extents.fetch_add(refs, Ordering::AcqRel);
-                self.live_stored_bytes.fetch_add(bytes, Ordering::AcqRel);
-                Ok(ptr)
-            }
-        }
-    }
-
-    /// Pin an existing extent inside its exact profile-isolated slab by `count`.
-    pub fn pin_profile_extent(&self, ptr: &ExtentPtr, count: u64) -> Option<ExtentPtr> {
-        let count = count.max(1);
-        if ptr.slab_id.is_zero() {
-            return None;
-        }
-        let mut slabs = self.slabs[slab_shard(ptr.slab_id)].write();
-        let usage = slabs.get_mut(&ptr.slab_id)?;
-        if usage.is_closed() || !usage.is_profile_bound.load(Ordering::Acquire) {
-            return None;
-        }
-        let (existing, rc) = usage
-            .profile_entries
-            .get_mut(&(ptr.byte_offset, ptr.content_id))?;
-        if existing.raw_len != ptr.raw_len {
-            return None;
-        }
-        *rc = rc.saturating_add(count);
-        usage.live_extents.fetch_add(count, Ordering::AcqRel);
-        Some(*existing)
-    }
-
-    /// Read-only lookup of a live extent inside its exact profile-isolated slab.
-    pub fn lookup_profile_live_ptr(&self, ptr: &ExtentPtr) -> Option<ExtentPtr> {
-        if ptr.slab_id.is_zero() {
-            return None;
-        }
-        let slabs = self.slabs[slab_shard(ptr.slab_id)].read();
-        let usage = slabs.get(&ptr.slab_id)?;
-        if usage.is_closed() || !usage.is_profile_bound.load(Ordering::Acquire) {
-            return None;
-        }
-        let (existing, rc) = usage
-            .profile_entries
-            .get(&(ptr.byte_offset, ptr.content_id))?;
-        (*rc > 0 && existing.raw_len == ptr.raw_len).then_some(*existing)
-    }
-
-    /// Release one reference to a profile-isolated extent on its exact `slab_id`.
-    /// Returns `true` if `ptr.slab_id` is profile-bound (even if already released).
-    pub(super) fn release_profile_extent(&self, ptr: &ExtentPtr) -> bool {
-        if ptr.slab_id.is_zero() {
-            return false;
-        }
-        let mut freed_bytes = 0u64;
-        let handled = {
-            let mut slabs = self.slabs[slab_shard(ptr.slab_id)].write();
-            let Some(usage) = slabs.get_mut(&ptr.slab_id) else {
-                return false;
-            };
-            if !usage.is_profile_bound.load(Ordering::Acquire) {
-                false
-            } else {
-                let key = (ptr.byte_offset, ptr.content_id);
-                let mut remove = false;
-                if let Some((existing, rc)) = usage.profile_entries.get_mut(&key)
-                    && existing.raw_len == ptr.raw_len
-                {
-                    let prev = *rc;
-                    *rc = prev.saturating_sub(1);
-                    sub_sat(&usage.live_extents, 1);
-                    if prev <= 1 {
-                        freed_bytes = u64::from(existing.stored_len);
-                        sub_sat(&usage.live_stored_bytes, freed_bytes);
-                        remove = true;
-                    }
-                }
-                if remove {
-                    usage.profile_entries.remove(&key);
-                }
-                true
-            }
-        };
-        if freed_bytes > 0 {
-            sub_sat(&self.live_stored_bytes, freed_bytes);
-        }
-        handled
-    }
-
     /// Release a batch of logical references, grouping per-slab usage updates to minimize lock acquisitions.
     pub fn release_batch(&self, ptrs: &[ExtentPtr]) -> Result<()> {
         for ptr in ptrs {
             ptr.validate()?;
         }
-        let forwards = self.forwards.read();
-        let mut queue = VecDeque::with_capacity(ptrs.len());
-        for ptr in ptrs {
-            if ptr.codec != Codec::Zero && ptr.raw_len != 0 && ptr.content_id != ContentId::ZERO {
-                let ptr = forwards.resolve(*ptr);
-                if self.release_profile_extent(&ptr) {
-                    continue;
-                }
-                queue.push_back(ptr);
-            }
-        }
+        let mut queue = VecDeque::from(self.named(ptrs));
+        queue.retain(is_counted);
         if queue.is_empty() {
             return Ok(());
         }
@@ -528,12 +451,10 @@ impl CasIndex {
             let cid = ptr.content_id;
             let (live_ptr, became_zero) = {
                 let mut shard = self.entries[entry_shard(cid)].write();
-                let Some(entry) = shard.get_mut(&cid) else {
+                let Some(entry) = shard.get_mut(&place(&ptr)) else {
                     continue;
                 };
-                if (entry.ptr.slab_id, entry.ptr.byte_offset, entry.ptr.raw_len)
-                    != (ptr.slab_id, ptr.byte_offset, ptr.raw_len)
-                {
+                if entry.ptr.raw_len != ptr.raw_len {
                     continue;
                 }
                 let live_ptr = entry.ptr;
@@ -544,10 +465,12 @@ impl CasIndex {
                 entry.refcount = prev.saturating_sub(1);
                 let became_zero = prev <= 1;
                 if became_zero {
-                    if let Some(base) = live_ptr.delta_base {
-                        queue.push_back(forwards.resolve(base.into_ptr()));
+                    // The entry names where its base was written, the released
+                    // pointer where it is now.
+                    if let Some(base) = ptr.delta_base {
+                        queue.push_back(base.into_ptr());
                     }
-                    shard.remove(&cid);
+                    shard.remove(&place(&ptr));
                 }
                 (live_ptr, became_zero)
             };
@@ -557,13 +480,15 @@ impl CasIndex {
                 delta.bytes_dec = delta
                     .bytes_dec
                     .saturating_add(u64::from(live_ptr.stored_len));
-                delta.removed_cids.push(live_ptr.content_id);
+                delta
+                    .removed
+                    .push((live_ptr.byte_offset, live_ptr.content_id));
             }
         }
 
         let mut total_freed_bytes = 0u64;
         for (slab_id, delta) in slab_deltas {
-            if delta.removed_cids.is_empty() {
+            if delta.removed.is_empty() {
                 if let Some(usage) = self.slabs[slab_shard(slab_id)].read().get(&slab_id) {
                     sub_sat(&usage.live_extents, delta.extents_dec);
                 }
@@ -572,8 +497,8 @@ impl CasIndex {
                 if let Some(usage) = slabs.get_mut(&slab_id) {
                     sub_sat(&usage.live_extents, delta.extents_dec);
                     sub_sat(&usage.live_stored_bytes, delta.bytes_dec);
-                    for cid in delta.removed_cids {
-                        usage.extents.remove(&cid);
+                    for key in delta.removed {
+                        usage.extents.remove(&key);
                     }
                     total_freed_bytes = total_freed_bytes.saturating_add(delta.bytes_dec);
                 }
@@ -589,32 +514,25 @@ impl CasIndex {
     /// advancing the global CAS epoch so concurrent dedup probes NEVER reuse a draining slab.
     pub fn begin_drain_slab(&self, slab_id: SlabRef) -> Vec<(ContentId, ExtentPtr, u64)> {
         let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
-        let slab_extents: Vec<(ContentId, ExtentPtr)> =
-            self.base_pins.wait_slab_unpinned_and(slab_id, || {
-                let slabs = self.slabs[slab_shard(slab_id)].read();
-                let Some(usage) = slabs.get(&slab_id) else {
-                    return Vec::new();
-                };
-                usage.draining.store(true, Ordering::Release);
-                usage
-                    .extents
-                    .iter()
-                    .map(|(&cid, &ptr)| (cid, ptr))
-                    .collect()
-            });
+        let slab_extents: Vec<ExtentPtr> = self.base_pins.wait_slab_unpinned_and(slab_id, || {
+            let slabs = self.slabs[slab_shard(slab_id)].read();
+            let Some(usage) = slabs.get(&slab_id) else {
+                return Vec::new();
+            };
+            usage.draining.store(true, Ordering::Release);
+            usage.extents.values().copied().collect()
+        });
         if slab_extents.is_empty() {
             return Vec::new();
         }
         let mut to_relocate = Vec::with_capacity(slab_extents.len());
-        for (cid, ptr) in slab_extents {
-            let mut shard = self.entries[entry_shard(cid)].write();
-            if let Some(entry) = shard.get_mut(&cid)
-                && entry.ptr.slab_id == slab_id
-            {
+        for ptr in slab_extents {
+            let mut shard = self.entries[entry_shard(ptr.content_id)].write();
+            if let Some(entry) = shard.get_mut(&place(&ptr)) {
                 entry.state = CasState::Draining;
                 entry.epoch = new_epoch;
                 if entry.refcount > 0 {
-                    to_relocate.push((cid, ptr, entry.refcount));
+                    to_relocate.push((ptr.content_id, ptr, entry.refcount));
                 }
             }
         }
@@ -623,77 +541,65 @@ impl CasIndex {
 
     /// Reopen a slab whose move did not happen: its entries take hits again.
     pub(super) fn abort_drain_slab(&self, slab_id: SlabRef) {
-        let held: Vec<ContentId> = {
+        let held: Vec<ExtentPtr> = {
             let slabs = self.slabs[slab_shard(slab_id)].read();
             let Some(usage) = slabs.get(&slab_id) else {
                 return;
             };
             usage.draining.store(false, Ordering::Release);
-            usage.extents.keys().copied().collect()
+            usage.extents.values().copied().collect()
         };
         // An entry lock is never taken under a slab lock: inserts nest the other way.
-        for cid in held {
-            let mut shard = self.entries[entry_shard(cid)].write();
-            if let Some(entry) = shard.get_mut(&cid)
-                && entry.ptr.slab_id == slab_id
-                && entry.state == CasState::Draining
-            {
+        for ptr in held {
+            let mut shard = self.entries[entry_shard(ptr.content_id)].write();
+            if let Some(entry) = shard.get_mut(&place(&ptr)) {
                 entry.state = CasState::Live;
             }
         }
     }
 
-    /// Where a chunk being moved lies now. A second copy must not take its
-    /// entry over: the move would then miss every pointer to the first.
+    /// Where a shared chunk being moved lies now: a general write refers to it
+    /// there instead of storing it again.
     pub(super) fn moving_ptr(&self, content_id: ContentId) -> Option<ExtentPtr> {
         let shard = self.entries[entry_shard(content_id)].read();
-        let entry = shard.get(&content_id)?;
-        (entry.state == CasState::Draining).then_some(entry.ptr)
+        copies(&shard, content_id)
+            .filter(|entry| entry.state == CasState::Draining)
+            .map(|entry| entry.ptr)
+            .find(|ptr| self.is_shared(ptr.slab_id))
     }
 
     /// Update CAS mapping during compaction relocation without losing existing refcounts.
     pub fn commit_relocated(&self, old_ptr: &ExtentPtr, new_ptr: ExtentPtr) -> Result<()> {
         new_ptr.validate()?;
         let epoch = self.epoch.load(Ordering::Acquire);
-        let old_rc = {
+        let (old_rc, fresh) = {
             let mut shard = self.entries[entry_shard(old_ptr.content_id)].write();
             // A released entry must not come back at the new address.
-            let Some(rc) = shard
-                .get(&old_ptr.content_id)
-                .filter(|e| {
-                    (e.ptr.slab_id, e.ptr.byte_offset) == (old_ptr.slab_id, old_ptr.byte_offset)
-                })
-                .map(|e| e.refcount.max(1))
-            else {
+            let Some(old) = shard.remove(&place(old_ptr)) else {
                 return Ok(());
             };
-            if new_ptr.codec == Codec::Zero {
-                shard.remove(&old_ptr.content_id);
-            } else {
-                shard.insert(
-                    new_ptr.content_id,
-                    CasEntry {
+            let refs = old.refcount.max(1);
+            // A reference that already followed the move is counted there.
+            let fresh = match shard.get_mut(&place(&new_ptr)) {
+                Some(held) => {
+                    self.add_refs(held, refs);
+                    false
+                }
+                None => {
+                    let entry = CasEntry {
                         ptr: new_ptr,
                         state: CasState::Live,
                         epoch,
-                        refcount: rc,
-                    },
-                );
-            }
-            rc
+                        refcount: refs,
+                    };
+                    shard.insert(place(&new_ptr), entry);
+                    true
+                }
+            };
+            (refs, fresh)
         };
-
-        if !new_ptr.slab_id.is_zero() {
-            let mut slabs = self.slabs[slab_shard(new_ptr.slab_id)].write();
-            let new_usage = slabs.entry(new_ptr.slab_id).or_default();
-            let new_bytes = u64::from(new_ptr.stored_len);
-            new_usage
-                .live_stored_bytes
-                .fetch_add(new_bytes, Ordering::AcqRel);
-            new_usage.live_extents.fetch_add(old_rc, Ordering::AcqRel);
-            new_usage.extents.insert(new_ptr.content_id, new_ptr);
-            self.live_stored_bytes
-                .fetch_add(new_bytes, Ordering::AcqRel);
+        if fresh {
+            self.count_extent(new_ptr, old_rc);
         }
         if !old_ptr.slab_id.is_zero() {
             let mut slabs = self.slabs[slab_shard(old_ptr.slab_id)].write();
@@ -702,7 +608,9 @@ impl CasIndex {
                 sub_sat(&old_usage.live_stored_bytes, old_bytes);
                 sub_sat(&old_usage.live_extents, old_rc);
                 sub_sat(&self.live_stored_bytes, old_bytes);
-                old_usage.extents.remove(&old_ptr.content_id);
+                old_usage
+                    .extents
+                    .remove(&(old_ptr.byte_offset, old_ptr.content_id));
             }
         }
         Ok(())
@@ -726,18 +634,17 @@ impl CasIndex {
         usage.retired.store(true, Ordering::Release);
         let rem_total = usage.total_stored_bytes;
         let rem_live = usage.live_stored_bytes.load(Ordering::Acquire);
-        if rem_total > 0 {
-            sub_sat(&self.total_stored_bytes, rem_total);
+        match usage.listed {
+            true => sub_sat(&self.listed_bytes, rem_total),
+            false => sub_sat(&self.total_stored_bytes, rem_total),
         }
         if rem_live > 0 {
             sub_sat(&self.live_stored_bytes, rem_live);
         }
-        usage.profile_entries.clear();
-        for (cid, _) in usage.extents.drain() {
-            let mut shard = self.entries[entry_shard(cid)].write();
-            if shard.get(&cid).is_some_and(|e| e.ptr.slab_id == slab_id) {
-                shard.remove(&cid);
-            }
+        for (_, ptr) in usage.extents.drain() {
+            self.entries[entry_shard(ptr.content_id)]
+                .write()
+                .remove(&place(&ptr));
         }
     }
 
@@ -746,47 +653,175 @@ impl CasIndex {
         self.live_stored_bytes.load(Ordering::Acquire)
     }
 
-    /// Sum total committed stored bytes across all non-retired slabs in `O(1)`.
-    pub fn total_bytes(&self) -> u64 {
-        self.total_stored_bytes.load(Ordering::Acquire)
+    /// Stored bytes of the recorded slabs and of the sized listed ones, in `O(1)`.
+    pub(super) fn occupied_bytes(&self) -> u64 {
+        let recorded = self.total_stored_bytes.load(Ordering::Acquire);
+        recorded.saturating_add(self.listed_bytes.load(Ordering::Acquire))
     }
 
-    /// Identify closed slabs whose live-byte ratio is `< 50%` (excluding `active_slab`),
-    /// ordered by ascending live bytes so 100%-dead slabs free physical slots before
-    /// partially-live slabs allocate relocation targets.
-    pub fn eligible_compaction_slabs(&self, active_slab: Option<SlabRef>) -> (usize, Vec<SlabRef>) {
-        let mut scanned = 0usize;
+    /// Stored bytes of all slabs counted here; `None` while a peer's list is
+    /// not read to its end or the size of one slab is not known.
+    pub fn total_bytes(&self) -> Option<u64> {
+        let known = |usage: &SlabUsage| usage.total_stored_bytes > 0;
+        let mut shards = self.slabs.iter();
+        let all = !self.unproven.load(Ordering::Acquire)
+            && shards.all(|shard| shard.read().values().all(known));
+        all.then(|| self.occupied_bytes())
+    }
+
+    /// The most the counted slabs can occupy: one of unknown size holds up to
+    /// a whole slab. `None` while a list may still name slabs not counted.
+    pub(super) fn occupied_bound(&self) -> Option<u64> {
+        if self.unproven.load(Ordering::Acquire) {
+            return None;
+        }
+        let shards = self.slabs.iter();
+        let unsized_slabs: usize = shards
+            .map(|shard| {
+                let held = shard.read();
+                held.values().filter(|u| u.total_stored_bytes == 0).count()
+            })
+            .sum();
+        let rest = (unsized_slabs as u64).saturating_mul(u64::from(SLAB_BYTES));
+        Some(self.occupied_bytes().saturating_add(rest))
+    }
+
+    /// Counted slabs that `keep` picks.
+    pub(super) fn counted_where(&self, keep: impl Fn(SlabRef) -> bool) -> Vec<SlabRef> {
+        let shards = self.slabs.iter();
+        shards
+            .flat_map(|shard| {
+                let held = shard.read();
+                held.keys()
+                    .copied()
+                    .filter(|&id| keep(id))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Enter a slab a peer lists, unless it is counted already.
+    pub(super) fn list_slab(&self, slab_id: SlabRef) {
+        let mut slabs = self.slabs[slab_shard(slab_id)].write();
+        slabs.entry(slab_id).or_insert_with(|| SlabUsage {
+            listed: true,
+            ..Default::default()
+        });
+    }
+
+    /// The size the holders of a listed slab show.
+    pub(super) fn size_listed(&self, slab_id: SlabRef, bytes: u64) {
+        let mut slabs = self.slabs[slab_shard(slab_id)].write();
+        if let Some(usage) = slabs.get_mut(&slab_id)
+            && (usage.listed || usage.total_stored_bytes == 0)
+        {
+            usage.listed = true;
+            let old = std::mem::replace(&mut usage.total_stored_bytes, bytes);
+            sub_sat(&self.listed_bytes, old);
+            self.listed_bytes.fetch_add(bytes, Ordering::AcqRel);
+        }
+    }
+
+    /// Every holder says it does not have this unrecorded slab.
+    pub(super) fn drop_listed(&self, slab_id: SlabRef) {
+        let mut slabs = self.slabs[slab_shard(slab_id)].write();
+        let unrecorded = |usage: &SlabUsage| {
+            (usage.listed || usage.total_stored_bytes == 0) && usage.extents.is_empty()
+        };
+        if slabs.get(&slab_id).is_some_and(unrecorded)
+            && let Some(usage) = slabs.remove(&slab_id)
+        {
+            sub_sat(&self.listed_bytes, usage.total_stored_bytes);
+        }
+    }
+
+    /// Slabs counted here, in order.
+    pub(super) fn counted_slabs(&self) -> std::collections::BTreeSet<SlabRef> {
+        let shards = self.slabs.iter();
+        shards
+            .flat_map(|shard| shard.read().keys().copied().collect::<Vec<_>>())
+            .collect()
+    }
+
+    /// Bytes beyond the published stripes: move the slab whatever its ratio.
+    pub(super) fn nominate_tail(&self, slab_id: SlabRef) {
+        if let Some(usage) = self.slabs[slab_shard(slab_id)].write().get_mut(&slab_id) {
+            usage.unpublished_tail = true;
+        }
+    }
+
+    /// Resume after the last inspected identity, including rejected nominations.
+    pub(super) fn compaction_page(
+        &self,
+        (active, idle): (Option<SlabRef>, &BTreeSet<SlabRef>),
+        cursor: &mut (usize, Option<SlabRef>),
+        limit: usize,
+        held: &mut BTreeMap<&'static str, u64>,
+    ) -> (usize, Vec<SlabRef>, u64) {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut scanned = 0;
         let mut eligible = Vec::new();
-        for shard in &self.slabs {
-            let slabs = shard.read();
-            for (&slab_id, usage) in slabs.iter() {
-                if Some(slab_id) == active_slab || usage.retired.load(Ordering::Acquire) {
+        let mut partial = 0u64;
+        while cursor.0 < SLAB_SHARDS {
+            let slabs = self.slabs[cursor.0].read();
+            let range = (cursor.1.map_or(Unbounded, Excluded), Unbounded);
+            for (&id, usage) in slabs.range(range) {
+                if scanned == limit {
+                    break;
+                }
+                cursor.1 = Some(id);
+                scanned += 1;
+                if usage.retired.load(Ordering::Acquire) {
                     continue;
                 }
-                scanned += 1;
-                if usage.total_stored_bytes > 0 && usage.live_ratio_pct() < 50 {
-                    let live = usage.live_stored_bytes.load(Ordering::Acquire);
-                    // Non-empty profile-bound slabs are isolated from shared compaction packing;
-                    // only fully unreferenced (0 live) profile slabs enter retirement here.
-                    if usage.is_profile_bound.load(Ordering::Acquire) && live > 0 {
-                        continue;
+                let total = usage.total_stored_bytes;
+                let live = usage.live_stored_bytes.load(Ordering::Acquire);
+                let dead = total.saturating_sub(live);
+                if Some(id) == active {
+                    if dead > 0 {
+                        let bytes = held.entry("active").or_default();
+                        *bytes = bytes.saturating_add(dead);
                     }
-                    eligible.push((live, slab_id));
+                } else if usage.unpublished_tail
+                    || (total > 0 && usage.live_ratio_pct() < 50)
+                    || (total == 0 && usage.extents.is_empty() && idle.contains(&id))
+                {
+                    eligible.push((live, id));
+                } else {
+                    partial = partial.saturating_add(dead);
                 }
             }
+            if scanned == limit {
+                break;
+            }
+            *cursor = (cursor.0 + 1, None);
+        }
+        if cursor.0 == SLAB_SHARDS {
+            *cursor = Default::default();
         }
         eligible.sort_unstable();
         (
             scanned,
-            eligible.into_iter().map(|(_, slab_id)| slab_id).collect(),
+            eligible.into_iter().map(|(_, id)| id).collect(),
+            partial,
         )
     }
 
-    /// Return current `(total_stored_bytes, live_stored_bytes)` for `slab_id`.
+    /// Every pointer into `slab_id` that still holds a reference.
+    pub(super) fn slab_pointers(&self, slab_id: SlabRef) -> Vec<ExtentPtr> {
+        let slabs = self.slabs[slab_shard(slab_id)].read();
+        slabs
+            .get(&slab_id)
+            .map_or_else(Vec::new, |usage| usage.extents.values().copied().collect())
+    }
+
+    /// Return current `(total_stored_bytes, live_stored_bytes)` for `slab_id`, `None`
+    /// while its size is not known here.
     pub fn slab_usage(&self, slab_id: SlabRef) -> Option<(u64, u64)> {
         self.slabs[slab_shard(slab_id)]
             .read()
             .get(&slab_id)
+            .filter(|u| u.total_stored_bytes > 0)
             .map(|u| {
                 (
                     u.total_stored_bytes,
@@ -803,11 +838,26 @@ impl CasIndex {
             .map(|u| u.live_extents.load(Ordering::Acquire))
     }
 
+    /// Return the live refcount of `content_id` over all its copies (for diagnostics and tests).
+    pub fn refcount_of(&self, content_id: ContentId) -> Option<u64> {
+        let shard = self.entries[entry_shard(content_id)].read();
+        copies(&shard, content_id)
+            .map(|e| e.refcount)
+            .reduce(|a, b| a.saturating_add(b))
+    }
+
+    /// Whether the copies of `base`'s content cover `required` delta edges. A
+    /// checkpoint names the base where a delta was written, not where it is now.
+    pub(super) fn covers_edges(&self, base: &BasePtr, required: u64) -> bool {
+        let shard = self.entries[entry_shard(base.content_id)].read();
+        let same = copies(&shard, base.content_id).filter(|e| e.ptr.raw_len == base.raw_len);
+        same.map(|e| e.refcount).sum::<u64>() >= required
+    }
+
     /// Return current [`CasState`] and `epoch` for `content_id` (primarily for diagnostics/tests).
     pub fn inspect_entry(&self, content_id: ContentId) -> Option<(CasState, u64, SlabRef)> {
-        self.entries[entry_shard(content_id)]
-            .read()
-            .get(&content_id)
-            .map(|e| (e.state, e.epoch, e.ptr.slab_id))
+        let shard = self.entries[entry_shard(content_id)].read();
+        let copy = copies(&shard, content_id).next();
+        copy.map(|e| (e.state, e.epoch, e.ptr.slab_id))
     }
 }

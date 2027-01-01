@@ -72,6 +72,15 @@ pub struct PinDomains {
 }
 
 impl PinDomains {
+    pub(crate) fn reason(self) -> &'static str {
+        match (self.branch, self.worm) {
+            (true, true) => "branch+worm",
+            (true, false) => "branch",
+            (false, true) => "worm",
+            (false, false) => "unknown_generation",
+        }
+    }
+
     pub fn any(self) -> bool {
         self.branch || self.worm
     }
@@ -144,11 +153,9 @@ pub fn visit_pinned_stage_receipts(
 
 /// Store generation of the lowest remaining manifest block of a live committed, non-empty body.
 ///
-/// Online GC pruning deletes a manifest prefix in bounded batches and writes the retired record
-/// only with the final batch, so a committed, non-retired stage may legitimately have lost block 0
-/// while later blocks remain. The lowest remaining block keeps such a partially pruned body pinned
-/// until pruning completes; a body with no remaining block carries no pinned extents. The lowest
-/// remaining block must decode: corruption fails closed instead of dropping the pin.
+/// Online collection fences the owner before removing manifest pages. A retired
+/// operation no longer supplies a base receipt. A live alias retains its shared
+/// manifest independently. A malformed first block always fails closed.
 fn committed_body_generation(
     source: &Snapshot,
     dataset: DatasetId,

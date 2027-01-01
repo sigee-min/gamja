@@ -30,6 +30,7 @@ pub(super) use table::TableRecovery;
 pub(super) fn move_key(key: &[u8]) -> bool {
     forward::row_forward_key(key)
         || forward::open_page(key).is_some()
+        || forward::sealed_page(key).is_some()
         || key == forward::RETIRED_KEY
         || key == forward::CLOSED_KEY
 }

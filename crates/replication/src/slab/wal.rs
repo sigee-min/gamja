@@ -4,23 +4,19 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    cas::CasIndex,
+    cas::{CasIndex, is_counted, place},
     wal_codec::{
         OP_CHECKPOINT_STRIPE, OP_RELEASE, OP_RELOCATED, OP_RETIRE_SLAB, OP_STRIPE,
-        WAL_HEADER_BYTES, checked_op_count, encode_acquisition, encode_bind_slab_profile,
-        encode_commit_live, encode_frame_with, encode_idempotent_releases_frame, encode_len_ptr,
-        encode_origin, encode_pending_delete_slab, encode_pin, encode_pin_profile_extent,
-        encode_ptr_op, encode_stripe_record,
+        WAL_HEADER_BYTES, checked_op_count, encode_acquisition, encode_commit_live,
+        encode_frame_with, encode_idempotent_releases_frame, encode_len_ptr, encode_origin,
+        encode_pending_delete_slab, encode_pin, encode_ptr_op, encode_stripe_record,
     },
     wal_replay::{
         AllocationFence, build_ring_snapshot, persist_store_checkpoint, replay_ring_and_checkpoint,
     },
     writer::{StripeDir, StripeRecord},
 };
-use contracts::{
-    ops::StorageProfile,
-    slab::{Codec, ContentId, ExtentPtr, Generation, SlabLoc, SlabRef, StoreId},
-};
+use contracts::slab::{BasePtr, Codec, ExtentPtr, Generation, SlabLoc, SlabRef, StoreId};
 use model::{
     Error, ErrorKind, Result,
     binary::{BLAKE3_TRAILER_LEN, BinaryWriter},
@@ -44,8 +40,6 @@ struct MetaWalState {
     ckpt_chunks: u32,
     /// Durable `OP_RESERVE_SLAB` layouts not yet resolved by publication or a deletion record.
     reserved: HashMap<SlabRef, Arc<SlabLoc>>,
-    /// Durable `OP_BIND_SLAB_PROFILE` bindings surviving reopen/restart.
-    slab_profiles: HashMap<SlabRef, StorageProfile>,
     /// High-water IDs survive resolution/retirement independently of physical layout state.
     allocation_fence: AllocationFence,
     /// This store and the generation of this open.
@@ -84,7 +78,6 @@ impl MetaWal {
                 logged_slabs: outcome.logged_slabs,
                 ckpt_chunks: outcome.ckpt_chunks,
                 reserved: outcome.reserved_slabs,
-                slab_profiles: outcome.slab_profiles,
                 allocation_fence: outcome.allocation_fence,
                 origin: (store, generation),
             }),
@@ -120,10 +113,6 @@ impl MetaWal {
             }
             result => result,
         }
-    }
-
-    pub(super) fn slab_profiles_snapshot(&self) -> HashMap<SlabRef, StorageProfile> {
-        self.state.lock().slab_profiles.clone()
     }
 
     pub(super) fn max_local_seq(&self, replica_prefix: u32) -> u32 {
@@ -180,7 +169,7 @@ impl MetaWal {
     }
 
     /// Atomically stage, durably log to MetaWal, and publish committed stripes (into `StripeDir`
-    /// and `CasIndex`) + dedup pins under `wal.state`.
+    /// and `CasIndex`) under `wal.state`.
     ///
     /// Staging and WAL append run **before** `publish` mutates live `StripeDir` or `CasIndex`
     /// state, so a staging, encoding, or WAL append failure leaves both `StripeDir` and `CasIndex`
@@ -188,44 +177,17 @@ impl MetaWal {
     /// this handle until reopen/recovery.
     pub(super) fn apply_committed_stripes<T, S, P>(&self, stage: S, publish: P) -> Result<()>
     where
-        S: FnOnce() -> Result<(
-            T,
-            Vec<Arc<StripeRecord>>,
-            Vec<(ExtentPtr, u64)>,
-            Vec<(ContentId, u64)>,
-        )>,
-        P: FnOnce(T) -> Result<()>,
-    {
-        self.apply_committed_stripes_for_profile(None, stage, publish)
-    }
-
-    pub(super) fn apply_committed_stripes_for_profile<T, S, P>(
-        &self,
-        profile_binding: Option<(SlabRef, &StorageProfile)>,
-        stage: S,
-        publish: P,
-    ) -> Result<()>
-    where
-        S: FnOnce() -> Result<(
-            T,
-            Vec<Arc<StripeRecord>>,
-            Vec<(ExtentPtr, u64)>,
-            Vec<(ContentId, u64)>,
-        )>,
+        S: FnOnce() -> Result<(T, Vec<Arc<StripeRecord>>, Vec<(ExtentPtr, u64)>)>,
         P: FnOnce(T) -> Result<()>,
     {
         let mut st = self.state.lock();
         self.ensure_not_fenced()?;
-        let (staged, records, committed, pins) = stage()?;
-        let count = records.len() + committed.len() + pins.len();
+        let (staged, records, committed) = stage()?;
+        let count = records.len() + committed.len();
         if count == 0 {
             return Ok(());
         }
-        let emit_binding = profile_binding.filter(|(id, _)| !st.slab_profiles.contains_key(id));
-        self.encode_and_sync_stripes(&mut st, emit_binding, &records, &committed, &pins)?;
-        if let Some((slab_id, profile)) = emit_binding {
-            st.slab_profiles.insert(slab_id, profile.clone());
-        }
+        self.encode_and_sync_stripes(&mut st, &records, &committed)?;
         drop(records);
         if let Err(err) = publish(staged) {
             self.fenced.store(true, Ordering::Release);
@@ -280,71 +242,47 @@ impl MetaWal {
         let mut imported_base = None;
         let mut out = Vec::with_capacity(ptrs.len());
         let mut wal_commits: Vec<(ExtentPtr, u64)> = Vec::new();
-        let mut wal_pins: Vec<(ContentId, u64)> = Vec::new();
-        let mut wal_profile_pins: Vec<(ExtentPtr, u64)> = Vec::new();
+        let mut wal_pins: Vec<(ExtentPtr, u64)> = Vec::new();
         let mut rollback: Vec<ExtentPtr> = Vec::new();
 
         let res: Result<()> = (|| {
             for ptr in ptrs {
                 ptr.validate()?;
+                // The pin follows moves; a receipt keeps the pointer it was decided with.
+                let ptr = &cas.forwards.read().resolve(*ptr);
                 if ptr.codec == Codec::Zero {
                     out.push(*ptr);
                     continue;
                 }
-                if cas.is_profile_slab(ptr.slab_id) {
-                    let pinned = cas.pin_profile_extent(ptr, 1).ok_or(Error::NotFound)?;
-                    rollback.push(pinned);
-                    wal_profile_pins.push((pinned, 1));
-                    out.push(pinned);
-                    continue;
-                }
-                let (pinned, was_inserted) = match cas.pin(ptr.content_id) {
-                    Some(existing) => (existing, false),
-                    None => {
-                        if !multi_target {
-                            return Err(Error::NotFound);
-                        }
-                        if let Some(base) = ptr.delta_base
-                            && cas.lookup_live_ptr(base.content_id).is_none()
-                        {
-                            let base = cas.insert_live(base.into_ptr(), None, 1)?;
-                            imported_base = Some(base);
-                            wal_commits.push((base, 1));
-                            rollback.push(base);
-                        }
-                        (cas.insert_live(*ptr, None, 1)?, true)
+                let pinned = if let Some(existing) = cas.hold(ptr, 1) {
+                    wal_pins.push((existing, 1));
+                    existing
+                } else {
+                    if !multi_target {
+                        return Err(Error::NotFound);
                     }
+                    if let Some(base) = ptr.delta_base.map(BasePtr::into_ptr)
+                        && !cas.is_live_at(place(&base))
+                    {
+                        let base = cas.insert_live(base, None, 1)?;
+                        imported_base = Some(base);
+                        wal_commits.push((base, 1));
+                        rollback.push(base);
+                    }
+                    let inserted = cas.insert_live(*ptr, None, 1)?;
+                    wal_commits.push((inserted, 1));
+                    inserted
                 };
                 rollback.push(pinned);
-                if marker.is_some()
-                    && (pinned.slab_id, pinned.byte_offset) != (ptr.slab_id, ptr.byte_offset)
-                {
-                    return Err(Error::conflict("acquisition names another placed extent"));
-                }
-                if pinned.raw_len != ptr.raw_len {
-                    return Err(Error::Corruption(
-                        "CAS pinned extent raw_len disagrees with request".into(),
-                    ));
-                }
-                if was_inserted {
-                    wal_commits.push((pinned, 1));
-                } else {
-                    wal_pins.push((ptr.content_id, 1));
-                }
                 out.push(pinned);
             }
             let total = wal_commits.len()
                 + wal_pins.len()
-                + wal_profile_pins.len()
                 + usize::from(marker.is_some())
                 + usize::from(imported_base.is_some());
             if total > 0 {
                 let mut w = BinaryWriter::with_capacity(
-                    WAL_HEADER_BYTES
-                        + 4
-                        + (wal_commits.len() + wal_profile_pins.len()) * 88
-                        + wal_pins.len() * 41
-                        + 32,
+                    WAL_HEADER_BYTES + 4 + (wal_commits.len() + wal_pins.len()) * 88 + 32,
                 );
                 let mut dummy_seen = HashSet::new();
                 encode_frame_with(&mut w, &mut dummy_seen, |w, _| {
@@ -352,11 +290,8 @@ impl MetaWal {
                     for &(ptr, refs) in &wal_commits {
                         encode_commit_live(w, &ptr, refs)?;
                     }
-                    for &(cid, count) in &wal_pins {
-                        encode_pin(w, cid, count);
-                    }
-                    for &(ptr, count) in &wal_profile_pins {
-                        encode_pin_profile_extent(w, &ptr, count)?;
+                    for &(ptr, count) in &wal_pins {
+                        encode_pin(w, &ptr, count)?;
                     }
                     if let Some(base) = imported_base {
                         encode_ptr_op(w, OP_RELEASE, &base)?;
@@ -389,13 +324,13 @@ impl MetaWal {
         Ok(out)
     }
 
-    /// Atomically pin a batch of dedup-hit `(ContentId, count)` pairs and sync `OP_PIN` under
+    /// Atomically pin a batch of dedup-hit `(place, count)` pairs and sync `OP_PIN` under
     /// `wal.state`. Any entry that vanished concurrently is returned in the second tuple element
     /// while all remaining hits stay pinned and durably logged.
     pub(super) fn apply_pin_hits(
         &self,
         cas: &CasIndex,
-        reqs: &[(usize, ContentId, u64)],
+        reqs: &[(usize, ExtentPtr, u64)],
     ) -> Result<PinHitsOutcome> {
         if reqs.is_empty() {
             return Ok((Vec::new(), Vec::new()));
@@ -404,23 +339,20 @@ impl MetaWal {
         self.ensure_not_fenced()?;
         let mut pinned: Vec<(usize, ExtentPtr, u64)> = Vec::with_capacity(reqs.len());
         let mut vanished: Vec<usize> = Vec::new();
-        let mut wal_pins: Vec<(ContentId, u64)> = Vec::with_capacity(reqs.len());
-        for &(u_idx, cid, count) in reqs {
-            if let Some(ptr) = cas.pin_n(cid, count) {
+        for &(u_idx, hit, count) in reqs {
+            if let Some(ptr) = cas.hold(&hit, count) {
                 pinned.push((u_idx, ptr, count));
-                wal_pins.push((cid, count));
             } else {
                 vanished.push(u_idx);
             }
         }
-        if !wal_pins.is_empty() {
-            let mut w =
-                BinaryWriter::with_capacity(WAL_HEADER_BYTES + 4 + wal_pins.len() * 41 + 32);
+        if !pinned.is_empty() {
+            let mut w = BinaryWriter::with_capacity(WAL_HEADER_BYTES + 4 + pinned.len() * 88 + 32);
             let mut dummy_seen = HashSet::new();
             let res = encode_frame_with(&mut w, &mut dummy_seen, |w, _| {
-                w.write_u32_be(checked_op_count(wal_pins.len())?);
-                for &(cid, count) in &wal_pins {
-                    encode_pin(w, cid, count);
+                w.write_u32_be(checked_op_count(pinned.len())?);
+                for (_, ptr, count) in &pinned {
+                    encode_pin(w, ptr, *count)?;
                 }
                 Ok(())
             })
@@ -442,13 +374,9 @@ impl MetaWal {
         for ptr in ptrs {
             ptr.validate()?;
         }
-        // Replay runs before the move ledger loads. Log the resolved place.
         let mut st = self.state.lock();
-        let live_ptrs: Vec<ExtentPtr> = ptrs
-            .iter()
-            .filter(|p| p.codec != Codec::Zero && p.raw_len != 0 && p.content_id != ContentId::ZERO)
-            .map(|p| cas.forwards.read().resolve(*p))
-            .collect();
+        let mut live_ptrs = cas.named(ptrs);
+        live_ptrs.retain(is_counted);
         if live_ptrs.is_empty() {
             return Ok(());
         }
@@ -471,9 +399,11 @@ impl MetaWal {
         cas.release_batch(&live_ptrs)
     }
 
-    /// Log and install stripes a move has written, before the move is decided:
-    /// a refused one leaves stripes no pointer names, which compaction retires.
-    pub(super) fn apply_moved_stripes(
+    /// Log and install stripes no frame of this log names yet: those a move has
+    /// written, before it is decided (a refused one leaves stripes no pointer
+    /// names, which compaction retires), and those read from fragments of a slab
+    /// another store wrote.
+    pub(super) fn apply_stripes(
         &self,
         directory: &StripeDir,
         cas: &CasIndex,
@@ -500,8 +430,7 @@ impl MetaWal {
         st.resolve_reservations(newly_seen.iter().copied());
         st.logged_slabs.extend(newly_seen);
         for rec in new_stripes {
-            directory.insert_arc(Arc::clone(rec));
-            cas.register_slab_bytes(rec.header.slab_id, u64::from(rec.header.payload_bytes));
+            directory.enter(Arc::clone(rec), cas);
         }
         Ok(())
     }
@@ -553,7 +482,6 @@ impl MetaWal {
         for (slab, loc) in retired {
             st.resolve_reservations([*slab]);
             st.logged_slabs.remove(slab);
-            st.slab_profiles.remove(slab);
             directory.remove_slab(*slab);
             cas.mark_slab_retired(*slab);
             if let Some(loc) = loc {
@@ -642,7 +570,6 @@ impl MetaWal {
             pending_deletes,
             &st.reserved,
             &st.allocation_fence,
-            &st.slab_profiles,
             st.origin,
         )?;
         if let Some(store) = volume_store {
@@ -669,26 +596,14 @@ impl MetaWal {
     fn encode_and_sync_stripes(
         &self,
         st: &mut MetaWalState,
-        profile_binding: Option<(SlabRef, &StorageProfile)>,
         records: &[Arc<StripeRecord>],
         committed: &[(ExtentPtr, u64)],
-        pins: &[(ContentId, u64)],
     ) -> Result<()> {
-        let count =
-            usize::from(profile_binding.is_some()) + records.len() + committed.len() + pins.len();
-        let mut w = BinaryWriter::with_capacity(
-            256 + usize::from(profile_binding.is_some()) * 512
-                + records.len() * 320
-                + committed.len() * 88,
-        );
+        let count = records.len() + committed.len();
+        let mut w = BinaryWriter::with_capacity(256 + records.len() * 320 + committed.len() * 88);
         let mut newly_seen = HashSet::new();
         encode_frame_with(&mut w, &mut newly_seen, |w, newly_seen| {
             w.write_u32_be(checked_op_count(count)?);
-            // Emit profile binding BEFORE stripes and CommitLive so replay classifies
-            // every extent on this slab in the profile-isolated table.
-            if let Some((slab_id, profile)) = profile_binding {
-                encode_bind_slab_profile(w, slab_id, profile)?;
-            }
             for rec in records {
                 let slab_id = rec.header.slab_id;
                 let include_loc = !st.logged_slabs.contains(&slab_id) && newly_seen.insert(slab_id);
@@ -697,9 +612,6 @@ impl MetaWal {
             }
             for &(ptr, refs) in committed {
                 encode_commit_live(w, &ptr, refs)?;
-            }
-            for &(cid, pin_count) in pins {
-                encode_pin(w, cid, pin_count);
             }
             Ok(())
         })?;

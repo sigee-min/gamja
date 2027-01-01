@@ -1,11 +1,11 @@
 //! Online GC engine orchestration across Phase 1 mark, Phase 2 compaction/prune, and Phase 3 reclamation.
 
 mod run;
+pub(super) use run::mark_pending;
 mod state;
 
 use super::{AdaptiveThresholdTier, OnlineGcConfig};
 use crate::{Pool, approval::Runtime, blob::NativeBlob};
-use contracts::slab::{ExtentRootRegistry, ExtentRootVisitor};
 use model::{CachePadded, Result};
 use parking_lot::Mutex;
 use state::{EngineState, compute_store_disk_usage_pct};
@@ -21,7 +21,6 @@ pub struct OnlineGcEngine {
     pub(in crate::gc::online) blob: Option<Arc<NativeBlob>>,
     pub(in crate::gc::online) runtime: Option<Arc<Runtime>>,
     pub(in crate::gc::online) config: OnlineGcConfig,
-    pub(in crate::gc::online) extent_visitors: Arc<ExtentRootRegistry>,
     run_lock: Mutex<()>,
     pub(in crate::gc::online) stop: CachePadded<AtomicBool>,
     runs_total: CachePadded<AtomicU64>,
@@ -65,7 +64,6 @@ impl OnlineGcEngine {
             blob,
             runtime,
             config,
-            extent_visitors: Arc::new(ExtentRootRegistry::new()),
             run_lock: Mutex::new(()),
             stop: CachePadded::new(AtomicBool::new(false)),
             runs_total: CachePadded::new(AtomicU64::new(0)),
@@ -77,7 +75,10 @@ impl OnlineGcEngine {
                 adaptive_threshold_tier: initial_tier,
                 disk_usage_pct: initial_pct,
                 last_report: None,
-                phase3_cursor: volume::ClosedSegmentCursor::default(),
+                pass: None,
+                slab: Default::default(),
+                releases: Default::default(),
+                segments: volume::ClosedSegmentCursor::default(),
             }),
         })
     }
@@ -85,19 +86,16 @@ impl OnlineGcEngine {
     /// Signal any in-progress run to abort promptly (used during clean SIGTERM shutdown drain).
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.state.lock().pass = None;
+    }
+
+    pub fn serves(&self, runtime: &Arc<Runtime>) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, runtime))
     }
 
     pub fn config(&self) -> &OnlineGcConfig {
         &self.config
-    }
-
-    pub fn register_extent_visitor(&self, visitor: Arc<dyn ExtentRootVisitor>) {
-        self.extent_visitors.register(visitor);
-    }
-
-    /// Builder-style variant of [`Self::register_extent_visitor`].
-    pub fn with_extent_visitor(self, visitor: Arc<dyn ExtentRootVisitor>) -> Self {
-        self.extent_visitors.register(visitor);
-        self
     }
 }

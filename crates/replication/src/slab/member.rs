@@ -6,7 +6,7 @@ use super::{
     cas_pins::SlabWritePinGuard,
     format::{SlabShardStripeLocation, StripeHeader},
     store::PlacementGeneration,
-    transport::LocalSlabShard,
+    transport::{BUSY, LocalSlabShard},
 };
 use crate::BodyRefusal;
 use contracts::{
@@ -133,7 +133,8 @@ impl SlabFabric {
             // No proof installs between the comparison and the delete.
             let _install = self.restore.lock();
             let held = |disk| {
-                let found = self.transport.describe_slab(disk, entry.slab_id);
+                // A busy successor keeps the shard for a later pass.
+                let found = self.transport.described(disk, entry.slab_id, true);
                 let found = found.ok().flatten();
                 found.filter(|found| found.location.slab_id == entry.slab_id)
             };
@@ -194,8 +195,9 @@ impl SlabFabric {
         ptr: ExtentPtr,
         disk: ReplicaId,
         index: u8,
+        background: bool,
     ) -> Result<Option<SlabShardStripeLocation>> {
-        let Some(found) = self.transport.describe_slab(disk, ptr.slab_id)? else {
+        let Some(found) = self.transport.described(disk, ptr.slab_id, background)? else {
             return Ok(None);
         };
         found.validate()?;
@@ -238,6 +240,9 @@ impl SlabFabric {
                 shard,
             })
         };
+        // Taking over a member's fragments is background work; proving a live
+        // entry is not, and never waits for a turn.
+        let background = !proof.replaced.is_empty();
         let targets = self.targets_snapshot();
         let location = self
             .directory
@@ -250,7 +255,7 @@ impl SlabFabric {
                     .chain(proof.replaced.keys().chain(&proof.others).copied())
                     .chain(targets.iter().map(|target| target.replica))
                     .find_map(|replica| {
-                        let found = self.transport.describe_slab(replica, ptr.slab_id);
+                        let found = self.transport.described(replica, ptr.slab_id, background);
                         found.ok().flatten().map(|found| found.location)
                     })
             })
@@ -272,6 +277,9 @@ impl SlabFabric {
             };
             self.hold_fragment(ptr, shard.index, disk, proof)
                 .map_err(|error| {
+                    if matches!(&error, Error::Conflict(message) if message == BUSY) {
+                        return error;
+                    }
                     model::log::warn(
                         "replication",
                         "a body is not proven",
@@ -294,7 +302,8 @@ impl SlabFabric {
             return Err(Error::conflict("the member has no such disk"));
         }
         let _install = self.restore.lock();
-        let held = self.stripe_at(ptr, disk, index)?;
+        let background = !proof.replaced.is_empty();
+        let held = self.stripe_at(ptr, disk, index, background)?;
         if let Some(stripe) = &held
             && self.reads_back(disk, stripe)?
         {
@@ -302,9 +311,9 @@ impl SlabFabric {
         }
         // Whoever holds a fragment now is a source, whatever disk is written.
         let members = proof.replaced.keys().chain(&proof.others).copied();
-        let (written, records) = self
-            .reader
-            .held_stripes(ptr.slab_id, Some((disk, members.collect())))?;
+        let (written, records) =
+            self.reader
+                .held_stripes(ptr.slab_id, Some((disk, members.collect())), background)?;
         let mut records = records.into_iter();
         let record = records
             .find(|record| covers(&record.header, ptr))
@@ -331,12 +340,13 @@ impl SlabFabric {
                     record.header.profile,
                     self.cas.epoch(),
                     &written,
+                    &record.binding,
                 )?;
                 self.transport
-                    .append_stripe(disk, ptr.slab_id, index, &segment, &frame, data)?;
+                    .copy_stripe(disk, ptr.slab_id, index, &segment, &frame, data)?;
             }
         }
-        match self.stripe_at(ptr, disk, index)? {
+        match self.stripe_at(ptr, disk, index, background)? {
             Some(stripe)
                 if stripe.frame.encode()? == frame && self.reads_back(disk, &stripe)? =>
             {
@@ -348,7 +358,7 @@ impl SlabFabric {
 }
 
 /// Whether the stripe holds every stored byte of `ptr`.
-fn covers(header: &StripeHeader, ptr: ExtentPtr) -> bool {
+pub(super) fn covers(header: &StripeHeader, ptr: ExtentPtr) -> bool {
     ptr.byte_offset
         .checked_sub(header.logical_offset)
         .and_then(|start| start.checked_add(ptr.stored_len))

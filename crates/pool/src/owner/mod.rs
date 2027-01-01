@@ -19,7 +19,7 @@ pub(crate) mod format;
 pub(crate) mod lifecycle;
 mod protocols;
 mod retire;
-pub use retire::{BlobPurgeBatch, DatasetResidualCounts, RetireDeferred};
+pub use retire::{DatasetResidualCounts, RetireDeferred};
 mod shared_approval;
 pub use shared_approval::SharedPool;
 

@@ -151,8 +151,7 @@ fn branch_gc_scans_abort_on_malformed_keys_without_partial_sweep() -> Result<()>
     ];
 
     let live_bytes_before = fabric.cas_index().live_bytes();
-    let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
-        .with_extent_visitor(Arc::new(BranchExtentRootVisitor::new(Arc::clone(&store))));
+    let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?;
 
     for (label, bad_key, bad_val) in malformed_cases {
         store.transaction(|tx| tx.put(&bad_key, &bad_val))?;

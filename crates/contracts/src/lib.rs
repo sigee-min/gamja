@@ -484,11 +484,6 @@ pub trait BlobPort: storage::ImmutableReferences {
     /// Only authenticated coordinator decisions may reach this internal port.
     /// Repeated decisions are idempotent; PENDING never authorizes reclamation.
     fn apply_decision(&self, decision: &OperationDecision) -> Result<()>;
-    /// Synchronously reclaim an unshared committed receipt's manifest blocks and release its
-    /// referenced slab extents once all metadata roots pointing to `receipt` have been deleted.
-    fn reclaim_receipt(&self, _receipt: &PreparedReceipt) -> Result<()> {
-        Ok(())
-    }
 }
 
 #[cfg(feature = "files")]

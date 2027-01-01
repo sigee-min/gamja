@@ -293,7 +293,7 @@ impl NativeBlob {
                 .inner
                 .fabric
                 .as_ref()
-                .and_then(|f| f.cas_index().lookup_live_ptr(ContentId(chunk.hash.0)));
+                .and_then(|f| f.dedup_candidate(ContentId(chunk.hash.0)));
             refresh_chunk(chunk, live_ptr)?;
         }
         Ok(())

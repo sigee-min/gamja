@@ -1,7 +1,7 @@
 use super::{Fault, Spy};
 use crate::test_slab;
 use bytes::Bytes;
-use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabPort};
+use contracts::slab::{Codec, ContentId, ExtentPtr, SlabPort};
 use model::{Error, Result, cdc::Sketch};
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, io::Read};
@@ -10,7 +10,6 @@ use std::{collections::BTreeMap, io::Read};
 pub struct MemSlab {
     pins: super::TestPins,
     live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
-    dead: Mutex<BTreeMap<u32, Bytes>>,
     next_off: Mutex<u32>,
     pub reads: Spy,
     pub before_batch: Fault,
@@ -85,10 +84,8 @@ impl SlabPort for MemSlab {
         let mut live = self.live.lock();
         if let Some((_, rc)) = live.get_mut(&ptr.byte_offset) {
             *rc = rc.saturating_sub(1);
-            if *rc == 0
-                && let Some((bytes, _)) = live.remove(&ptr.byte_offset)
-            {
-                self.dead.lock().insert(ptr.byte_offset, bytes);
+            if *rc == 0 {
+                live.remove(&ptr.byte_offset);
             }
         }
         Ok(())
@@ -103,17 +100,6 @@ impl SlabPort for MemSlab {
             }
         }
         Ok(())
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        let mut dead = self.dead.lock();
-        let bytes: u64 = dead.values().map(|b| b.len() as u64).sum();
-        let count = dead.len();
-        dead.clear();
-        Ok(CompactReport {
-            compacted_slabs: count,
-            reclaimed_bytes: bytes,
-            ..CompactReport::default()
-        })
     }
 }
 
@@ -150,9 +136,6 @@ macro_rules! reject_slab_writes {
         }
         fn release(&self, _: &$crate::contracts::slab::ExtentPtr) -> $crate::model::Result<()> {
             panic!("unexpected release")
-        }
-        fn compact(&self) -> $crate::model::Result<$crate::contracts::slab::CompactReport> {
-            panic!("unexpected compaction")
         }
     };
 }

@@ -1118,7 +1118,11 @@ mod exclusive_deadline {
             let live = rows(rt, &manifests)?;
             let (bucket, body) = (model::DatasetId(1), [7; 64 << 10]);
             upload(rt, bucket, "gone", &body)?;
+            let reader = rt.pool().raw_store().snapshot()?;
             unlink(rt, bucket, "gone")?;
+            drive(rt, [], || collect(rt))?;
+            assert!(rows(rt, crate::blob::gc::RETIRED)?.is_empty());
+            drop(reader);
             drive(rt, [], || collect(rt))?;
             coord.read_fence(coord.committed_order())?;
             let retired = rows(rt, crate::blob::gc::RETIRED)?;
@@ -1128,6 +1132,10 @@ mod exclusive_deadline {
                 collect(member)?;
                 assert_eq!(rows(member, &manifests)?, live);
             }
+            let again = upload(rt, bucket, "again", &body)?.into_info();
+            let (objects, mut read) = (rt.user_objects(), Vec::new());
+            drive(rt, [], || objects.get_range(&again, 0, 64 << 10, &mut read))?;
+            assert_eq!(read, body);
             use contracts::{admission::Credits, block::SECTOR_BYTES, routing::ShardId};
             let shard = ShardId(rt.shard_id());
             let init = |r: &Runtime| {
@@ -1479,6 +1487,7 @@ mod exclusive_deadline {
                 }
                 sim.action("gc tick");
                 promoted.reclaim_eligible_segments()?;
+                drive(new_primary, [], || collect(new_primary))?;
                 let retry = drive(new_primary, [], || {
                     new_primary.commit_conditional_before(1, &batch, bound(3))
                 })?;

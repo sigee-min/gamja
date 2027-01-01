@@ -2,13 +2,14 @@
 #![forbid(unsafe_code)]
 
 use super::{
+    cas::place,
     reader::ReadOpts,
     slicer::slice_aligned_frames,
     store::{SLAB_STREAM_WINDOW_BYTES, SLAB_STREAM_WINDOW_CHUNKS, SlabFabric},
 };
 use bytes::Bytes;
 use contracts::slab::{
-    Codec, CompactReport, ExtentPtr, MAX_CHUNK_BYTES, SlabLoc, SlabPort, SlabRef,
+    Codec, ExtentPtr, MAX_CHUNK_BYTES, SlabLoc, SlabPort, SlabRef,
     acquisition::{AcquisitionRelease, PinSettlement},
 };
 use model::{
@@ -147,24 +148,27 @@ impl SlabPort for SlabFabric {
             return Ok(Vec::new());
         }
         let multi_target = self.config.read().targets.len() > 1;
-        let ptrs: Vec<ExtentPtr> = ptrs.iter().map(|ptr| self.resolve(ptr)).collect();
-        let ptrs = ptrs.as_slice();
+        let mut targets = Vec::with_capacity(ptrs.len());
         for ptr in ptrs {
             ptr.validate()?;
-            let held = self.cas.entry_ptr(ptr.content_id).unwrap_or(*ptr);
-            self.writable(held.slab_id)?;
-            if ptr.codec != Codec::Zero
-                && multi_target
-                && self.directory.locate(ptr.slab_id).is_none()
-            {
-                self.reader.discover_slab_directory(ptr.slab_id)?;
+            let mut ptr = self.resolve(ptr);
+            if ptr.codec != Codec::Zero {
+                if multi_target && self.directory.locate(ptr.slab_id).is_none() {
+                    self.reader.discover_slab_directory(ptr.slab_id)?;
+                }
+                // Another shared copy answers for a shared one that is gone.
+                if !self.cas.is_live_at(place(&ptr)) && self.cas.is_shared(ptr.slab_id) {
+                    let other = self.cas.lookup_live_ptr(ptr.content_id);
+                    ptr = other.filter(|o| o.raw_len == ptr.raw_len).unwrap_or(ptr);
+                }
+                self.writable(ptr.slab_id)?;
             }
+            targets.push(ptr);
         }
+        let ptrs = targets.as_slice();
         if let Some(wal) = &self.wal {
             self.checkpoint_wal_if_needed()?;
-            let out = wal.apply_pins(&self.cas, ptrs, multi_target)?;
-            self.checkpoint_wal_if_needed()?;
-            return Ok(out);
+            return wal.apply_pins(&self.cas, ptrs, multi_target);
         }
         let mut out = Vec::with_capacity(ptrs.len());
         let mut rollback: Vec<ExtentPtr> = Vec::new();
@@ -174,27 +178,12 @@ impl SlabPort for SlabFabric {
                     out.push(*ptr);
                     continue;
                 }
-                if self.cas.is_profile_slab(ptr.slab_id) {
-                    let pinned = self.cas.pin_profile_extent(ptr, 1).ok_or(Error::NotFound)?;
-                    rollback.push(pinned);
-                    out.push(pinned);
-                    continue;
-                }
-                let pinned = match self.cas.pin(ptr.content_id) {
+                let pinned = match self.cas.hold(ptr, 1) {
                     Some(existing) => existing,
-                    None => {
-                        if !multi_target {
-                            return Err(Error::NotFound);
-                        }
-                        self.cas.insert_live(*ptr, None, 1)?
-                    }
+                    None if multi_target => self.cas.insert_live(*ptr, None, 1)?,
+                    None => return Err(Error::NotFound),
                 };
                 rollback.push(pinned);
-                if pinned.raw_len != ptr.raw_len {
-                    return Err(Error::Corruption(
-                        "CAS pinned extent raw_len disagrees with request".into(),
-                    ));
-                }
                 out.push(pinned);
             }
             Ok(())
@@ -236,12 +225,10 @@ impl SlabPort for SlabFabric {
             return Ok(());
         }
         if let Some(wal) = &self.wal {
-            self.checkpoint_wal_if_needed()?;
+            // A release is what frees room, so it never waits on a checkpoint that has none.
+            let _ = self.checkpoint_wal_if_needed();
             let _release_guard = self.cas.begin_release(ptrs);
-            wal.apply_releases(&self.cas, ptrs)?;
-            drop(_release_guard);
-            self.checkpoint_wal_if_needed()?;
-            return Ok(());
+            return wal.apply_releases(&self.cas, ptrs);
         }
         let _release_guard = self.cas.begin_release(ptrs);
         self.cas.release_batch(ptrs)
@@ -310,10 +297,6 @@ impl SlabPort for SlabFabric {
         Some(self.replica_prefix())
     }
 
-    fn compact(&self) -> Result<CompactReport> {
-        self.compact_slabs_inner()
-    }
-
     fn locate(&self, slab_id: SlabRef) -> Option<SlabLoc> {
         self.directory.locate(slab_id)
     }
@@ -345,12 +328,17 @@ impl SlabFabric {
         if source.codec == Codec::Zero {
             return publish(source);
         }
-        let local = self.cas.lookup_live_ptr(source.content_id);
-        let ptr = local.unwrap_or_else(|| self.resolve(&source));
+        // The named copy, or a shared one, held here; else the named one is imported.
+        let named = self.resolve(&source);
+        let local = Some(named)
+            .filter(|ptr| self.cas.is_live_at(place(ptr)))
+            .or_else(|| self.dedup_candidate(source.content_id));
+        let ptr = local.unwrap_or(named);
         let mut pins = self.cas.slab_write_pins();
         self.writable(ptr.slab_id)?;
         pins.pin(ptr.slab_id)?;
-        if ptr.raw_len != source.raw_len || self.cas.lookup_live_ptr(source.content_id) != local {
+        let moved = local.is_some() && !self.cas.is_live_at(place(&ptr));
+        if ptr.raw_len != source.raw_len || moved {
             return Err(Error::conflict("pin candidate moved or length changed"));
         }
         if local.is_none() {

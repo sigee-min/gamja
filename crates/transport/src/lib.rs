@@ -77,7 +77,7 @@ cfg_items! {
         pub use server::{
             AuthMode, CatalogServices, ControlPlaneServices, ControllerHandler,
             ControllerHttpRequest, ControllerHttpResponse, CustomRouteFuture, CustomRouteHandler,
-            DataPlaneServices, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
+            DataPlaneServices, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute, Gate,
             MAX_EXTENSION_PATH_LEN, MemoryReserve, MultiplexRouter, MultiplexServices,
             MultiplexServicesBuilder, PreboundListener, QosTier, ReplicationPlaneServices,
             RpcServiceExtension, ServerConfig, ServerHandle, start_controller_tls, start_multiplex,

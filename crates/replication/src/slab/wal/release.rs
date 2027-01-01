@@ -19,22 +19,22 @@ pub(super) fn check_unbound(
         return Ok(());
     }
     let mut requested = HashMap::new();
-    let place = |p: ExtentPtr| (p.slab_id, p.byte_offset, p.content_id, p.raw_len);
     for ptr in ptrs {
         if !ptr.slab_id.is_zero() {
-            *requested.entry(place(ptr)).or_insert(0u64) += 1;
+            *requested.entry(place(&ptr)).or_insert(0u64) += 1;
         }
     }
     if requested.is_empty() {
         return Ok(());
     }
-    let moves = cas.forwards.read();
-    for (token, ptr) in markers {
-        if !applied.contains(token)
-            && let Some(total) = requested.get_mut(&place(moves.resolve(*ptr)))
-        {
+    for (_, ptr) in markers
+        .iter()
+        .filter(|(token, _)| !applied.contains(*token))
+    {
+        let held = place(&cas.counted(*ptr, |at| cas.refs_at(at) > 0));
+        if let Some(total) = requested.get_mut(&held) {
             *total += 1;
-            if *total > cas.refcount_of(ptr.content_id).unwrap_or_default() {
+            if *total > cas.refs_at(held) {
                 return Err(Error::conflict("release requires the acquisition token"));
             }
         }
@@ -125,25 +125,22 @@ impl MetaWal {
                 }
             }
             if !applied.contains(&token) && batch_seen.insert(token) {
-                let ptr = cas.forwards.read().resolve(ptr);
-                if item.is_some() && ptr.codec != Codec::Zero {
-                    let live = if cas.is_profile_slab(ptr.slab_id) {
-                        cas.lookup_profile_live_ptr(&ptr)
-                    } else {
-                        cas.lookup_live_ptr(ptr.content_id)
-                    };
-                    if live.is_none_or(|live| {
-                        (live.slab_id, live.byte_offset, live.raw_len)
-                            != (ptr.slab_id, ptr.byte_offset, ptr.raw_len)
-                    }) {
-                        return Err(Error::corruption("acquired extent has no live local pin"));
-                    }
-                }
                 to_apply.push((token, ptr));
             }
         }
         if to_apply.is_empty() {
             return Ok(PinSettlement::AlreadyReleased);
+        }
+        let ptrs: Vec<ExtentPtr> = to_apply.iter().map(|(_, ptr)| *ptr).collect();
+        let ptrs = cas.named(&ptrs);
+        for (at, ptr) in to_apply.iter_mut().zip(&ptrs) {
+            at.1 = *ptr;
+            if item.is_some() && ptr.codec != Codec::Zero {
+                let live = cas.entry_at(place(ptr));
+                if live.is_none_or(|live| live.raw_len != ptr.raw_len) {
+                    return Err(Error::corruption("acquired extent has no live local pin"));
+                }
+            }
         }
         if item.is_none() {
             check_unbound(
@@ -158,7 +155,6 @@ impl MetaWal {
         let frame = encode_idempotent_releases_frame(&to_apply, item)?;
         // Sync WAL before mutating CAS so a WAL error leaves CAS untouched for retry.
         self.write_and_sync(&mut st, &frame)?;
-        let ptrs: Vec<ExtentPtr> = to_apply.iter().map(|(_, p)| *p).collect();
         cas.release_batch(&ptrs)?;
         for (token, _) in to_apply {
             applied.insert(token);

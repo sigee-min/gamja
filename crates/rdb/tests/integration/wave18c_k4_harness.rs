@@ -2,7 +2,7 @@
 //! - Reusable `K4RdbCluster` defaulting to `DEFAULT_TEST_SHARD_COUNT = 4`
 //! - `assert_zero_residual_storage`: proves `0` orphaned `\x83rdb/` row/index/sequence KV keys
 //!   and `0` `\x82br/` branch keys across all `K = 4` `Store` shards plus `0` live Slab refcounts/extents
-//!   after `DROP INDEX`, `DROP TABLE`, and `DROP DATABASE` + `SlabPort::compact()`
+//!   after `DROP INDEX`, `DROP TABLE`, and `DROP DATABASE`
 //! - `assert_primary_to_follower_failover_parity`: proves multi-shard database distribution across
 //!   all `4` shards, restart survival, Follower read-only fencing, and post-failover read parity.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -210,6 +210,10 @@ pub fn assert_zero_residual_storage(stores: &[Arc<Store>], slab: &MemSlab) {
         "Law 4 requires shard_count >= {DEFAULT_TEST_SHARD_COUNT}, got {}",
         stores.len()
     );
+    for store in stores {
+        let mut releases = volume::ReleaseCursor::default();
+        while releases.settle(store, slab).unwrap().0 {}
+    }
     for (shard_idx, store) in stores.iter().enumerate() {
         let snap = store.snapshot().unwrap();
         for (label, prefix) in [
@@ -414,7 +418,7 @@ async fn wave18c_k4_rdb_drop_index_table_database_restart_failover_and_zero_resi
     // 4. Verify Primary -> Follower replication & post-failover restart read parity on all 4 shards.
     assert_primary_to_follower_failover_parity(&cluster, &shard_dbs, cfg).await;
 
-    // 5. Exercise DROP INDEX -> DROP TABLE -> DROP DATABASE across all 4 shards + Slab compact().
+    // 5. Exercise DROP INDEX -> DROP TABLE -> DROP DATABASE across all 4 shards.
     for db in &shard_dbs {
         let sess = K4RdbCluster::session(db);
         let db_id = cluster
@@ -479,8 +483,6 @@ async fn wave18c_k4_rdb_drop_index_table_database_restart_failover_and_zero_resi
             .await
             .unwrap();
     }
-    let _ = cluster.slab.compact().unwrap();
-
     // 6. Prove EXACT ZERO RESIDUAL across all K = 4 shards (`0` KV keys + `0` Slab refcounts/extents).
     assert_zero_residual_storage(&cluster.stores, &cluster.slab);
 }

@@ -1,7 +1,7 @@
 //! Shard health probing and cluster node counting for `SlabFabric` self-healing.
 
 use super::snapshot::SweepSnapshot;
-use crate::slab::{ShardTransport, SlabFabric, StripeRecord};
+use crate::slab::{Answer, ShardTransport, SlabFabric, StripeRecord};
 use contracts::{replication::ReplicaId, slab::SlabRef};
 use model::{ChunkId, Error, Result, crypto::ct_eq, exec::global_fanout_pool};
 use placement::replication::ReplicaTarget;
@@ -71,6 +71,15 @@ pub(super) fn probe_slab(
         );
         (idx, status)
     })?;
+    // A node that is busy says nothing about its disk: skip the slab for now.
+    if outcomes.iter().any(|(_, s)| matches!(s, ProbeStatus::Busy)) {
+        return Ok(SlabProbe {
+            present: vec![true; total],
+            corrupt_online: Vec::new(),
+            missing_or_unreachable: Vec::new(),
+            not_found_online: BTreeSet::new(),
+        });
+    }
 
     for (idx, status) in outcomes {
         match status {
@@ -81,6 +90,7 @@ pub(super) fn probe_slab(
                 missing_or_unreachable.push(idx as u8);
             }
             ProbeStatus::Unreachable => missing_or_unreachable.push(idx as u8),
+            ProbeStatus::Busy => {}
         }
     }
 
@@ -103,7 +113,12 @@ fn probe_shard(
     verify_checksums: bool,
 ) -> ProbeStatus {
     if !verify_checksums {
-        return match transport.describe_slab(rep, slab_id) {
+        let found = match transport.survey_slab(rep, slab_id) {
+            Ok(Answer::Busy) => return ProbeStatus::Busy,
+            Ok(Answer::Held(survey)) => Ok(survey.found),
+            Err(error) => Err(error),
+        };
+        return match found {
             Ok(Some(payload)) => {
                 let stripe_offsets: HashSet<_> = payload
                     .stripes
@@ -152,6 +167,7 @@ enum ProbeStatus {
     CorruptOnline,
     NotFoundOnline,
     Unreachable,
+    Busy,
 }
 
 pub(super) fn count_cluster_nodes(targets: &[ReplicaTarget]) -> (usize, usize) {

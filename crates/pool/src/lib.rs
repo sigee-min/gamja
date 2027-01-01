@@ -44,8 +44,7 @@ pub use microstore::{
 };
 pub use objects::journal::approval as object_approval;
 pub use owner::{
-    BlobPurgeBatch, DatasetResidualCounts, Files, Objects, Pool, RetireDeferred, SharedPool,
-    files_approval,
+    DatasetResidualCounts, Files, Objects, Pool, RetireDeferred, SharedPool, files_approval,
 };
 pub use protocol::SYSTEM_DATASET;
 pub use quota_ilm::{

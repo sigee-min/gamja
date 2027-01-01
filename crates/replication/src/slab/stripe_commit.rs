@@ -6,19 +6,22 @@
 use super::{
     cas_pins::SlabWritePinGuard,
     degrade::query_volume_capacity,
-    packer::PackedStripe,
+    format::SlabBinding,
+    packer::{PackedStripe, StagedChunk, StripePacker},
     store::SlabFabric,
     topology::PlacementPlan,
-    writer::{StripeRecord, write_packed_stripes_batch},
+    writer::{StagedStripe, StripeRecord, write_packed_stripes_batch},
 };
-use contracts::slab::{Codec, ContentId, ExtentPtr, SlabLoc, SlabRef};
+use contracts::slab::{Codec, ExtentPtr, SlabLoc, SlabRef};
 use model::{Error, Result};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering},
 };
 
-pub(super) type ReadyStripe = (Arc<StripeRecord>, Vec<ExtentPtr>, Vec<(u32, u32)>);
+/// A stripe with the place, item and references each of its chunks is published at.
+type PublishedStripe = (Arc<StripeRecord>, Vec<(ExtentPtr, u32, u64)>);
+
 impl SlabFabric {
     pub(super) fn commit_packed_stripe(
         &self,
@@ -31,7 +34,6 @@ impl SlabFabric {
         let mut committed_ptrs = Vec::new();
         let res = self.commit_packed_stripes_batch(
             vec![packed],
-            &[],
             epoch,
             max_slab_bytes,
             (&mut resolved, &mut committed_ptrs),
@@ -42,19 +44,46 @@ impl SlabFabric {
         Ok(committed_ptrs.into_iter().map(|(ptr, _)| ptr).collect())
     }
 
+    /// Pack `chunks` behind the caller's lock on `packer`, write-pinning each slab as it
+    /// is packed, and leave nothing pending.
+    pub(super) fn pack_chunks(
+        &self,
+        packer: &mut StripePacker,
+        chunks: Vec<StagedChunk>,
+        slab_pins: &mut SlabWritePinGuard<'_>,
+    ) -> Result<Vec<PackedStripe>> {
+        self.ensure_open_packer_slab(packer);
+        let mut stripes = Vec::new();
+        let result = chunks.into_iter().try_for_each(|chunk| {
+            let plan = self.ensure_plan_for_slab(packer.active_slab_id(), packer.binding())?;
+            if let Some(packed) = packer.push_chunk(chunk, plan.profile)? {
+                slab_pins.pin(packed.header.slab_id)?;
+                stripes.push(packed);
+            }
+            Ok(())
+        });
+        let result = result.and_then(|()| self.take_packer_flush(packer, slab_pins));
+        if result.is_err() {
+            packer.discard_pending();
+        }
+        stripes.extend(result?);
+        Ok(stripes)
+    }
+
     /// Every stripe's slab must already be write-pinned in `slab_pins` (taken under `packer`);
     /// remapped stripes pin their fresh slab, and all pins outlive `MetaWal` publication.
     pub(super) fn commit_packed_stripes_batch(
         &self,
         packed_stripes: Vec<PackedStripe>,
-        pinned_hits: &[(ContentId, u64)],
         epoch: u64,
         max_slab_bytes: Option<u64>,
         (resolved, committed_ptrs): (&mut [Option<ExtentPtr>], &mut Vec<(ExtentPtr, u64)>),
         slab_pins: &mut SlabWritePinGuard<'_>,
     ) -> Result<()> {
+        // A refusal for room comes before the write: after publication the put has happened.
+        self.checkpoint_wal_if_needed()?;
         let ready = self.append_staged_stripes(packed_stripes, epoch, max_slab_bytes, slab_pins)?;
-        self.publish_ready(ready, pinned_hits, epoch, resolved, committed_ptrs)
+        self.publish_ready(ready, epoch, resolved, committed_ptrs)
     }
 
     pub(super) fn append_staged_stripes(
@@ -63,7 +92,7 @@ impl SlabFabric {
         epoch: u64,
         max_slab_bytes: Option<u64>,
         slab_pins: &mut SlabWritePinGuard<'_>,
-    ) -> Result<Vec<ReadyStripe>> {
+    ) -> Result<Vec<StagedStripe>> {
         let total_payload: u64 = packed_stripes
             .iter()
             .map(|p| u64::from(p.header.payload_bytes))
@@ -78,13 +107,14 @@ impl SlabFabric {
             for packed in packed_stripes {
                 let slab_id = packed.header.slab_id;
                 debug_assert!(slab_pins.holds(slab_id), "stripe slab must be write-pinned");
-                let plan = self.ensure_plan_for_slab(slab_id)?;
+                let plan = self.ensure_plan_for_slab(slab_id, &packed.binding)?;
                 // Pinned slabs cannot start draining, so this closed check cannot go stale.
                 let elsewhere = self.directory.locate_arc(slab_id).is_some_and(|held| {
                     let held = held.shards.iter().map(|shard| shard.replica);
                     !held.eq(plan.location.shards.iter().map(|shard| shard.replica))
                 });
                 if retired.contains(&slab_id)
+                    || self.cas.forwards.read().sealed(slab_id)
                     || elsewhere
                     || plan.profile != packed.header.profile
                     || self.cas.slab_is_closed(slab_id)
@@ -98,7 +128,7 @@ impl SlabFabric {
 
         self.reserve_slab_layouts(direct_batch.iter().map(|(_, plan)| plan))?;
         let outcome = write_packed_stripes_batch(direct_batch, epoch, &self.transport);
-        let mut ready: Vec<ReadyStripe> = Vec::with_capacity(
+        let mut ready: Vec<StagedStripe> = Vec::with_capacity(
             outcome.committed.len() + outcome.failures.len() + remap_stripes.len(),
         );
         ready.extend(outcome.committed);
@@ -110,7 +140,7 @@ impl SlabFabric {
                     for rest in remaining_failures {
                         self.record_abandoned_failure(&rest);
                     }
-                    self.record_abandoned_records(ready.iter().map(|(r, _, _)| r.as_ref()));
+                    self.record_abandoned_records(ready.iter().map(|s| s.record.as_ref()));
                     return Err(err);
                 }
             }
@@ -119,7 +149,7 @@ impl SlabFabric {
             match self.remap_to_fresh_slab(packed, epoch, slab_pins) {
                 Ok(staged) => ready.push(staged),
                 Err(err) => {
-                    self.record_abandoned_records(ready.iter().map(|(r, _, _)| r.as_ref()));
+                    self.record_abandoned_records(ready.iter().map(|s| s.record.as_ref()));
                     return Err(err);
                 }
             }
@@ -128,10 +158,9 @@ impl SlabFabric {
         Ok(ready)
     }
 
-    fn publish_ready(
+    pub(super) fn publish_ready(
         &self,
-        ready: Vec<ReadyStripe>,
-        pinned_hits: &[(ContentId, u64)],
+        ready: Vec<StagedStripe>,
         epoch: u64,
         resolved: &mut [Option<ExtentPtr>],
         committed_ptrs: &mut Vec<(ExtentPtr, u64)>,
@@ -140,12 +169,13 @@ impl SlabFabric {
             let mut seen = HashSet::with_capacity(ready.len());
             ready
                 .iter()
-                .filter(|(r, _, _)| seen.insert(r.header.slab_id))
-                .map(|(r, _, _)| (r.header.slab_id, Arc::clone(&r.location)))
+                .map(|staged| &staged.record)
+                .filter(|r| seen.insert(r.header.slab_id))
+                .map(|r| (r.header.slab_id, Arc::clone(&r.location)))
                 .collect()
         };
         let _published = self
-            .publication(ready.iter().map(|(record, _, _)| &*record.location))
+            .publication(ready.iter().map(|staged| &*staged.record.location))
             .inspect_err(|_| {
                 for (slab_id, loc) in &ready_slabs {
                     self.record_abandoned_slab(*slab_id, Arc::clone(loc));
@@ -156,44 +186,54 @@ impl SlabFabric {
             resolved,
             committed_ptrs,
         };
-        if let Some(wal) = &self.wal {
-            if let Err(err) = wal.apply_committed_stripes(
+        let stage = || {
+            let mut batch_seen = HashMap::new();
+            let mut published = Vec::with_capacity(ready.len());
+            for staged in ready {
+                let StagedStripe {
+                    record,
+                    extents,
+                    meta,
+                    ..
+                } = staged;
+                // Only a general chunk is shared with another write of its content.
+                let general = *record.binding == SlabBinding::General;
+                let mut saved = Vec::with_capacity(extents.len());
+                for (ext, (unique_idx, refs)) in extents.into_iter().zip(meta) {
+                    let ptr = match general {
+                        true => self.cas.preview_insert_live(ext, &mut batch_seen)?,
+                        false => ext,
+                    };
+                    saved.push((ptr, unique_idx, u64::from(refs.max(1))));
+                }
+                published.push((record, saved));
+            }
+            Ok(published)
+        };
+        let mut publish = |published: Vec<PublishedStripe>| {
+            let mut stripes = published.into_iter();
+            stripes.try_for_each(|(record, saved)| {
+                self.record_committed_stripe(record, saved, &mut acc)
+            })
+        };
+        let outcome = match &self.wal {
+            Some(wal) => wal.apply_committed_stripes(
                 || {
-                    let mut batch_seen = HashMap::new();
-                    let mut records = Vec::with_capacity(ready.len());
-                    let mut committed = Vec::new();
-                    for (record, extents, meta) in &ready {
-                        records.push(Arc::clone(record));
-                        for (ext, &(_, refs)) in extents.iter().zip(meta.iter()) {
-                            let saved = self.cas.preview_insert_live(*ext, &mut batch_seen)?;
-                            committed.push((saved, u64::from(refs.max(1))));
-                        }
-                    }
-                    Ok((ready, records, committed, pinned_hits.to_vec()))
+                    let published: Vec<PublishedStripe> = stage()?;
+                    let records = published.iter().map(|(r, _)| Arc::clone(r)).collect();
+                    let extents = published.iter().flat_map(|(_, saved)| saved);
+                    let committed = extents.map(|&(ptr, _, refs)| (ptr, refs)).collect();
+                    Ok((published, records, committed))
                 },
-                |ready| {
-                    for (record, extents, meta) in ready {
-                        self.record_committed_stripe(record, extents, meta, &mut acc)?;
-                    }
-                    Ok(())
-                },
-            ) {
-                for (slab_id, loc) in ready_slabs {
-                    self.record_abandoned_slab(slab_id, loc);
-                }
-                return Err(err);
+                publish,
+            ),
+            None => stage().and_then(&mut publish),
+        };
+        if let Err(err) = outcome {
+            for (slab_id, loc) in ready_slabs {
+                self.record_abandoned_slab(slab_id, loc);
             }
-            drop(_published);
-            self.checkpoint_wal_if_needed()?;
-        } else {
-            for (record, extents, meta) in ready {
-                if let Err(err) = self.record_committed_stripe(record, extents, meta, &mut acc) {
-                    for (slab_id, loc) in ready_slabs {
-                        self.record_abandoned_slab(slab_id, loc);
-                    }
-                    return Err(err);
-                }
-            }
+            return Err(err);
         }
         Ok(())
     }
@@ -201,18 +241,12 @@ impl SlabFabric {
     fn record_committed_stripe(
         &self,
         record: Arc<StripeRecord>,
-        extents: Vec<ExtentPtr>,
-        meta: Vec<(u32, u32)>,
+        saved: Vec<(ExtentPtr, u32, u64)>,
         acc: &mut StripeCommitAcc<'_>,
     ) -> Result<()> {
-        let record = self.directory.insert_arc(record);
-        self.cas.register_slab_bytes(
-            record.header.slab_id,
-            u64::from(record.header.payload_bytes),
-        );
-        for (ext, (unique_idx, refs)) in extents.into_iter().zip(meta) {
-            let refs_u64 = u64::from(refs.max(1));
-            let saved = self.cas.insert_live(ext, Some(acc.epoch), refs_u64)?;
+        self.directory.enter(record, &self.cas);
+        for (ptr, unique_idx, refs) in saved {
+            let saved = self.cas.insert_live(ptr, Some(acc.epoch), refs)?;
             match saved.codec {
                 Codec::Zero => {
                     self.metrics.zero_extents.fetch_add(1, Ordering::Relaxed);
@@ -230,7 +264,7 @@ impl SlabFabric {
             if let Some(slot) = acc.resolved.get_mut(unique_idx as usize) {
                 *slot = Some(saved);
             }
-            acc.committed_ptrs.push((saved, refs_u64));
+            acc.committed_ptrs.push((saved, refs));
         }
         Ok(())
     }
@@ -262,7 +296,18 @@ impl SlabFabric {
         let Some(mut limit) = max_slab_bytes else {
             return Ok(());
         };
-        let needed = self.cas.total_bytes().saturating_add(pending_bytes);
+        // A set limit is a hard one: it takes a write only against an upper
+        // bound, and there is none while a peer's list is unread. With remote
+        // disks and no move lane here no list is ever read, so it refuses every
+        // write. The store's own size (no limit set) is kept against what is
+        // known; `Some(0)` is no limit at all.
+        let held = match self.config.read().max_slab_bytes {
+            Some(_) => self.cas.occupied_bound().ok_or_else(|| {
+                Error::ResourceExhausted("slab fabric usage is not yet known".into())
+            })?,
+            None => self.cas.occupied_bytes(),
+        };
+        let needed = held.saturating_add(pending_bytes);
         if needed <= limit {
             return Ok(());
         }

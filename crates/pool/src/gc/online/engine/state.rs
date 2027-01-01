@@ -11,7 +11,10 @@ pub(super) struct EngineState {
     pub(super) adaptive_threshold_tier: AdaptiveThresholdTier,
     pub(super) disk_usage_pct: u8,
     pub(super) last_report: Option<OnlineGcReport>,
-    pub(super) phase3_cursor: ClosedSegmentCursor,
+    pub(super) slab: (usize, Option<contracts::slab::SlabRef>),
+    pub(super) releases: volume::ReleaseCursor,
+    pub(super) pass: Option<super::run::Pass>,
+    pub(super) segments: ClosedSegmentCursor,
 }
 
 impl OnlineGcEngine {

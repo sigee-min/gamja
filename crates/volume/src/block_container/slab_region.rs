@@ -561,13 +561,13 @@ impl BlockSlabRegion {
         Ok(())
     }
 
-    pub fn delete_shard(&self, slab_id: SlabRef, shard_index: u8) -> Result<()> {
+    pub fn delete_shard(&self, slab_id: SlabRef, shard_index: u8) -> Result<u64> {
         let mut alloc = self.write_lock.lock();
         let target = (slab_id, shard_index);
         let (next_gen, removed, encoded) = {
             let idx = self.index.read();
             let Some(&removed) = idx.entries.get(&target) else {
-                return Ok(());
+                return Ok(0);
             };
             let next_gen = idx.generation + 1;
             let entries = idx
@@ -583,7 +583,7 @@ impl BlockSlabRegion {
         let mut idx = self.index.write();
         idx.generation = next_gen;
         idx.entries.remove(&target);
-        Ok(())
+        Ok(removed.written_bytes)
     }
 
     pub fn list_shards(&self) -> Vec<(SlabRef, u8, SlabSlotEntry)> {

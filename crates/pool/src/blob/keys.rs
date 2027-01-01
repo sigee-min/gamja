@@ -81,10 +81,6 @@ pub(crate) fn kind_prefix(kind: u8) -> [u8; KIND_BYTES] {
     key
 }
 
-pub(crate) fn dataset_prefix(kind: u8, dataset: DatasetId) -> [u8; BASE_BYTES] {
-    key::<BASE_BYTES>(kind, dataset, &[])
-}
-
 pub(crate) fn decode_stage(key: &[u8]) -> Result<(DatasetId, OperationId)> {
     let prefix = kind_prefix(STAGE);
     let rest = key

@@ -211,8 +211,6 @@ impl NativeBlob {
             }
             tx.commit()?;
         }
-        // Also replays intents a previous interrupted batch committed but never released.
-        crate::gc::drain_slab_release_intents(&self.inner.store, self.inner.slab.as_ref())?;
         Ok(Cleanup {
             removed_blocks: keys.len(),
             more,
@@ -562,10 +560,6 @@ impl BlobPort for NativeBlob {
             OperationDecision::Aborted(_) => self.apply_aborted(dataset, operation),
             OperationDecision::Pending(_) => Ok(()),
         }
-    }
-
-    fn reclaim_receipt(&self, receipt: &PreparedReceipt) -> Result<()> {
-        self.reclaim_receipt_inner(receipt)
     }
 }
 

@@ -12,7 +12,10 @@ use pool::{
 use replication::SlabFabric;
 use std::{
     collections::HashMap,
-    sync::{Arc, atomic::AtomicU32},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+    },
 };
 
 /// Construction parameters for [`NodeHousekeeping`].
@@ -29,6 +32,7 @@ pub struct NodeHousekeeping {
     gc_config: OnlineGcConfig,
     scrub_config: ScrubConfig,
     scrub_iops_limit: Arc<AtomicU32>,
+    next_shard: AtomicUsize,
     shard_gcs: Mutex<HashMap<u32, Arc<OnlineGcEngine>>>,
     shard_scrubbers: Mutex<HashMap<u32, Arc<BitRotScrubber>>>,
 }
@@ -40,6 +44,7 @@ impl NodeHousekeeping {
             gc_config: params.gc_config,
             scrub_config: params.scrub_config,
             scrub_iops_limit: params.scrub_iops_limit,
+            next_shard: AtomicUsize::new(0),
             shard_gcs: Mutex::new(HashMap::new()),
             shard_scrubbers: Mutex::new(HashMap::new()),
         }
@@ -48,7 +53,10 @@ impl NodeHousekeeping {
     fn gc_for_shard(&self, shard: &MicroStoreShard) -> Result<Arc<OnlineGcEngine>> {
         let mut guard = self.shard_gcs.lock();
         if let Some(existing) = guard.get(&shard.shard_id) {
-            return Ok(Arc::clone(existing));
+            if existing.serves(shard.runtime()) {
+                return Ok(Arc::clone(existing));
+            }
+            existing.request_stop();
         }
         let engine = Arc::new(OnlineGcEngine::for_runtime(
             Arc::clone(shard.runtime()),
@@ -76,35 +84,62 @@ impl NodeHousekeeping {
         Ok(scrubber)
     }
 
-    /// Execute one non-blocking background online GC tick across all healthy shards.
     pub fn try_run_gc_once(&self, request: OnlineGcRequest) -> Result<Option<OnlineGcReport>> {
-        let mut combined: Option<OnlineGcReport> = None;
-        for shard in self.router.healthy_shards() {
-            let engine = self.gc_for_shard(&shard)?;
-            if let Some(report) = engine.try_run_once(request)? {
-                match &mut combined {
+        self.collect(request, true)
+    }
+
+    pub fn run_gc_once(&self, request: OnlineGcRequest) -> Result<OnlineGcReport> {
+        self.collect(request, false)?
+            .ok_or_else(|| Error::Conflict("all local micro-store shards are fenced".into()))
+    }
+
+    fn collect(
+        &self,
+        mut request: OnlineGcRequest,
+        background: bool,
+    ) -> Result<Option<OnlineGcReport>> {
+        request.validate()?;
+        let mut shards = self.router.healthy_shards();
+        self.shard_gcs.lock().retain(|id, engine| {
+            let mounted = shards
+                .iter()
+                .any(|s| s.shard_id == *id && engine.serves(s.runtime()));
+            if !mounted {
+                engine.request_stop();
+            }
+            mounted
+        });
+        if background && !shards.is_empty() {
+            let n = shards.len();
+            let first = self.next_shard.fetch_add(1, Ordering::Relaxed) % n;
+            shards.rotate_left(first);
+            request.mark_timeout_ms = (request.mark_timeout_ms / n as u64).max(1);
+        }
+        let mut combined = None;
+        let mut failure = None;
+        for shard in shards {
+            let result = self.gc_for_shard(&shard).and_then(|engine| {
+                if background {
+                    engine.try_run_once(request)
+                } else {
+                    engine.run_once(request).map(Some)
+                }
+            });
+            match result {
+                Ok(Some(report)) => match &mut combined {
                     Some(dst) => merge_gc_report(dst, report),
                     None => combined = Some(report),
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    failure.get_or_insert(err);
                 }
             }
         }
-        Ok(combined)
-    }
-
-    /// Execute an explicit operator-triggered online GC pass across all healthy shards.
-    pub fn run_gc_once(&self, request: OnlineGcRequest) -> Result<OnlineGcReport> {
-        let mut iter = self.router.healthy_shards().into_iter();
-        let Some(first) = iter.next() else {
-            return Err(Error::Conflict(
-                "all local micro-store shards are fenced".into(),
-            ));
-        };
-        let mut report = self.gc_for_shard(&first)?.run_once(request)?;
-        for shard in iter {
-            let engine = self.gc_for_shard(&shard)?;
-            merge_gc_report(&mut report, engine.run_once(request)?);
+        if let Some(err) = failure {
+            return Err(err);
         }
-        Ok(report)
+        Ok(combined)
     }
 
     /// Signal all online GC engines across mounted shards to stop promptly on drain.

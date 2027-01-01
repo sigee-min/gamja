@@ -4,18 +4,14 @@
 use super::{
     cas::CasIndex,
     wal_codec::{
-        OP_CHECKPOINT_BEGIN, OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL, OP_RESERVE_SLAB,
-        OP_RESTORE_LIVE, WalOp, checked_op_count, decode_wal_ops, encode_acquisition,
-        encode_allocation_fence, encode_bind_slab_profile, encode_origin,
-        encode_pending_delete_slab, encode_ptr_op, encode_release_token, encode_slab_loc_op,
-        encode_stripe_record,
+        LoggedSlabs, OP_CHECKPOINT_BEGIN, OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL,
+        OP_RESERVE_SLAB, OP_RESTORE_LIVE, WalOp, checked_op_count, decode_wal_ops,
+        encode_acquisition, encode_allocation_fence, encode_origin, encode_pending_delete_slab,
+        encode_ptr_op, encode_release_token, encode_slab_loc_op, encode_stripe_record,
     },
     writer::StripeDir,
 };
-use contracts::{
-    ops::StorageProfile,
-    slab::{ContentId, Generation, SlabId, SlabLoc, SlabRef, StoreId},
-};
+use contracts::slab::{ContentId, Generation, SlabId, SlabLoc, SlabRef, StoreId};
 use model::{
     ChunkId, Error, Result,
     binary::{BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
@@ -102,8 +98,6 @@ pub(super) struct ReplayOutcome {
     pub(super) allocation_fence: AllocationFence,
     /// Durable `OP_RESERVE_SLAB` layouts never resolved by publication or deletion.
     pub(super) reserved_slabs: HashMap<SlabRef, Arc<SlabLoc>>,
-    /// Durable `OP_BIND_SLAB_PROFILE` bindings surviving reopen/restart.
-    pub(super) slab_profiles: HashMap<SlabRef, StorageProfile>,
     /// The writing store and the generation of its latest open.
     pub(super) origin: Option<(StoreId, Generation)>,
 }
@@ -134,7 +128,6 @@ struct ReplayAcc {
     delta_refs: HashMap<ContentId, u64>,
     allocation_fence: AllocationFence,
     reserved_slabs: HashMap<SlabRef, Arc<SlabLoc>>,
-    slab_profiles: HashMap<SlabRef, StorageProfile>,
     origin: Option<(StoreId, Generation)>,
 }
 
@@ -163,7 +156,7 @@ pub(super) fn replay_ring_and_checkpoint(
     pending_deletes: &Mutex<HashMap<SlabRef, Arc<SlabLoc>>>,
 ) -> Result<ReplayOutcome> {
     let mut acc = ReplayAcc::default();
-    let mut replayed_locations: HashMap<SlabRef, Arc<SlabLoc>> = HashMap::new();
+    let mut replayed_locations = LoggedSlabs::new();
     let ring_ckpt_seq = ring.checkpoint_seq();
     let mut ckpt_seq = ring_ckpt_seq;
     let mut ckpt_chunks = 0u32;
@@ -224,7 +217,6 @@ pub(super) fn replay_ring_and_checkpoint(
         ckpt_chunks,
         allocation_fence: acc.allocation_fence,
         reserved_slabs: acc.reserved_slabs,
-        slab_profiles: acc.slab_profiles,
         origin: acc.origin,
     })
 }
@@ -293,41 +285,22 @@ fn apply_wal_batch(
             }
             WalOp::RestoreLive(ptr, rc) if checkpoint => {
                 acc.observe(ptr.slab_id);
-                let profile = acc.slab_profiles.contains_key(&ptr.slab_id);
-                cas.restore_checkpoint_entry(ptr, rc, profile, &mut acc.delta_refs)?;
+                cas.restore_checkpoint_entry(ptr, rc, &mut acc.delta_refs)?;
             }
             WalOp::Stripe(record) if !checkpoint => {
                 let slab_id = record.header.slab_id;
                 acc.resolve(slab_id);
                 acc.logged_slabs.insert(slab_id);
-                let payload_bytes = u64::from(record.header.payload_bytes);
-                directory.insert(record);
-                cas.register_slab_bytes(slab_id, payload_bytes);
-            }
-            WalOp::BindSlabProfile(slab_id, profile) => {
-                acc.observe(slab_id);
-                acc.slab_profiles.insert(slab_id, *profile);
-                cas.mark_slab_profile_bound(slab_id);
+                directory.enter(Arc::new(record), cas);
             }
             WalOp::CommitLive(ptr, refs) if !checkpoint => {
                 acc.observe(ptr.slab_id);
-                if acc.slab_profiles.contains_key(&ptr.slab_id) {
-                    cas.insert_profile_live(ptr, refs)?;
-                } else {
-                    cas.insert_live(ptr, None, refs)?;
-                }
+                cas.insert_live(ptr, None, refs)?;
             }
-            WalOp::Pin(cid, count) if !checkpoint => {
-                if cas.pin_n(cid, count).is_none() {
+            WalOp::Pin(ptr, count) if !checkpoint => {
+                if cas.hold(&ptr, count).is_none() {
                     return Err(Error::corruption(
                         "MetaWal pin references missing or closed CAS extent",
-                    ));
-                }
-            }
-            WalOp::PinProfileExtent(ptr, count) if !checkpoint => {
-                if cas.pin_profile_extent(&ptr, count).is_none() {
-                    return Err(Error::corruption(
-                        "MetaWal profile pin references missing or closed profile extent",
                     ));
                 }
             }
@@ -337,7 +310,6 @@ fn apply_wal_batch(
             WalOp::RetireSlab(slab_id) if !checkpoint => {
                 acc.resolve(slab_id);
                 acc.logged_slabs.remove(&slab_id);
-                acc.slab_profiles.remove(&slab_id);
                 let _ = directory.remove_slab(slab_id);
                 cas.mark_slab_retired(slab_id);
             }
@@ -352,7 +324,6 @@ fn apply_wal_batch(
             }
             WalOp::CompleteDeleteSlab(slab_id) if !checkpoint => {
                 acc.resolve(slab_id);
-                acc.slab_profiles.remove(&slab_id);
                 pending_deletes.lock().remove(&slab_id);
             }
             other if checkpoint => {
@@ -449,7 +420,6 @@ pub(super) fn build_ring_snapshot(
     pending_deletes: &Mutex<HashMap<SlabRef, Arc<SlabLoc>>>,
     reserved: &HashMap<SlabRef, Arc<SlabLoc>>,
     allocation_fence: &AllocationFence,
-    slab_profiles: &HashMap<SlabRef, StorageProfile>,
     (store, generation): (StoreId, Generation),
 ) -> Result<(HashSet<SlabRef>, Vec<u8>)> {
     let stripes = directory.snapshot_all_stripes();
@@ -465,13 +435,7 @@ pub(super) fn build_ring_snapshot(
         }
     }
     let pending: Vec<Arc<SlabLoc>> = pending_deletes.lock().values().cloned().collect();
-    let live_slab_ids: HashSet<SlabRef> = stripes.iter().map(|r| r.header.slab_id).collect();
-    let active_profiles: Vec<(&SlabRef, &StorageProfile)> = slab_profiles
-        .iter()
-        .filter(|(id, _)| live_slab_ids.contains(id))
-        .collect();
     let content_ops = 1
-        + active_profiles.len()
         + stripes.len()
         + settlements.len()
         + slab_totals.len()
@@ -484,8 +448,7 @@ pub(super) fn build_ring_snapshot(
     let mut new_logged_slabs = HashSet::new();
     let total_ops = 1 + content_ops;
     let mut w = BinaryWriter::with_capacity(
-        256 + active_profiles.len() * 512
-            + stripes.len() * 320
+        256 + stripes.len() * 320
             + live_entries.len() * 88
             + settlements.len() * 65
             + release_tokens.len() * 33
@@ -497,11 +460,6 @@ pub(super) fn build_ring_snapshot(
     encode_origin(&mut w, store, generation);
     for id in allocation_fence.0.values() {
         encode_allocation_fence(&mut w, *id);
-    }
-    // Bind profile-isolated slabs BEFORE stripes and RestoreLive entries so replay
-    // classifies their extents in the profile-isolated table rather than shared CAS.
-    for &(slab_id, profile) in &active_profiles {
-        encode_bind_slab_profile(&mut w, *slab_id, profile)?;
     }
     for rec in &stripes {
         let include_loc = new_logged_slabs.insert(rec.header.slab_id);

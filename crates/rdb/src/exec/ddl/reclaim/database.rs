@@ -68,7 +68,6 @@ impl RdbEngine {
             checkpoint: Some(checkpoint),
             reserve: Some(&mut reserve),
         };
-        self.drain_reclaim(&store, &mut fence)?;
         self.reclaim_database(None, db, &mut fence)
             .map_err(model::Error::backend)?;
         loop {

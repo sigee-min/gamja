@@ -12,4 +12,4 @@ mod s3_events;
 pub use database::MetadataStore;
 pub use format::SCHEMA_VERSION;
 pub use native::NativeCommit;
-pub use roots::{visit_snapshot_datasets, visit_snapshot_receipts};
+pub use roots::{ReceiptCursor, visit_snapshot_datasets, visit_snapshot_receipts};

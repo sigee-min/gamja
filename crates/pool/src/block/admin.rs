@@ -3,13 +3,7 @@ use super::*;
 use contracts::block::BlockAdmin;
 
 impl NativeBlockShard {
-    /// Replay and delete any durable slab release intents left behind by an interrupted delete.
-    pub fn drain_pending_release_intents(&self) -> Result<usize> {
-        crate::gc::drain_slab_release_intents(&self.store, self.slab.as_ref())
-    }
-
     fn delete_volume(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
-        let _ = self.drain_pending_release_intents()?;
         let scope = Scope::new(self.shard, volume)?;
         let _guard = self.volume_locks.write(volume);
         if self.store.get(scope.key())?.is_none() {
@@ -81,9 +75,6 @@ impl NativeBlockShard {
                 }
                 Ok(())
             })?;
-            if !released_ptrs.is_empty() {
-                let _ = self.drain_pending_release_intents()?;
-            }
         }
     }
 }

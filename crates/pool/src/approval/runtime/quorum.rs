@@ -34,6 +34,10 @@ impl Runtime {
     pub fn set_follower_mode(&self) {
         let _retention = retention_change();
         let _ = self.lane.send(Event::Follow);
+        // Another member writes now: what the lists showed proves nothing.
+        if let Some(fabric) = self.pool().blob.fabric() {
+            fabric.forget_listing();
+        }
     }
     pub fn attach_quorum(&self, coordinator: Arc<replication::QuorumCoordinator>) -> Result<()> {
         self.require_healthy()?;
@@ -199,6 +203,17 @@ impl contracts::storage::KvDurabilityPort for Runtime {
         )?;
         self.submit_kv_batch(decision.scope(), batch)?
             .ok_or_else(|| Error::Conflict("slab receipt condition failed".into()))
+    }
+
+    fn holds_decision(
+        &self,
+        decision: &contracts::slab::publication::Decision<'_>,
+    ) -> Result<bool> {
+        let payload = decision.encoded()?.into();
+        let store = &self.pool().store;
+        Ok(table_kv::ValidatedTableKvBatch::acquisition_fits(
+            store, payload,
+        ))
     }
 
     fn tkv1_transfer_limit(&self) -> Option<usize> {
