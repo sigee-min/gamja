@@ -1,4 +1,4 @@
-import { render, screen, within, fireEvent } from '@testing-library/react';
+import { render, screen, within, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, it, expect, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
@@ -180,10 +180,16 @@ it('creates a stack, edits its table in the grid, previews, promotes and reads m
 it('blocks default promotion and lists the conflicting key', async () => {
   const { click, requests } = await mount('conflict');
   await click('Promote');
-  const dialog = within(await screen.findByRole('dialog'));
+  const modal = await screen.findByRole('dialog');
+  const dialog = within(modal);
+  expect(modal).toHaveAccessibleName(/trial/);
+  expect(modal).toHaveAccessibleDescription(/main/);
+  expect(dialog.getByRole('button', { name: 'Cancel' })).toHaveFocus();
   expect(await dialog.findByText(/order-7/)).toBeVisible();
   expect(dialog.getByRole('button', { name: 'Promote to main' })).toBeDisabled();
   expect(requests.mock.calls.some(([url]) => url.endsWith('/promote'))).toBe(false);
+  await click('Cancel');
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Promote' })).toHaveFocus());
 });
 it('requires a fresh preview after a stale cut', async () => {
   const { click } = await mount('stale');
