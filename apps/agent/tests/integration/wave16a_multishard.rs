@@ -83,3 +83,160 @@ fn wave16a_k4_shared_node_memory_budget_and_multishard_readyz_fencing() -> Resul
 
     node.shutdown()
 }
+
+/// One shard whose mark always fails neither stops the others nor is skipped
+/// for good, at the default budget and at one far below a whole mark.
+#[test]
+fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
+    use contracts::agent::OnlineGcRequest;
+    use contracts::controller::MediaClass;
+    use gamja_agent::runtime::housekeeping::{NodeHousekeeping, NodeHousekeepingParams};
+    use model::{DatasetId, ObjectCondition};
+    use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter, gc::OnlineGcConfig};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+    use volume::KvOp;
+
+    for (rate, mark_timeout_ms) in [(None, 30_000), (Some(8 << 20), 3)] {
+        let dir = tempfile::tempdir()?;
+        for shard in 0..3 {
+            let path = dir.path().join(format!("disk-00/shard-{shard:03}"));
+            std::fs::create_dir_all(&path)?;
+            pool::Pool::create_image(path.join("pool.img"), 128 << 20, Default::default())?;
+        }
+        let router = Arc::new(MicroStoreRouter::open(
+            MicroStoreConfig::default(),
+            vec![DiskSpec {
+                disk_id: "disk-00".into(),
+                control_path: dir.path().join("disk-00"),
+                devices: Vec::new(),
+                media_class: MediaClass::Nvme,
+                shards_override: Some(3),
+            }],
+        )?);
+        let mut gc_config = OnlineGcConfig::default();
+        if let Some(rate) = rate {
+            gc_config.max_bytes_per_sec = rate;
+        }
+        let housekeeping = NodeHousekeeping::new(NodeHousekeepingParams {
+            router: router.clone(),
+            gc_config,
+            scrub_config: Default::default(),
+            scrub_iops_limit: Default::default(),
+        });
+        let shards: Vec<_> = router.shards().iter().cloned().collect();
+        let request = OnlineGcRequest {
+            mark_timeout_ms,
+            dry_run: false,
+        };
+        let manifests = |shard: usize| -> Result<usize> {
+            let snapshot = shards[shard].raw_store().snapshot()?;
+            let deleted = [
+                b"\x80pool/blob/v1/m".as_slice(),
+                &(100 + shard as u64).to_be_bytes(),
+            ]
+            .concat();
+            Ok(snapshot.scan_prefix(&deleted, None, 64)?.entries.len())
+        };
+        let broken = [
+            contracts::branch_cow::BRANCH_HIST_PREFIX,
+            b"corrupt-no-terminator",
+        ]
+        .concat();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| -> Result<()> {
+            for shard in &shards {
+                let (runtime, stop) = (shard.runtime(), &stop);
+                scope.spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        runtime.dispatch_batch(Duration::from_millis(5)).unwrap();
+                        let _ = runtime.background_checkpoint(runtime.checkpoint_batch_limit());
+                    }
+                });
+            }
+            // A failed assertion must still let the dispatchers end.
+            struct Stop<'a>(&'a AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _stop = Stop(&stop);
+            {
+                for (n, shard) in shards.iter().enumerate() {
+                    let objects = shard.runtime().user_objects();
+                    let dataset = DatasetId(100 + n as u64);
+                    let body = vec![n as u8 + 1; 512 << 10];
+                    objects.put_object_bytes(
+                        dataset,
+                        "gone",
+                        &body,
+                        ObjectCondition::Missing,
+                        &[],
+                    )?;
+                    objects.delete_object(dataset, "gone", ObjectCondition::Any)?;
+                    assert!(manifests(n)? > 0, "the shard has something to collect");
+                }
+                shards[0]
+                    .raw_store()
+                    .commit_kv_ops(&[KvOp::Put(&broken, b"x")], Duration::from_secs(5))?;
+                let collect = |until: &[usize]| -> Result<(usize, Duration, Duration)> {
+                    let started = Instant::now();
+                    let (mut ticks, mut slowest) = (0, Duration::ZERO);
+                    let objects = shards[1].runtime().user_objects();
+                    loop {
+                        // Foreground work beside the pass.
+                        let write = Instant::now();
+                        let name = format!("live-{ticks}");
+                        objects.put_object_bytes(
+                            DatasetId(200),
+                            &name,
+                            b"x",
+                            ObjectCondition::Any,
+                            &[],
+                        )?;
+                        slowest = slowest.max(write.elapsed());
+                        let _ = housekeeping.try_run_gc_once(request);
+                        ticks += 1;
+                        let mut left = 0;
+                        for &shard in until {
+                            left += manifests(shard)?;
+                        }
+                        if left == 0 {
+                            return Ok((ticks, started.elapsed(), slowest));
+                        }
+                        assert!(
+                            started.elapsed() < Duration::from_secs(60),
+                            "{:?}",
+                            housekeeping.online_gc_snapshot().last_report
+                        );
+                    }
+                };
+                let healthy = collect(&[1, 2])?;
+                // The short budget really is shorter than one mark.
+                assert!(rate.is_none() || healthy.0 > 3);
+                assert!(manifests(0)? > 0, "the failed shard reclaimed nothing");
+                assert!(housekeeping.run_gc_once(request).is_err());
+                shards[0]
+                    .raw_store()
+                    .commit_kv_ops(&[KvOp::Delete(&broken)], Duration::from_secs(5))?;
+                let repaired = collect(&[0])?;
+                let snapshot = housekeeping.online_gc_snapshot();
+                eprintln!(
+                    "budget_ms={mark_timeout_ms} healthy={healthy:?} repaired={repaired:?} \
+                     oldest_pin_secs={} reclaimed={} last={:?}",
+                    snapshot.oldest_pinned_snapshot_age_secs,
+                    snapshot.reclaimed_bytes_total,
+                    snapshot.last_report.map(|report| report.detail),
+                );
+                Ok(())
+            }
+        })?;
+    }
+    Ok(())
+}
