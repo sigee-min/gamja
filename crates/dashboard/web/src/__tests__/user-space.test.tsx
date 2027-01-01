@@ -456,7 +456,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
       ],
     });
     vi.mocked(api.getUserVolumeSnapshots).mockResolvedValue({
-      snapshots: [{ snap_id: 'snap-001', volume_id: 'vol-a', name: 'daily', size_bytes: 10 * 1024 ** 3, created_at_ms: 1_700_000_000_000 }],
+      snapshots: [{ snap_id: 'snap-001', volume_id: 'vol-a', name: 'daily', size_bytes: 10 * 1024 ** 3, created_at_ms: 1_700_000_000_000 }, { snap_id: 'snap-000', volume_id: 'vol-a' }],
     });
     vi.mocked(api.createUserVolumeSnapshot).mockResolvedValue({ snap_id: 'snap-002', volume_id: 'vol-a', name: 'pre-mig' });
 
@@ -480,6 +480,15 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
     const copyButtons = screen.getAllByRole('button', { name: 'Copy' });
     await user.click(copyButtons[0]);
     expect(writeTextSpy).toHaveBeenCalledWith(expect.stringContaining('kind: StorageClass'));
+
+    for (const [name, keys] of [['daily', '{Escape}'], ['daily', '{Enter}'], ['snap-000', '{Tab}{Enter}']]) {
+      expect(api.restoreUserVolumeSnapshot).not.toHaveBeenCalled();
+      await user.click(await screen.findByRole('button', { name: `Restore snapshot ${name}` }));
+      expect(screen.getByRole('alertdialog')).toHaveTextContent(`pg-data goes back to snapshot ${name}.`);
+      await user.keyboard(keys);
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+    }
+    expect(api.restoreUserVolumeSnapshot).toHaveBeenCalledExactlyOnceWith('vol-a', 'snap-000', 'csrf-user');
   });
 
   it.each(['empty', 'error', 'resolved'] as const)(

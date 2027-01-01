@@ -433,6 +433,37 @@ describe('RegistryView image list and manifest detail error, stale, and empty st
     expect(vi.mocked(api.getRegistry).mock.calls.filter(([params]) => params?.reference)).toHaveLength(1);
   });
 
+  it.each([':', '@'])('asks in the language of its view before it deletes ml/app%s…', async (mark) => {
+    const user = userEvent.setup();
+    let images = ['v1.0', 'x'.repeat(128)].map((reference) => ({ ...SAMPLE_IMAGE, reference }));
+    vi.mocked(api.getRegistry).mockImplementation(async (params) => {
+      const image = images.find(({ reference }) => reference === params?.reference);
+      const manifest = image && { ...SAMPLE_MANIFEST, image };
+      return { configured: true, can_delete: true, items: images, manifest };
+    });
+    vi.mocked(api.registryCommand).mockImplementation(async () => void (images = images.slice(0, 1)));
+    const view = <RegistryView csrfToken="csrf" locale="ko" selectedRepo="ml/app" onSelectRepo={vi.fn()} />;
+    wrap(<main id="main-content" tabIndex={-1}>{view}</main>);
+    for (const [reference, answer] of [['v1.0', '{Enter}'], ['x'.repeat(128), '{Escape}']] as const) {
+      if (mark === '@') await user.click(await screen.findByRole('button', { name: reference }));
+      const name = mark === '@' ? '삭제' : `${reference} 삭제`;
+      await user.click(await screen.findByRole('button', { name }));
+      expect(screen.getByRole('alertdialog')).toHaveTextContent(`ml/app${mark}${reference}을(를)`);
+      expect(screen.getByRole('button', { name: '취소' })).toHaveFocus();
+      await user.keyboard(answer);
+      await waitFor(() => expect(screen.getByRole('button', { name })).toHaveFocus());
+      expect(api.registryCommand).not.toHaveBeenCalled();
+      if (answer === '{Escape}') await user.keyboard('{Enter}{Tab}{Enter}');
+      else if (mark === '@') await user.click(screen.getByRole('button', { name: 'ml/app' }));
+    }
+    await waitFor(() => expect(screen.queryByText('x'.repeat(128))).toBeNull());
+    expect(api.registryCommand).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ reference: 'x'.repeat(128) }),
+      'csrf',
+    );
+    await waitFor(() => expect(screen.getByRole('main')).toHaveFocus());
+  });
+
   it.each(['mode change', 'repository return', 'different repository'])(
     'invalidates only the affected active repository after a pending delete and %s',
     async (transition) => {
