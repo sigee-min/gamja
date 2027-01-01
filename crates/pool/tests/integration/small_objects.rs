@@ -9,7 +9,7 @@ use std::{
     io::Cursor,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -271,4 +271,68 @@ fn a_decided_delete_is_answered_when_its_checkpoint_fails() {
     });
     drop((store, trap, rt));
     assert!(open().head_object(D, "a").is_err());
+}
+
+/// With nothing dispatching, one dataset's deletes pile up behind each other.
+/// They hold one entry each and stop short of the room other work needs.
+#[test]
+fn waiting_deletes_of_one_dataset_leave_room_for_another() {
+    const FLOOD: DatasetId = DatasetId(2);
+    const OTHER: DatasetId = DatasetId(3);
+    let (_dir, path, pool) = create("approval.img", 64 << 20);
+    drop(pool);
+    let rt = Owner::open_for_serving(std::slice::from_ref(&path), volume::Limits::default())
+        .unwrap()
+        .into_runtime();
+    let (answered, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let dispatch = || {
+        while !stop.load(Ordering::SeqCst) {
+            rt.dispatch_batch(Duration::from_millis(5)).unwrap();
+        }
+    };
+    let objects = rt.user_objects();
+    std::thread::scope(|scope| {
+        let dispatcher = scope.spawn(dispatch);
+        for n in 0..70 {
+            objects
+                .put_object_bytes(FLOOD, &n.to_string(), b"x", ObjectCondition::Missing, &[])
+                .unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        dispatcher.join().unwrap();
+        stop.store(false, Ordering::SeqCst);
+
+        let deletes: Vec<_> = (0..70)
+            .map(|n| {
+                let (objects, answered) = (&objects, &answered);
+                scope.spawn(move || {
+                    let result = objects.delete_object(FLOOD, &n.to_string(), ObjectCondition::Any);
+                    answered.fetch_add(1, Ordering::SeqCst);
+                    result
+                })
+            })
+            .collect();
+        while answered.load(Ordering::SeqCst) < 30 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let other = scope
+            .spawn(|| objects.put_object_bytes(OTHER, "a", b"x", ObjectCondition::Missing, &[]));
+        let dispatcher = scope.spawn(dispatch);
+        other.join().unwrap().unwrap();
+        let refused = deletes
+            .into_iter()
+            .map(|delete| delete.join().unwrap())
+            .filter(|result| matches!(result, Err(Error::ResourceExhausted(_))))
+            .count();
+        assert_eq!(refused, 30);
+        // Every place came back: a refused key can be deleted now.
+        let left = objects.list_objects(FLOOD, "", None, 100).unwrap();
+        for object in left.objects {
+            objects
+                .delete_object(FLOOD, &object.key, ObjectCondition::Any)
+                .unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        dispatcher.join().unwrap();
+    });
 }
