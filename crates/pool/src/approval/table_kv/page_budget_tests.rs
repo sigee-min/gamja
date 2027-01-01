@@ -123,6 +123,62 @@ fn attach_with(
     Ok((coord, appliers))
 }
 
+#[test]
+fn a_collection_pass_begun_under_one_term_retires_nothing_under_the_next() -> Result<()> {
+    use model::{DatasetId, ObjectCondition, ObjectReference};
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("term.img");
+    drop(crate::Pool::create_image(
+        &img,
+        128 << 20,
+        Limits::default(),
+    )?);
+    let runtimes = [Runtime::open(&[img], Limits::default())?];
+    let rt = &runtimes[0];
+    let slow = OnlineGcEngine::for_runtime(
+        rt.clone(),
+        crate::gc::OnlineGcConfig {
+            max_bytes_per_sec: 1,
+            ..Default::default()
+        },
+    )?;
+    let fast = OnlineGcEngine::for_runtime(rt.clone(), Default::default())?;
+    let member = rt.clone();
+    with_dispatch(
+        move || _ = member.dispatch_batch(Duration::ZERO).unwrap(),
+        || -> Result<()> {
+            let elect = || {
+                let budget = DEFAULT_MAX_CATCHUP_BYTES;
+                attach_with(dir.path(), &runtimes, 0, 1, budget, None)
+            };
+            let first = elect()?;
+            let objects = rt.user_objects();
+            let body = vec![7; 1 << 20];
+            let (dataset, missing) = (DatasetId(1), ObjectCondition::Missing);
+            let put = objects.put_object_bytes(dataset, "gone", &body, missing, b"")?;
+            let ObjectReference::Blob(receipt) = put.into_info().reference else {
+                return Err(model::Error::corruption("missing body receipt"));
+            };
+            objects.delete_object(dataset, "gone", ObjectCondition::Any)?;
+            let retired = || {
+                let snapshot = rt.pool().raw_store().snapshot()?;
+                crate::blob::gc::retired(&snapshot, dataset, receipt.operation_id)
+            };
+            assert!(!slow.run_once(Default::default())?.ran);
+            first.0.shutdown();
+            let next = elect()?;
+            assert!(next.0.term() > first.0.term());
+            assert!(slow.run_once(Default::default()).is_err());
+            assert!(retired()?.is_none());
+            assert!(fast.run_once(Default::default())?.ran);
+            assert!(retired()?.is_some());
+            next.0.shutdown();
+            Ok(())
+        },
+    )
+}
+
 fn over_budget_frame() -> Bytes {
     let keys: Vec<_> = (0..=REPLICATED_PAGE_LIMIT / (2 * volume::tree::MAX_DEPTH))
         .map(|i| [b"\x82tbl/budget-rejected-", i.to_be_bytes().as_slice()].concat())
