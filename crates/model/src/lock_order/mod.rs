@@ -1,14 +1,14 @@
-//! Compile-time lock-level wrappers with debug-only strict ascending hierarchy checks.
+//! Mutex wrapper with a compile-time lock level and debug-only strict ascending hierarchy checks.
 
-// OrderedMutex/OrderedRwLock wrap std::sync::{Mutex, RwLock} to preserve fail-closed
-// poisoning semantics and std::sync::Condvar interoperability.
+// OrderedMutex wraps std::sync::Mutex to preserve fail-closed poisoning semantics and
+// std::sync::Condvar interoperability.
 #[allow(clippy::disallowed_types)]
 use std::{
     fmt,
     ops::{Deref, DerefMut},
     sync::{
-        Condvar, LockResult, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard,
-        RwLockWriteGuard, TryLockError, TryLockResult, WaitTimeoutResult,
+        Condvar, LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult,
+        WaitTimeoutResult,
     },
     time::Duration,
 };
@@ -362,160 +362,5 @@ pub fn wait_timeout<'a, const LEVEL: u8, T>(
                 result,
             )))
         }
-    }
-}
-
-/// RwLock tagged with a static lock-order `LEVEL` (`0..=255`, strictly ascending per thread/domain).
-pub struct OrderedRwLock<const LEVEL: u8, T: ?Sized> {
-    #[cfg(debug_assertions)]
-    domain: u64,
-    #[allow(clippy::disallowed_types)] // Deliberate fail-closed poisoning wrapper.
-    inner: RwLock<T>,
-}
-
-impl<const LEVEL: u8, T> OrderedRwLock<LEVEL, T> {
-    #[allow(clippy::disallowed_types)] // Deliberate fail-closed poisoning wrapper.
-    pub const fn new(value: T) -> Self {
-        Self {
-            #[cfg(debug_assertions)]
-            domain: LockDomain::GLOBAL.raw_id(),
-            inner: RwLock::new(value),
-        }
-    }
-}
-
-impl<const LEVEL: u8, T: ?Sized> OrderedRwLock<LEVEL, T> {
-    fn domain_id(&self) -> u64 {
-        #[cfg(debug_assertions)]
-        {
-            self.domain
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            0
-        }
-    }
-
-    pub fn read(&self) -> LockResult<OrderedRwLockReadGuard<'_, LEVEL, T>> {
-        let domain = self.domain_id();
-        #[cfg(debug_assertions)]
-        stack::assert_ascending(domain, LEVEL);
-        match self.inner.read() {
-            Ok(guard) => Ok(OrderedRwLockReadGuard::from_inner(domain, guard)),
-            Err(poison) => Err(PoisonError::new(OrderedRwLockReadGuard::from_inner(
-                domain,
-                poison.into_inner(),
-            ))),
-        }
-    }
-
-    pub fn write(&self) -> LockResult<OrderedRwLockWriteGuard<'_, LEVEL, T>> {
-        let domain = self.domain_id();
-        #[cfg(debug_assertions)]
-        stack::assert_ascending(domain, LEVEL);
-        match self.inner.write() {
-            Ok(guard) => Ok(OrderedRwLockWriteGuard::from_inner(domain, guard)),
-            Err(poison) => Err(PoisonError::new(OrderedRwLockWriteGuard::from_inner(
-                domain,
-                poison.into_inner(),
-            ))),
-        }
-    }
-}
-
-impl<const LEVEL: u8, T: ?Sized + fmt::Debug> fmt::Debug for OrderedRwLock<LEVEL, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OrderedRwLock")
-            .field("level", &LEVEL)
-            .field("inner", &&self.inner)
-            .finish()
-    }
-}
-
-/// Shared read RAII guard for [`OrderedRwLock`].
-pub struct OrderedRwLockReadGuard<'a, const LEVEL: u8, T: ?Sized + 'a> {
-    inner: RwLockReadGuard<'a, T>,
-    #[cfg(debug_assertions)]
-    _slot: StackSlot<LEVEL>,
-}
-
-impl<'a, const LEVEL: u8, T: ?Sized + 'a> OrderedRwLockReadGuard<'a, LEVEL, T> {
-    fn from_inner(_domain: u64, guard: RwLockReadGuard<'a, T>) -> Self {
-        Self {
-            inner: guard,
-            #[cfg(debug_assertions)]
-            _slot: StackSlot::acquire(_domain),
-        }
-    }
-}
-
-impl<'a, const LEVEL: u8, T: ?Sized + 'a> Deref for OrderedRwLockReadGuard<'a, LEVEL, T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl<'a, const LEVEL: u8, T: ?Sized + fmt::Debug + 'a> fmt::Debug
-    for OrderedRwLockReadGuard<'a, LEVEL, T>
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&**self, f)
-    }
-}
-
-impl<'a, const LEVEL: u8, T: ?Sized + fmt::Display + 'a> fmt::Display
-    for OrderedRwLockReadGuard<'a, LEVEL, T>
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&**self, f)
-    }
-}
-
-/// Exclusive write RAII guard for [`OrderedRwLock`].
-pub struct OrderedRwLockWriteGuard<'a, const LEVEL: u8, T: ?Sized + 'a> {
-    inner: RwLockWriteGuard<'a, T>,
-    #[cfg(debug_assertions)]
-    _slot: StackSlot<LEVEL>,
-}
-
-impl<'a, const LEVEL: u8, T: ?Sized + 'a> OrderedRwLockWriteGuard<'a, LEVEL, T> {
-    fn from_inner(_domain: u64, guard: RwLockWriteGuard<'a, T>) -> Self {
-        Self {
-            inner: guard,
-            #[cfg(debug_assertions)]
-            _slot: StackSlot::acquire(_domain),
-        }
-    }
-}
-
-impl<'a, const LEVEL: u8, T: ?Sized + 'a> Deref for OrderedRwLockWriteGuard<'a, LEVEL, T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl<'a, const LEVEL: u8, T: ?Sized + 'a> DerefMut for OrderedRwLockWriteGuard<'a, LEVEL, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-impl<'a, const LEVEL: u8, T: ?Sized + fmt::Debug + 'a> fmt::Debug
-    for OrderedRwLockWriteGuard<'a, LEVEL, T>
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&**self, f)
-    }
-}
-
-impl<'a, const LEVEL: u8, T: ?Sized + fmt::Display + 'a> fmt::Display
-    for OrderedRwLockWriteGuard<'a, LEVEL, T>
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&**self, f)
     }
 }
