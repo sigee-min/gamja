@@ -1,7 +1,7 @@
 import * as React from 'react';
+import { ConfirmationDialog } from '@/components/shared/ActionConfirmation';
 import { FormField } from '@/components/shared/FormField';
 import type { Operation } from '@/components/shared/notifications';
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -70,12 +70,10 @@ export function ShareActionDialogs({ createOpen, onCreateOpenChange, deleteTarge
     });
   }
 
-  async function handleDeleteShare() {
-    if (!deleteTarget || busy) return;
-    const target = deleteTarget;
-    await runAction({ action: t('files.delete_share_title', undefined, locale), target: target.name }, async () => {
-      await containerCommand({ operation: 'delete', kind: 'share', name: target.name, revision: target.revision }, csrfToken);
-      onDeleteTargetChange(null);
+  function handleDeleteShare() {
+    if (!deleteTarget) return;
+    void runAction({ action: t('files.delete_share_title', undefined, locale), target: deleteTarget.name }, async () => {
+      await containerCommand({ operation: 'delete', kind: 'share', name: deleteTarget.name, revision: deleteTarget.revision }, csrfToken);
     });
   }
 
@@ -126,18 +124,15 @@ export function ShareActionDialogs({ createOpen, onCreateOpenChange, deleteTarge
         </DialogContent>
       </Dialog>
 
-      <AlertDialog open={Boolean(deleteTarget)} onOpenChange={(open) => { if (!open) onDeleteTargetChange(null); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('files.delete_share_title', undefined, locale)}</AlertDialogTitle>
-            <AlertDialogDescription className="wrap-anywhere">{t('files.delete_share_confirm', { name: deleteTarget?.name ?? '' }, locale)}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('op.cancel', undefined, locale)}</AlertDialogCancel>
-            <AlertDialogAction variant="danger" onClick={() => void handleDeleteShare()}>{t('user.delete', undefined, locale)}</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmationDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => onDeleteTargetChange(null)}
+        title={t('files.delete_share_title', undefined, locale)}
+        description={t('files.delete_share_confirm', { name: deleteTarget?.name ?? '' }, locale)}
+        actionLabel={t('user.delete', undefined, locale)}
+        locale={locale}
+        onConfirm={handleDeleteShare}
+      />
     </>
   );
 }

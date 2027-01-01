@@ -251,6 +251,33 @@ describe('Admin branch list resource states', () => {
     expect(api.mergeAdminBranch).not.toHaveBeenCalled();
     expect(api.deleteAdminBranch).not.toHaveBeenCalled();
   });
+
+  it('keeps the question for the next branch while an earlier deletion finishes', async () => {
+    const merged: BranchRef = { ...SAMPLE_BRANCH, branch_id: 'm'.repeat(128), status: 'merged' };
+    vi.mocked(api.listAdminBranches).mockResolvedValue([SAMPLE_BRANCH, merged]);
+    let finish!: (value: never) => void;
+    vi.mocked(api.deleteAdminBranch)
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockRejectedValueOnce(new Error('offline'));
+    wrap(<BranchPanel csrfToken="csrf-admin" />);
+    const ask = async (id: string, text: RegExp) => {
+      await userEvent.click(await screen.findByRole('button', { name: `More actions: ${id}` }));
+      await userEvent.click(screen.getByRole('menuitem', { name: `Delete branch ${id}` }));
+      expect(screen.getByRole('alertdialog', { name: `Delete branch ${id}?` })).toHaveTextContent(text);
+      return screen.getByRole('button', { name: 'Delete branch' });
+    };
+    await ask('exp/rag-v2', /changed keys: 3/);
+    await userEvent.keyboard('{Escape}');
+    expect(screen.getByRole('button', { name: 'More actions: exp/rag-v2' })).toHaveFocus();
+    await userEvent.click(await ask('exp/rag-v2', /changed keys: 3/));
+    const next = await ask(merged.branch_id, /already in main/);
+    expect(next).toBeDisabled();
+    await act(async () => finish(undefined as never));
+    await userEvent.click(next);
+    expect(await screen.findByRole('group', { name: 'Delete branch: failed' })).toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(vi.mocked(api.deleteAdminBranch).mock.calls.map(([id]) => id)).toEqual(['exp/rag-v2', merged.branch_id]);
+  });
 });
 
 describe('Admin branch diff outcomes', () => {
