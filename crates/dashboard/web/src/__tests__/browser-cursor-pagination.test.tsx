@@ -13,6 +13,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
+import { t } from '@/lib/i18n';
 import { FilesView } from '@/views/user/FilesView';
 import { RegistryView } from '@/views/user/RegistryView';
 import { useCursorPage } from '@/hooks/useCursorPage';
@@ -228,6 +229,30 @@ describe('Server cursor pagination (#1343)', () => {
     expect(
       screen.queryByRole('navigation', { name: 'Registry images pagination' }),
     ).not.toBeInTheDocument();
+  });
+
+  it.each(['en', 'ko'] as const)('locks only Next in %s while a repository page refreshes or fails', async (locale) => {
+    const names = locale === 'en' ? ['First page', 'Previous page', 'Next page'] : ['첫 페이지', '이전 페이지', '다음 페이지'];
+    const refresh = deferred<never>();
+    vi.mocked(api.getRegistry).mockImplementation(async (params) => ({ configured: true, items: [], next_cursor: `${params?.after ?? ''}>` }));
+    render(<RegistryView csrfToken="csrf" locale={locale} selectedRepo={null} onSelectRepo={vi.fn()} />, { wrapper: Providers });
+    const nav = await screen.findByRole('navigation', { name: t('registry.repos_pagination', undefined, locale) });
+    const buttons = within(nav).getAllByRole<HTMLButtonElement>('button');
+    const expectPage = (page: number, locked = false) => waitFor(() =>
+      expect([nav.textContent, ...buttons.map((button) => [button.ariaLabel, button.disabled])])
+        .toEqual([locale === 'en' ? `Page ${page}` : `${page} 페이지`, ...names.map((name, i) => [name, i < 2 ? page === 1 : locked])]));
+    vi.mocked(api.getRegistry).mockReturnValueOnce(refresh.promise);
+    fireEvent.click(screen.getByRole('button', { name: t('nav.refresh', undefined, locale) }));
+    await expectPage(1, true);
+    await act(async () => refresh.reject(new api.ApiError(503)));
+    await expectPage(1, true);
+    fireEvent.click(screen.getByRole('button', { name: t('nav.refresh', undefined, locale) }));
+    for (const [button, page] of [[0, 1], [2, 2], [2, 3], [2, 4], [1, 3]]) {
+      fireEvent.click(buttons[button]);
+      await expectPage(page);
+    }
+    fireEvent.click(buttons[0]);
+    await screen.findByText(locale === 'en' ? 'Page 1' : '1 페이지');
   });
 
   it('uses directory continuations across a failed next page, retry, previous and a new path', async () => {

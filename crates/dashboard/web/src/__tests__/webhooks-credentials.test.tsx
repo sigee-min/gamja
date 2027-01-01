@@ -22,6 +22,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return { ...(await importOriginal<object>()), ...Object.fromEntries(mocked.map((name) => [name, vi.fn()])) };
 });
 
+afterEach(() => setLocale('en'));
 function wrap(ui: React.ReactNode) {
   return render(ui, {
     wrapper: ({ children }) => (
@@ -236,7 +237,6 @@ describe.each(['admin', 'user'] as const)('%s webhook creation', (role) => {
     vi.mocked(api.getUserWebhookDlq).mockResolvedValue({ entries: [] });
   });
   afterEach(() => {
-    setLocale('en');
     cleanup();
     document.body.style.pointerEvents = ''; // Layers still open at the end leave the page locked.
   });
@@ -387,6 +387,31 @@ it('frees an admin webhook when its reload rejects', async () => {
   await act(async () => screen.getByRole('button', { name: 'Test One' }).click());
   expect(onReload).toHaveBeenCalledOnce();
   expect(screen.getByRole('button', { name: 'Test One' })).toBeEnabled();
+});
+
+it.each(['en', 'ko'] as const)('pages webhooks in %s with the same buttons through moves, a new page size and a shrinking list', async (locale) => {
+  setLocale(locale);
+  const names = locale === 'en' ? ['First page', 'Previous page', 'Next page', 'Last page'] : ['첫 페이지', '이전 페이지', '다음 페이지', '마지막 페이지'];
+  const card = (count: number) => <HooksCard hooks={Array.from({ length: count }, (_, i) => makeHook(`h${i}`, 'Hook'))} failed={NO_FAILURES} csrfToken="csrf" onHooksChange={vi.fn()} onReload={vi.fn()} />;
+  const { rerender } = wrap(card(12));
+  const nav = screen.getByRole('navigation', { name: t('deliverySecurity.hooks_pagination') });
+  const buttons = within(nav).getAllByRole<HTMLButtonElement>('button');
+  const expectPage = (page: number, pages: number, range: string) => {
+    expect(buttons.map((button) => [button.ariaLabel, button.disabled])).toEqual(names.map((name, i) => [name, page === (i < 2 ? 1 : pages)]));
+    expect(nav).toHaveTextContent(new RegExp(`^${range}\\D.*${locale === 'en' ? `Page ${page} of ${pages}` : `${page} / ${pages} 페이지`}$`));
+  };
+  for (const [button, page, range] of [[0, 1, '1-5 / 12'], [2, 2, '6-10 / 12'], [3, 3, '11-12 / 12'], [1, 2, '6-10 / 12'], [3, 3, '11-12 / 12'], [0, 1, '1-5 / 12'], [3, 3, '11-12 / 12']] as const) {
+    await userEvent.click(buttons[button]);
+    expectPage(page, 3, range);
+  }
+  await userEvent.click(within(nav).getByRole('combobox'));
+  await userEvent.click(screen.getByRole('option', { name: '10' }));
+  expectPage(1, 2, '1-10 / 12');
+  await userEvent.click(buttons[3]);
+  rerender(card(6));
+  expectPage(1, 1, '1-6 / 6');
+  rerender(card(5));
+  expect(nav).not.toBeInTheDocument();
 });
 
 describe('CredentialsView STS options, error paths, and usage pagination', () => {
