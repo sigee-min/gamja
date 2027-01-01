@@ -915,14 +915,33 @@ mod exclusive_deadline {
             for i in 0..2 {
                 let replica = members[i].replica_id();
                 let lanes = [&members[i], &siblings[i]].map(|m| (m.group(), m.clone()));
+                let route = |to, lanes| replication::MultiShardQuorumReplica::new(to, [], lanes);
+                let ((root, _), (_, other)) = (lanes[0].clone(), lanes[1].clone());
+                for (to, refused, why) in [
+                    (replica, vec![], "at least one shard lane"),
+                    (replica, vec![lanes[0].clone(); 2], "duplicate"),
+                    (replica, vec![(root, other)], "group_id disagrees"),
+                    (one, lanes.to_vec(), "replica_id disagrees"),
+                ] {
+                    let Err(Error::InvalidArgument(error)) = route(to, refused) else {
+                        panic!("accepted: {why}")
+                    };
+                    assert!(error.contains(why));
+                }
+                let router = route(replica, lanes.to_vec())?;
+                assert_eq!(router.lane_count(), 2);
+                for (group, lane) in &lanes {
+                    let reply = router.ballot(Ballot::Identify(*group, replica))?;
+                    let own = lane.repl_state().member(replica);
+                    assert!(matches!(reply, BallotReply::Identity(m, ..) if m == own));
+                }
+                let error = router.ballot(Ballot::Identify(grp_id(9), replica));
+                assert!(matches!(error, Err(Error::InvalidArgument(m))
+                    if m == "unknown shard replica group"));
                 peers.push(QuorumPeer {
                     replica,
                     node: String::new(),
-                    client: Arc::new(replication::MultiShardQuorumReplica::new(
-                        replica,
-                        [],
-                        lanes,
-                    )?),
+                    client: Arc::new(router),
                 });
             }
             // Use real senders so a failed round must release every peer client.
