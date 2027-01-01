@@ -325,7 +325,7 @@ impl Runtime {
         barrier: BarrierGuard<'_, Footprint, Job, 64>,
         stage: Stage,
     ) -> Result<()> {
-        self.decide(barrier)?
+        self.decide(&barrier)?
             .publish(
                 model::io::Class::S3,
                 Box::new(move |_, _, _, _| {
@@ -348,6 +348,8 @@ impl Runtime {
             self.fail();
             self.report_unsettled(&cause);
         }
+        // Only now may a conflicting change read the namespace.
+        drop(barrier);
         Ok(())
     }
 }

@@ -309,6 +309,7 @@ fn every_schedule_order_progresses_and_keeps_arrival_order() -> Result<()> {
         Dispatch,
         Finish(usize),
         Cancel(usize),
+        LetGo(usize),
     }
     #[derive(Clone, Copy, Eq, Hash, PartialEq)]
     enum At {
@@ -318,13 +319,16 @@ fn every_schedule_order_progresses_and_keeps_arrival_order() -> Result<()> {
         Preparing,
         Prepared,
         Running,
+        Settling,
         Gone,
     }
     type Small = Schedule<[Access<u64>; 1], usize, 8>;
-    fn replay(path: &[Step]) -> Result<(Small, [At; 5], Vec<usize>)> {
+    /// The schedule, each entry's state, the barriers still held, arrival order.
+    type Seen = (Small, [At; 5], [bool; 5], Vec<usize>);
+    fn replay(path: &[Step]) -> Result<Seen> {
         let mut schedule = Schedule::new(0, 16)?;
         let (mut at, mut arrived) = ([At::Absent; 5], Vec::new());
-        let mut receipts = [None; 5];
+        let (mut receipts, mut held) = ([None; 5], [false; 5]);
         for step in path {
             match *step {
                 Step::Arrive(i) => {
@@ -346,7 +350,7 @@ fn every_schedule_order_progresses_and_keeps_arrival_order() -> Result<()> {
                 }
                 Step::Decide(i) => {
                     schedule.convert(receipts[i].unwrap())?;
-                    at[i] = At::Preparing;
+                    (at[i], held[i]) = (At::Preparing, true);
                 }
                 Step::Prepare(i) => {
                     schedule.prepare(receipts[i].unwrap(), i, false)?;
@@ -360,23 +364,30 @@ fn every_schedule_order_progresses_and_keeps_arrival_order() -> Result<()> {
                 Step::Finish(i) => {
                     schedule.finish(receipts[i].unwrap())?;
                     assert!(schedule.finish(receipts[i].unwrap()).is_err());
-                    at[i] = At::Gone;
+                    at[i] = if held[i] { At::Settling } else { At::Gone };
                 }
                 Step::Cancel(i) => {
                     schedule.cancel(receipts[i].unwrap())?;
                     assert!(schedule.cancel(receipts[i].unwrap()).is_err());
-                    at[i] = At::Gone;
+                    (at[i], held[i]) = (At::Gone, false);
+                }
+                Step::LetGo(i) => {
+                    schedule.let_go(receipts[i].unwrap())?;
+                    held[i] = false;
+                    if at[i] == At::Settling {
+                        at[i] = At::Gone;
+                    }
                 }
             }
         }
-        Ok((schedule, at, arrived))
+        Ok((schedule, at, held, arrived))
     }
     let conflict = |a: usize, b: usize| SPECS[a].0 == SPECS[b].0 && (SPECS[a].1 || SPECS[b].1);
     let mut seen = std::collections::HashSet::new();
     let mut open = vec![Vec::new()];
     while let Some(path) = open.pop() {
-        let (schedule, at, arrived) = replay(&path)?;
-        if !seen.insert((at, arrived.clone())) {
+        let (schedule, at, held, arrived) = replay(&path)?;
+        if !seen.insert((at, held, arrived.clone())) {
             continue;
         }
         let mut next = Vec::new();
@@ -384,7 +395,7 @@ fn every_schedule_order_progresses_and_keeps_arrival_order() -> Result<()> {
             let first = arrived[..order]
                 .iter()
                 .all(|&j| at[j] == At::Gone || !conflict(i, j));
-            if matches!(at[i], At::Active | At::Running) {
+            if matches!(at[i], At::Active | At::Running | At::Settling) {
                 assert!(first, "entry {i} overtook a conflicting one");
             }
             match at[i] {
@@ -393,6 +404,9 @@ fn every_schedule_order_progresses_and_keeps_arrival_order() -> Result<()> {
                 At::Preparing => next.push(Step::Prepare(i)),
                 At::Running => next.push(Step::Finish(i)),
                 _ => {}
+            }
+            if held[i] {
+                next.push(Step::LetGo(i));
             }
         }
         if schedule.ready != 0 {

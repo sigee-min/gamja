@@ -39,12 +39,12 @@ impl<F, D, const SLOTS: usize> BarrierGuard<'_, F, D, SLOTS> {
     }
 
     /// Turn the active barrier into a preparing decision of the same entry.
-    /// The caller now owns the receipt: it must prepare or cancel it.
-    pub fn decide(self) -> Result<Receipt> {
+    /// The caller now owns the receipt: it must prepare or cancel it. The
+    /// entry stays until this guard is dropped as well, so what the caller
+    /// does with the decision is ordered before every conflicting entry.
+    pub fn decide(&self) -> Result<Receipt> {
         self.executor.lock()?.convert(self.receipt)?;
-        let receipt = self.receipt;
-        std::mem::forget(self);
-        Ok(receipt)
+        Ok(self.receipt)
     }
 }
 
@@ -55,7 +55,8 @@ impl<F, D, const SLOTS: usize> Drop for BarrierGuard<'_, F, D, SLOTS> {
             self.executor.notify_all();
             return;
         };
-        let footprint = schedule.finish(self.receipt);
+        // A cancelled decision has already left.
+        let footprint = schedule.let_go(self.receipt);
         self.executor.notify_all();
         drop(schedule);
         drop(footprint);
@@ -180,6 +181,10 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
             ));
         }
         let receipt = schedule.register_barrier_waiting(footprint, charge)?;
+        #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+        if let Some(seen) = super::ARRIVAL.with_borrow(Clone::clone) {
+            seen();
+        }
         let started = Instant::now();
         loop {
             if let Err(error) = self.journal.healthy() {
@@ -260,7 +265,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                 };
                 if matches!(
                     entry.phase,
-                    super::Phase::Running | super::Phase::BarrierWaiting
+                    super::Phase::Running | super::Phase::Settling | super::Phase::BarrierWaiting
                 ) {
                     continue;
                 }

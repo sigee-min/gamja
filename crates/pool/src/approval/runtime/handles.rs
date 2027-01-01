@@ -103,7 +103,7 @@ impl Runtime {
     /// Turn an active barrier into the decision it was ordered for.
     pub(in crate::approval) fn decide<'a>(
         &'a self,
-        barrier: BarrierGuard<'_, Footprint, Job, { super::SLOTS }>,
+        barrier: &BarrierGuard<'_, Footprint, Job, { super::SLOTS }>,
     ) -> Result<Pending<'a>> {
         let ticket = self.ticket()?;
         let memory = self.bound.pool.store.reserve_memory(256)?;

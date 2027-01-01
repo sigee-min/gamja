@@ -18,6 +18,20 @@ pub fn with_dispatch<T>(wake: impl Fn() + 'static, run: impl FnOnce() -> T) -> T
     run()
 }
 
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+thread_local! {
+    static ARRIVAL: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tell a simulator that an entry which has to wait holds its place.
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+pub fn with_arrival<T>(seen: impl Fn() + 'static, run: impl FnOnce() -> T) -> T {
+    let last = ARRIVAL.replace(Some(std::rc::Rc::new(seen)));
+    let value = run();
+    ARRIVAL.set(last);
+    value
+}
+
 mod replay;
 pub use executor::{BarrierGuard, BatchOutcomes, BatchPublication, Executor, Work};
 pub use replay::{
@@ -204,6 +218,8 @@ enum Phase<D> {
     Prepared(D),
     BarrierWaiting,
     Running,
+    /// Decided, and kept until the caller that ordered it has applied it.
+    Settling,
 }
 
 struct Entry<F, D> {
@@ -213,6 +229,8 @@ struct Entry<F, D> {
     before: u64,
     after: u64,
     phase: Phase<D>,
+    /// A barrier turned into a decision: its caller still has it.
+    held: bool,
 }
 
 /// A Store executor registers each whole request before its body is prepared.
@@ -337,6 +355,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
             before,
             after: 0,
             phase: Phase::Preparing,
+            held: false,
         });
         self.active |= bit;
         self.sequence = sequence;
@@ -369,12 +388,14 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
 
     /// An active barrier becomes the decision it was ordered for: the same
     /// entry, footprint and charge, so nothing is acquired while it waited.
+    /// It leaves when both the decision and the barrier's caller are done.
     fn convert(&mut self, receipt: Receipt) -> Result<()> {
         let entry = self.entry(receipt)?;
         if !matches!(entry.phase, Phase::Running) || entry.before != 0 {
             return Err(Error::Conflict("approval barrier is not active".into()));
         }
         entry.phase = Phase::Preparing;
+        entry.held = true;
         Ok(())
     }
 
@@ -442,16 +463,31 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
     }
 
     /// The executor releases the footprint after settling the outcome and read view.
-    fn finish(&mut self, receipt: Receipt) -> Result<F> {
-        if !matches!(self.entry(receipt)?.phase, Phase::Running) {
+    fn finish(&mut self, receipt: Receipt) -> Result<Option<F>> {
+        let entry = self.entry(receipt)?;
+        if !matches!(entry.phase, Phase::Running) {
             return Err(Error::Conflict("approval has not been dispatched".into()));
         }
-        Ok(self.release(receipt)?.footprint)
+        if entry.held {
+            entry.phase = Phase::Settling;
+            return Ok(None);
+        }
+        Ok(Some(self.release(receipt)?.footprint))
+    }
+
+    /// The caller of a barrier is done with it.
+    fn let_go(&mut self, receipt: Receipt) -> Result<Option<F>> {
+        let entry = self.entry(receipt)?;
+        if entry.held && !matches!(entry.phase, Phase::Settling) {
+            entry.held = false;
+            return Ok(None);
+        }
+        Ok(Some(self.release(receipt)?.footprint))
     }
 
     /// Only work that has never reached a publisher can be abandoned.
     fn cancel(&mut self, receipt: Receipt) -> Result<(F, Option<D>)> {
-        if matches!(self.entry(receipt)?.phase, Phase::Running) {
+        if matches!(self.entry(receipt)?.phase, Phase::Running | Phase::Settling) {
             return Err(Error::Conflict(
                 "approval outcome must be settled by its executor".into(),
             ));
