@@ -42,10 +42,7 @@ pub use hash::{
     splitmix64,
 };
 pub use jitter::{DEFAULT_JITTER_BPS, JitterSchedule};
-pub use lock_order::{
-    LockDomain, OrderedMutex, OrderedMutexGuard, OrderedRwLock, OrderedRwLockReadGuard,
-    OrderedRwLockWriteGuard,
-};
+pub use lock_order::{LockDomain, OrderedMutex, OrderedMutexGuard};
 pub use object::*;
 pub use publication::*;
 pub use ring::BoundedRing;
