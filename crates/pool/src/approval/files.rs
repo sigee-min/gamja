@@ -86,7 +86,10 @@ impl FilesApproval for RuntimeFilesApproval {
             CowBarrierScope::Inode(inode) => Some(inode),
             CowBarrierScope::Dataset => None,
         };
-        let _barrier = runtime.enter_barrier(files_approval::cow_barrier(self.dataset, inode)?)?;
+        let _barrier = runtime.enter_barrier(
+            files_approval::cow_barrier(self.dataset, inode)?,
+            runtime.dataset_charge(volume::journal::approval::Service::Files, self.dataset, 0),
+        )?;
         run()
     }
 }

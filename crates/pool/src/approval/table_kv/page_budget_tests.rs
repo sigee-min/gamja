@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    approval::{Completion, Footprint, Resource, Runtime, runtime::Action},
+    approval::{Completion, Runtime, runtime::Action},
     gc::OnlineGcEngine,
     test_support::{create_image, grp_id, rep_id},
 };
@@ -19,7 +19,10 @@ use replication::{
 };
 use std::{cell::Cell, path::Path};
 use volume::journal::approval::with_dispatch;
-use volume::{Limits, journal::approval::Access};
+use volume::{
+    Limits,
+    journal::approval::{Charge, Service},
+};
 
 thread_local! {
     pub(super) static FORCE_PROJECTION_BUDGET_TRIP: Cell<bool> = const { Cell::new(false) };
@@ -37,12 +40,12 @@ fn encode(ops: &[TableKvOp<'_>]) -> Bytes {
 fn submit(rt: &Runtime, table: u64, body: Bytes) -> Result<Completion> {
     let batch = ValidatedTableKvBatch::new(&rt.pool().raw_store(), body)?;
     let pending = rt.admit(
-        Footprint::Single([Access {
-            resource: Resource::TableKv(table),
-            start: 0,
-            end: 1,
-            write: true,
-        }]),
+        batch.footprint(),
+        Charge {
+            service: Some(Service::Keyed),
+            owner: table,
+            bytes: batch.payload_len(),
+        },
         None,
         batch.payload_len(),
     )?;

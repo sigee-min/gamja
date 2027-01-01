@@ -37,8 +37,11 @@ pub enum Resource {
     FilesData(u64, u64),
     Object(u64, ObjectKey),
     Publication(u64, [u8; 32]),
-    TableKv(u64),
     Merge(DatasetId),
+    /// All key-value rows. A batch whose rows are all known reads it; any
+    /// other batch writes it and so runs alone among them.
+    Rows,
+    Row(bytes::Bytes),
 }
 
 /// The ingress request and its footprint share one charged exact key.
@@ -85,6 +88,8 @@ pub enum Footprint {
     Single([Access<Resource>; 1]),
     InodeAndData([Access<Resource>; 2]),
     Two([Access<Resource>; 2]),
+    /// Sorted and free of duplicates.
+    Many(Vec<Access<Resource>>),
 }
 
 impl Footprint {
@@ -117,6 +122,7 @@ impl AsRef<[Access<Resource>]> for Footprint {
         match self {
             Self::Single(range) => range,
             Self::InodeAndData(ranges) | Self::Two(ranges) => ranges,
+            Self::Many(ranges) => ranges,
         }
     }
 }

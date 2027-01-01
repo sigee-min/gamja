@@ -1,12 +1,10 @@
 use super::{Action, Runtime};
-use crate::{
-    approval::{Footprint, Resource, table_kv},
-    backup::worm::retention_change,
-};
+use crate::{approval::table_kv, backup::worm::retention_change};
 use bytes::Bytes;
-use model::{Error, Result};
+use model::{DatasetId, Error, Result};
 use replication::lane::{Event, Role, Ticket};
 use std::sync::Arc;
+use volume::journal::approval::{Charge, Service};
 
 impl Runtime {
     pub fn operator_fenced(&self) -> bool {
@@ -141,13 +139,20 @@ impl Runtime {
             return self.bound.pool.store.generation().map(Some);
         }
         let applied = Arc::new(std::sync::OnceLock::new());
-        let footprint = Footprint::Single([volume::journal::approval::Access {
-            resource: Resource::TableKv(table_id),
-            start: 0,
-            end: 1,
-            write: true,
-        }]);
-        self.admit(footprint, None, batch.payload_len())?
+        let footprint = batch.footprint();
+        let bytes = batch.payload_len();
+        let charge = if batch.is_control() {
+            Charge::CONTROL
+        } else if batch.class == model::io::Class::Nfs {
+            self.dataset_charge(Service::Files, DatasetId(table_id), bytes)
+        } else {
+            Charge {
+                service: Some(Service::Keyed),
+                owner: table_id,
+                bytes,
+            }
+        };
+        self.admit(footprint, charge, None, bytes)?
             .submit(
                 Action::TableKvBatch(table_id, batch, Arc::clone(&applied)),
                 0,

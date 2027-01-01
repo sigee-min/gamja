@@ -66,10 +66,13 @@ impl CowRelocation<'_> {
             let _barrier = match &self.runtime {
                 Some(runtime) => {
                     runtime.require_healthy()?;
-                    let guard = runtime.enter_barrier(crate::block::approval::volume_barrier(
-                        self.access.shard,
-                        self.access.volume,
-                    ))?;
+                    let guard = runtime.enter_barrier(
+                        crate::block::approval::volume_barrier(
+                            self.access.shard,
+                            self.access.volume,
+                        ),
+                        volume::journal::approval::Charge::CONTROL,
+                    )?;
                     runtime.settle_pending(|| {
                         crate::block::approval::has_pending_volume(
                             &runtime.bound.shared.projection,

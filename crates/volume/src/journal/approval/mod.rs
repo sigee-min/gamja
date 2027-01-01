@@ -157,6 +157,35 @@ pub struct Access<R> {
     pub write: bool,
 }
 
+/// Who a decision is made for and the payload it keeps until it is released.
+///
+/// The charge lives on the schedule entry and nowhere else: every limit is summed
+/// over the live entries, so releasing an entry is the one give-back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Charge {
+    /// `None` is control work: it is limited by the free slots alone.
+    pub service: Option<Service>,
+    /// The tenant, or the resource scope where no tenant is known.
+    pub owner: u64,
+    pub bytes: usize,
+}
+
+impl Charge {
+    pub const CONTROL: Self = Self {
+        service: None,
+        owner: 0,
+        bytes: 0,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Service {
+    Block,
+    Object,
+    Files,
+    Keyed,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {
     schedule: u64,
@@ -180,6 +209,7 @@ enum Phase<D> {
 struct Entry<F, D> {
     receipt: Receipt,
     footprint: F,
+    charge: Charge,
     before: u64,
     after: u64,
     phase: Phase<D>,
@@ -196,10 +226,19 @@ struct Schedule<F, D, const SLOTS: usize> {
     barriers: u64,
     sequence: u64,
     next_ready: u32,
+    /// The largest request body; byte limits are multiples of it.
+    unit: usize,
 }
 
 impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
-    fn new(last_sequence: u64) -> Result<Self> {
+    /// Slots that only control work can take.
+    const CONTROL_SLOTS: usize = SLOTS / 8;
+    /// Entries one service can hold, so another service still enters.
+    const SERVICE_SLOTS: usize = SLOTS - SLOTS / 4;
+    /// Entries one owner can hold in a service, so another owner still enters it.
+    const OWNER_SLOTS: usize = SLOTS - 3 * SLOTS / 8;
+
+    fn new(last_sequence: u64, unit: usize) -> Result<Self> {
         if !(1..=64).contains(&SLOTS) {
             return Err(Error::InvalidArgument(
                 "approval slots must be in 1..=64".into(),
@@ -216,10 +255,49 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
             barriers: 0,
             sequence: last_sequence,
             next_ready: 0,
+            unit,
         })
     }
 
-    fn register_canonical<R: Ord>(&mut self, footprint: F) -> Result<Receipt>
+    /// Refuse a data entry that would take the room kept for others.
+    fn admit(&self, charge: Charge) -> Result<()> {
+        let Some(service) = charge.service else {
+            return Ok(());
+        };
+        let (mut data, mut shared, mut owned) = (0, 0, 0);
+        let (mut bytes, mut own_bytes) = (0usize, 0usize);
+        for held in self.entries.iter().flatten().map(|entry| entry.charge) {
+            let Some(other) = held.service else {
+                continue;
+            };
+            data += 1;
+            bytes = bytes.saturating_add(held.bytes);
+            if held.owner == charge.owner {
+                own_bytes = own_bytes.saturating_add(held.bytes);
+            }
+            if other == service {
+                shared += 1;
+                owned += usize::from(held.owner == charge.owner);
+            }
+        }
+        // A single request of any size the Store accepts always fits.
+        let over = |held: usize, limit: usize| {
+            held != 0 && held.saturating_add(charge.bytes) > self.unit.saturating_mul(limit)
+        };
+        if data >= SLOTS - Self::CONTROL_SLOTS
+            || shared >= Self::SERVICE_SLOTS
+            || owned >= Self::OWNER_SLOTS
+            || over(bytes, 4)
+            || over(own_bytes, 3)
+        {
+            return Err(Error::ResourceExhausted(
+                "approval budget is occupied".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn register_canonical<R: Ord>(&mut self, footprint: F, charge: Charge) -> Result<Receipt>
     where
         F: AsRef<[Access<R>]>,
     {
@@ -230,6 +308,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
                 "approval request slots are occupied".into(),
             ));
         }
+        self.admit(charge)?;
         let sequence = self.sequence.checked_add(1).ok_or_else(|| {
             Error::ResourceExhausted("approval receipt sequence exhausted".into())
         })?;
@@ -251,6 +330,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         self.entries[slot] = Some(Entry {
             receipt,
             footprint,
+            charge,
             before,
             after: 0,
             phase: Phase::Preparing,
@@ -260,11 +340,11 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         Ok(receipt)
     }
 
-    fn register_barrier_waiting<R: Ord>(&mut self, footprint: F) -> Result<Receipt>
+    fn register_barrier_waiting<R: Ord>(&mut self, footprint: F, charge: Charge) -> Result<Receipt>
     where
         F: AsRef<[Access<R>]>,
     {
-        let receipt = self.register_canonical(footprint)?;
+        let receipt = self.register_canonical(footprint, charge)?;
         let entry = self.entry(receipt)?;
         entry.phase = Phase::BarrierWaiting;
         Ok(receipt)
@@ -282,6 +362,17 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         }
         entry.phase = Phase::Running;
         Ok(true)
+    }
+
+    /// An active barrier becomes the decision it was ordered for: the same
+    /// entry, footprint and charge, so nothing is acquired while it waited.
+    fn convert(&mut self, receipt: Receipt) -> Result<()> {
+        let entry = self.entry(receipt)?;
+        if !matches!(entry.phase, Phase::Running) || entry.before != 0 {
+            return Err(Error::Conflict("approval barrier is not active".into()));
+        }
+        entry.phase = Phase::Preparing;
+        Ok(())
     }
 
     fn prepare(&mut self, receipt: Receipt, decision: D, barrier: bool) -> Result<()> {

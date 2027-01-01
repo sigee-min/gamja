@@ -128,6 +128,12 @@ impl Publication {
         });
         for shard in &*router.shards() {
             shard.pool().store.attach_publication_policy(this.clone())?;
+            let catalog = Arc::downgrade(&catalog);
+            shard.runtime().charge_by_tenant(Arc::new(move |dataset| {
+                let claim = catalog.upgrade()?.contribution_owner(dataset).ok()?;
+                let digest = blake3::hash(claim.tenant.as_bytes());
+                Some(u64::from_be_bytes(*digest.as_bytes().first_chunk()?))
+            }));
         }
         if router.primary_shard().snapshot()?.get(POLICY)?.is_some() {
             this.reload_durable_counters()?;

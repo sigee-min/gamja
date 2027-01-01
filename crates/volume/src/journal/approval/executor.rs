@@ -10,8 +10,8 @@ pub use publication::{BatchOutcomes, BatchPublication, Work};
 #[cfg(test)]
 use super::BatchRecord;
 use super::{
-    Access, ApprovalJournal, Checkpoint, Decision, Payload, Receipt, ReplicatedRecord, Schedule,
-    check_footprint,
+    Access, ApprovalJournal, Charge, Checkpoint, Decision, Payload, Receipt, ReplicatedRecord,
+    Schedule, check_footprint,
 };
 use crate::{Error, Result, Transaction, budget::MemoryLease, journal::Record};
 #[allow(clippy::disallowed_types)]
@@ -19,10 +19,12 @@ use crate::{Error, Result, Transaction, budget::MemoryLease, journal::Record};
 use std::{
     ops::Deref,
     sync::{Condvar, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const BARRIER_POLL: Duration = Duration::from_millis(50);
+/// A barrier that waited this long gives up and releases its place.
+const BARRIER_WAIT: Duration = Duration::from_secs(30);
 
 /// An inline barrier that holds its registered footprint until dropped without
 /// occupying a physical approval lane or dispatch worker.
@@ -34,6 +36,15 @@ pub struct BarrierGuard<'a, F, D, const SLOTS: usize> {
 impl<F, D, const SLOTS: usize> BarrierGuard<'_, F, D, SLOTS> {
     pub fn receipt(&self) -> Receipt {
         self.receipt
+    }
+
+    /// Turn the active barrier into a preparing decision of the same entry.
+    /// The caller now owns the receipt: it must prepare or cancel it.
+    pub fn decide(self) -> Result<Receipt> {
+        self.executor.lock()?.convert(self.receipt)?;
+        let receipt = self.receipt;
+        std::mem::forget(self);
+        Ok(receipt)
     }
 }
 
@@ -73,7 +84,7 @@ impl<F, D, const SLOTS: usize> Deref for Executor<F, D, SLOTS> {
 
 impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
     pub fn new(journal: ApprovalJournal) -> Result<Self> {
-        let schedule = Schedule::new(0)?;
+        let schedule = Schedule::new(0, journal.store().limits().max_transfer_bytes)?;
         let slots = std::mem::size_of_val(&*schedule.entries);
         let memory = journal
             .store()
@@ -88,7 +99,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         })
     }
 
-    pub fn register<R: Ord>(&self, footprint: F) -> Result<Receipt>
+    pub fn register<R: Ord>(&self, footprint: F, charge: Charge) -> Result<Receipt>
     where
         F: AsRef<[Access<R>]>,
     {
@@ -100,7 +111,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                 "approval Store admission is closed".into(),
             ));
         }
-        schedule.register_canonical(footprint)
+        schedule.register_canonical(footprint, charge)
     }
 
     pub fn prepared(&self, receipt: Receipt, decision: D) -> Result<()> {
@@ -152,7 +163,11 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
 
     /// Register a canonical footprint and wait inline until all conflicting
     /// predecessors settle, then hold the footprint until the guard drops.
-    pub fn enter_barrier<R: Ord>(&self, footprint: F) -> Result<BarrierGuard<'_, F, D, SLOTS>>
+    pub fn enter_barrier<R: Ord>(
+        &self,
+        footprint: F,
+        charge: Charge,
+    ) -> Result<BarrierGuard<'_, F, D, SLOTS>>
     where
         F: AsRef<[Access<R>]>,
     {
@@ -164,7 +179,8 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                 "approval Store admission is closed".into(),
             ));
         }
-        let receipt = schedule.register_barrier_waiting(footprint)?;
+        let receipt = schedule.register_barrier_waiting(footprint, charge)?;
+        let started = Instant::now();
         loop {
             if let Err(error) = self.journal.healthy() {
                 let canceled = schedule.cancel(receipt);
@@ -178,6 +194,15 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                     executor: self,
                     receipt,
                 });
+            }
+            if started.elapsed() >= BARRIER_WAIT {
+                let canceled = schedule.cancel(receipt);
+                self.notify_all();
+                drop(schedule);
+                drop(canceled);
+                return Err(Error::ResourceExhausted(
+                    "approval wait exceeded its bound".into(),
+                ));
             }
             schedule = self
                 .barrier_changed

@@ -226,9 +226,14 @@ impl SharedObjects {
         footprint: super::Footprint,
         staged: object_approval::StagedPut,
     ) -> Result<model::PutOutcome> {
+        let charge = self.runtime.dataset_charge(
+            volume::journal::approval::Service::Object,
+            staged.dataset(),
+            staged.bytes(),
+        );
         let object = self
             .runtime
-            .admit(footprint, None, 0)?
+            .admit(footprint, charge, None, 0)?
             .publish(
                 model::io::Class::S3,
                 Box::new(move |pool, projection, publication, ordinal| {
@@ -432,8 +437,11 @@ impl ObjectService for SharedObjects {
         condition: ObjectCondition,
     ) -> Result<()> {
         self.runtime.require_writable()?;
-        let footprint = self.runtime.scoped_footprint(dataset, key)?;
-        let _barrier = self.runtime.enter_barrier(footprint)?;
+        let footprint = self.runtime.namespace_footprint(dataset, &[key])?;
+        let charge =
+            self.runtime
+                .dataset_charge(volume::journal::approval::Service::Object, dataset, 0);
+        let barrier = self.runtime.enter_barrier(footprint, charge)?;
         let (current, usage) = self.runtime.preflight_namespace_change(dataset, key, 0)?;
         if current.is_none()
             && let ObjectCondition::Version(expected) = condition
@@ -452,7 +460,7 @@ impl ObjectService for SharedObjects {
         if current.is_none() {
             return Ok(());
         }
-        self.runtime.approve_delete(dataset, key, usage)
+        self.runtime.approve_delete(dataset, key, usage, barrier)
     }
 
     fn list_objects(
@@ -477,8 +485,11 @@ impl ObjectService for SharedObjects {
         self.runtime.require_writable()?;
         let footprint = self
             .runtime
-            .object_pair_footprint(dataset, source, target)?;
-        let _barrier = self.runtime.enter_barrier(footprint)?;
+            .namespace_footprint(dataset, &[source, target])?;
+        let charge =
+            self.runtime
+                .dataset_charge(volume::journal::approval::Service::Object, dataset, 0);
+        let barrier = self.runtime.enter_barrier(footprint, charge)?;
         self.runtime.settle_pending(|| {
             let projection = &self.runtime.bound.shared.projection;
             Ok(
@@ -486,7 +497,8 @@ impl ObjectService for SharedObjects {
                     || object_approval::has_pending_key(projection, dataset, target)?,
             )
         })?;
-        self.runtime.approve_rename(dataset, source, target)
+        self.runtime
+            .approve_rename(dataset, source, target, barrier)
     }
 }
 
