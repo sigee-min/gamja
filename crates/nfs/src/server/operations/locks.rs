@@ -385,7 +385,8 @@ mod tests {
         let (a, b) = (M - 9, M - 5);
         let r = |(offset, end, kind)| LockRange { offset, end, kind };
         let u = |x: LockRange| (x.offset, x.end, x.kind);
-        let rows: [(&[(u64, u64, u32)], (u64, u64, u32), &[(u64, u64, u32)]); 8] = [
+        type Row = (u64, u64, u32);
+        let rows: [(&[Row], Row, &[Row]); 8] = [
             (&[(0, 2, 1)], (4, 6, 3), &[(0, 2, 1), (4, 6, 1)]),
             (&[(0, 9, 2)], (2, 5, 4), &[(0, 9, 2)]),
             (&[(0, 9, 2)], (2, 5, 3), &[(0, 2, 2), (2, 5, 1), (5, 9, 2)]),
