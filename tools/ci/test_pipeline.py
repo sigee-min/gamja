@@ -1200,6 +1200,47 @@ class CacheReplayTests(unittest.TestCase):
             finally:
                 server.shutdown()
 
+    def test_smoke_compile_survives_every_cache_state(self):
+        script = (pathlib.Path(ci_policy.REPO_ROOT) / "tools/ci/smoke_edge.sh").read_text()
+        container = script[script.index('docker run --rm --user "$(id -u)'):script.index("smoke-build")]
+        self.assertEqual(re.findall(r"-e (\w+)", container), ["CARGO_HOME", "HOME", "CARGO_TARGET_DIR"])
+        self.assertNotIn("TOKEN", container)
+        function = re.search(r"(?ms)^compile_binaries\(\) \{.*?^\}", script)[0]
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            (root / "bin").mkdir()
+            (root / "target/ci-smoke").mkdir(parents=True)
+            cargo = root / "bin/cargo"
+            cargo.write_text("""#!/bin/bash
+set -eu
+role=main previous=
+for arg; do [[ $previous != --features ]] || role=$arg; previous=$arg; done
+echo "pub fn $role() {}" >"$role.rs"
+${RUSTC_WRAPPER:-} rustc --crate-name "$role" --crate-type rlib --emit=dep-info,link --out-dir target "$role.rs"
+cp "target/lib$role.rlib" target/ci-smoke/gamja-gateway
+""")
+            cargo.chmod(0o700)
+            for state, hits in (("cold", "0"), ("warm", "3"), ("corrupt", "0"), ("unwritable", "0"), ("broken", None)):
+                for entry in (root / "cache").rglob("*"):
+                    if state == "corrupt" and entry.is_file():
+                        entry.write_text("bad")
+                for old in (root / "target").rglob("*gateway-*"):
+                    old.unlink()
+                if state == "broken":
+                    (root / "bin/sccache").write_text("#!/bin/sh\nexit 1\n")
+                    (root / "bin/sccache").chmod(0o700)
+                env = {"HOME": os.environ["HOME"], "PATH": f"{root}/bin:{os.environ['PATH']}", "CARGO_TARGET_DIR": "target",
+                       "SCCACHE_DIR": "/dev/null/cache" if state == "unwritable" else f"{root}/cache",
+                       "SCCACHE_SERVER_UDS": f"{root}/server"}
+                done = subprocess.run(
+                    ["bash", "-c", f'set -euo pipefail\n{function}\ncompile_binaries "$@"', "smoke", "s3 nfs", "--package", "gamja"],
+                    cwd=root, env=env, timeout=30, capture_output=True, text=True)
+                with self.subTest(state=state):
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(len(list((root / "target/ci-smoke").glob("gamja-gateway-*"))), 2)
+                    found = re.search(r"Cache hits +(\d+)", done.stdout)
+                    self.assertEqual(found and found[1], hits, done.stdout)
+
 
 class TierTests(unittest.TestCase):
     def test_membership_follows_discovery(self):

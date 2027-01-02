@@ -12,8 +12,8 @@
    47.384
   ]
  },
- "smoke_estimate_note": "Initial planning estimate in seconds. Refresh from smoke phases with pipeline.py measure.",
- "smoke_secs": 300.0,
+ "smoke_estimate_note": "Composed from hosted runs in seconds: 245 outside the compile (main 53220109031) plus 86 for a warm compile of unchanged sources (53234593420). Cache restore is not included. Refresh from smoke phases with pipeline.py measure.",
+ "smoke_secs": 331.0,
  "job_setup_secs": 19.0,
  "runner_cpus": 4,
  "fixed_units": {
