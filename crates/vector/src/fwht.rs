@@ -79,28 +79,28 @@ impl FwhtRotator {
         Ok(out)
     }
 
-    /// Applies the exact orthogonal inverse transform from `rotated_padded` into `out`.
-    pub fn inverse_rotate_into(&self, rotated_padded: &[f32], out: &mut [f32]) -> Result<()> {
-        if rotated_padded.len() != self.padded_dim {
-            return Err(Error::InvalidArgument(
-                "rotated padded vector length mismatch".into(),
-            ));
-        }
-        if out.len() != self.dim {
-            return Err(Error::InvalidArgument(
-                "output vector dimension mismatch".into(),
-            ));
-        }
-        let mut scratch = rotated_padded.to_vec();
-        fwht_in_place(&mut scratch);
-        for (dst, (&val, &sign)) in out.iter_mut().zip(
-            scratch[..self.dim]
-                .iter()
-                .zip(self.signs[..self.dim].iter()),
-        ) {
+    fn check_inverse_lens(&self, rotated_len: usize, out_len: usize) -> Result<()> {
+        let msg = match (rotated_len == self.padded_dim, out_len == self.dim) {
+            (false, _) => "rotated padded vector length mismatch",
+            (_, false) => "output vector dimension mismatch",
+            (true, true) => return Ok(()),
+        };
+        Err(Error::InvalidArgument(msg.into()))
+    }
+
+    pub(crate) fn inverse_rotate_in_place(&self, buf: &mut [f32], out: &mut [f32]) -> Result<()> {
+        self.check_inverse_lens(buf.len(), out.len())?;
+        fwht_in_place(buf);
+        for (dst, (&val, &sign)) in out.iter_mut().zip(buf.iter().zip(&self.signs)) {
             *dst = val * sign;
         }
         Ok(())
+    }
+
+    /// Applies the exact orthogonal inverse transform from `rotated_padded` into `out`.
+    pub fn inverse_rotate_into(&self, rotated_padded: &[f32], out: &mut [f32]) -> Result<()> {
+        self.check_inverse_lens(rotated_padded.len(), out.len())?;
+        self.inverse_rotate_in_place(&mut rotated_padded.to_vec(), out)
     }
 }
 
