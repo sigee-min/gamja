@@ -178,22 +178,11 @@ impl Pool {
     }
 }
 impl Buffer {
-    pub fn copy(mut self, input: &[u8]) -> Result<Bytes> {
-        let data = self.data.as_mut().ok_or(Error::InvalidArgument(
-            "stream credit buffer has no payload".into(),
-        ))?;
-        if input.len() > data.len() {
-            return Err(Error::InvalidArgument(
-                "stream payload exceeds buffer capacity".into(),
-            ));
-        }
-        data[..input.len()].copy_from_slice(input);
-        Ok(self.seal(input.len()))
-    }
-    pub fn fill(
+    #[inline]
+    fn init_payload(
         mut self,
         length: usize,
-        fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+        init: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<Bytes> {
         let data = self.data.as_mut().ok_or(Error::InvalidArgument(
             "stream credit buffer has no payload".into(),
@@ -201,12 +190,22 @@ impl Buffer {
         let slice = data.get_mut(..length).ok_or(Error::InvalidArgument(
             "stream payload exceeds buffer capacity".into(),
         ))?;
-        fill(slice)?;
-        Ok(self.seal(length))
-    }
-    fn seal(mut self, length: usize) -> Bytes {
+        init(slice)?;
         self.length = length;
-        Bytes::from_owner(self)
+        Ok(Bytes::from_owner(self))
+    }
+    pub fn copy(self, input: &[u8]) -> Result<Bytes> {
+        self.init_payload(input.len(), |slice| {
+            slice.copy_from_slice(input);
+            Ok(())
+        })
+    }
+    pub fn fill(
+        self,
+        length: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<Bytes> {
+        self.init_payload(length, fill)
     }
 }
 impl AsRef<[u8]> for Buffer {
@@ -237,5 +236,36 @@ impl Drop for Buffer {
         } else {
             drop(data);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn payload_init_contract() {
+    let c = EffectivePoolConfig {
+        buffer_bytes: 4,
+        buffer_count: 1,
+    };
+    let (pay, cred) = (Pool::new(c, None).unwrap(), Pool::credits(c, None).unwrap());
+    let boom = || Error::InvalidArgument("fail".into());
+    for (is_cred, len, fail, err, want_calls) in [
+        (false, 0, false, None, 1),
+        (false, 4, false, None, 1),
+        (false, 5, false, Some("exceeds buffer capacity"), 0),
+        (true, 5, false, Some("credit buffer has no payload"), 0),
+        (false, 2, true, Some("fail"), 1),
+    ] {
+        let (p, w, mut calls) = (if is_cred { &cred } else { &pay }, vec![7u8; len], 0);
+        let f = || p.free_shards.iter().map(|s| s.lock().len()).sum::<usize>();
+        let check = |r: Result<Bytes>| match err {
+            Some(m) => assert!(r.unwrap_err().to_string().contains(m) && f() == 1),
+            None => assert!(r.is_ok_and(|b| b == w && (drop(b.clone()), f()).1 == 0) && f() == 1),
+        };
+        (!fail).then(|| check(p.acquire().unwrap().copy(&w)));
+        check(p.acquire().unwrap().fill(len, &mut |s| {
+            calls += 1;
+            (!fail).then(|| s.copy_from_slice(&w)).ok_or_else(boom)
+        }));
+        assert_eq!(calls, want_calls);
     }
 }
