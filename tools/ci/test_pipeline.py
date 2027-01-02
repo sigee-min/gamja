@@ -1999,6 +1999,26 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(sorted(content), sorted(artifacts.archive_content_keys(units)))
             self.assertLessEqual(abs(sum(content.values()) - size), len(content))
 
+    def test_partition_archive_threads_and_failures(self) -> None:
+        import tarfile
+        plan = {"scope": {"metrics_hotpath": False}, "phase_seconds": {"archive": 30}, "active_jobs": [1, 2], "assignments": [["a"], ["b"]]}
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(archive_build.targets, "selected_targets"), mock.patch.object(archive_build.targets, "binary_ids", return_value={"a", "b"}):
+            root, real_popen, specs, tars = pathlib.Path(td).resolve(), subprocess.Popen, [{"includes": []}, {"includes": []}], {}
+            os.makedirs(deps := root / ci_policy.CI_TARGET_DIR / "deps")
+            [(deps / n).write_bytes(n.encode() * 64) and (deps / n).chmod(0o755) for n in ("a", "b")]
+            meta = json.dumps({"rust-binaries": {n: {"binary-name": n, "package-id": n, "binary-path": str(deps / n)} for n in ("a", "b")}, "rust-build-meta": {"non-test-binaries": {}}}).encode()
+            for path, members in ((root / "s.zst", ("a", "b")), (root / "b.zst", ("a",))):
+                with subprocess.Popen(["zstd", "-q", "-o", path], stdin=subprocess.PIPE) as z, tarfile.open(fileobj=z.stdin, mode="w|") as t:
+                    h = tarfile.TarInfo("target/nextest/binaries-metadata.json"); h.size = len(meta); t.addfile(h, io.BytesIO(meta))
+                    [t.add(deps / n, arcname=f"{ci_policy.CI_TARGET_DIR}/deps/{n}") for n in members]
+            for cpus, flag in ((1, "-T1"), (4, "-T2"), (16, "-T4")):
+                cmds, outs = [], [root / f"{cpus}-1", root / f"{cpus}-2"]
+                with mock.patch.object(archive_build, "runner_cpus", return_value=cpus), mock.patch.object(archive_build.subprocess, "Popen", side_effect=lambda c, *a, **k: (cmds.append(c), real_popen(c, *a, **k))[1]): archive_build.partition_archive(root / "s.zst", root, outs, specs, plan, (), ())
+                self.assertEqual([c[3] for c in cmds if "-o" in c], [flag, flag]); tars[cpus] = [subprocess.check_output(["zstd", "-dc", o]) for o in outs]
+            self.assertEqual((tars[1], [(m.name, m.mode & 0o777) for o in tars[4] for m in tarfile.open(fileobj=io.BytesIO(o), mode="r:").getmembers()]), (tars[4], [("target/nextest/binaries-metadata.json", 0o644), (f"{ci_policy.CI_TARGET_DIR}/deps/a", 0o755), ("target/nextest/binaries-metadata.json", 0o644), (f"{ci_policy.CI_TARGET_DIR}/deps/b", 0o755)]))
+            with self.assertRaisesRegex(ValueError, "missing test executables"): archive_build.partition_archive(root / "b.zst", root, [root / "m1", root / "m2"], specs, plan, (), ())
+            with mock.patch.object(archive_build.subprocess, "Popen", side_effect=lambda c, *a, **k: real_popen([sys.executable, "-c", "import sys; sys.stdin.read(); sys.exit(1)"] if "-o" in c else c, *a, **k)), self.assertRaisesRegex(ValueError, "archive compression failed"): archive_build.partition_archive(root / "s.zst", root, [root / "f1", root / "f2"], specs, plan, (), ())
+
     def test_build_archive_rejects_an_unplanned_binary(self) -> None:
         from contextlib import redirect_stderr
         import io
