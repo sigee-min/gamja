@@ -6,7 +6,6 @@
 
 use crate::common;
 
-use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -19,40 +18,19 @@ use gateway_kit::http::{
 };
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Empty, Full};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use pki::{CaAuthority, PeerRole};
-use tokio::net::TcpListener;
 
-use common::{RunningDaemon, free_loopback_addr, issue_cert, send_h1_request};
+use common::{RunningDaemon, Upstream, free_loopback_addr, issue_cert, send_h1_request};
 
 /// Spawn an h2/http1.1 mTLS upstream presenting `cert`/`key` and trusting `client_ca`.
-async fn spawn_upstream(cert: &str, key: &str, client_ca: &str) -> SocketAddr {
+async fn spawn_upstream(cert: &str, key: &str, client_ca: &str) -> Upstream {
     let acceptor =
         pki::tls::server_http_mtls(cert.as_bytes(), key.as_bytes(), client_ca.as_bytes())
             .expect("server_http_mtls");
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    tokio::spawn(async move {
-        loop {
-            let (tcp, _) = streaming::net::accept_resilient(&listener).await;
-            let acceptor = acceptor.clone();
-            tokio::spawn(async move {
-                let Ok(tls) = acceptor.accept(tcp).await else {
-                    return;
-                };
-                let svc = service_fn(|_req: Request<Incoming>| async {
-                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
-                });
-                let _ = AutoHttpBuilder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(tls), svc)
-                    .await;
-            });
-        }
-    });
-    addr
+    Upstream::start(Some(acceptor), |_, _| async {
+        Response::new(Full::new(Bytes::from_static(b"ok")))
+    })
+    .await
 }
 
 async fn edge_status(slot: &ClusterTlsSlot, upstream: SocketAddr) -> StatusCode {
@@ -123,10 +101,13 @@ async fn edge_and_cluster_client_accept_and_reject_the_same_upstreams() {
     let (sc, sk, _) = issue_cert(&ca, PeerRole::GatewayS3, 22, "gw-san", &other, &[]);
     let san_mismatch = spawn_upstream(&sc, &sk, ca.cert_pem()).await;
 
-    assert_eq!(edge_status(&slot, valid).await, StatusCode::OK);
-    assert!(client_ok(&slot, valid).await);
+    assert_eq!(edge_status(&slot, valid.addr).await, StatusCode::OK);
+    assert!(client_ok(&slot, valid.addr).await);
 
-    for (name, upstream) in [("foreign CA", foreign_ca), ("SAN mismatch", san_mismatch)] {
+    for (name, upstream) in [
+        ("foreign CA", foreign_ca.addr),
+        ("SAN mismatch", san_mismatch.addr),
+    ] {
         let edge = edge_status(&slot, upstream).await;
         assert!(
             edge.is_server_error(),

@@ -3,7 +3,6 @@
 
 use crate::common;
 
-use std::convert::Infallible;
 use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;
 
@@ -15,47 +14,19 @@ use gamja_edge::tls::install_rustls_ring_provider;
 use gamja_edge::{build_proxy_server, serve_with_shutdown};
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Empty, Full};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
-use tokio::net::TcpListener;
-use tokio::sync::Notify;
 
-use common::{RunningDaemon, RunningEdge, free_loopback_addr, loopback_upstreams, send_h1_request};
+use common::{
+    RunningDaemon, RunningEdge, Upstream, free_loopback_addr, loopback_upstreams, send_h1_request,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trusted_ingress_client_cidr_and_per_client_rate_limit() {
     install_rustls_ring_provider();
 
-    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let upstream_addr = upstream_listener.local_addr().expect("addr");
-    let upstream_shutdown = Arc::new(Notify::new());
-    let upstream_shutdown_rx = Arc::clone(&upstream_shutdown);
-
-    let upstream_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = upstream_shutdown_rx.notified() => break,
-                (tcp, _) = streaming::net::accept_resilient(&upstream_listener) => {
-                    tokio::spawn(async move {
-                        let io = TokioIo::new(tcp);
-                        let svc = service_fn(|_req: Request<Incoming>| async {
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from_static(b"ok")))
-                                    .expect("resp"),
-                            )
-                        });
-                        let _ = AutoHttpBuilder::new(TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await;
-                    });
-                }
-            }
-        }
-    });
+    let upstream = Upstream::start(None, |_, _| async {
+        Response::new(Full::new(Bytes::from_static(b"ok")))
+    })
+    .await;
 
     let edge_addr = free_loopback_addr();
     let mut cfg = EdgeConfig::for_role(EdgeRole::Control);
@@ -67,7 +38,7 @@ async fn trusted_ingress_client_cidr_and_per_client_rate_limit() {
     cfg.control_allowed_cidrs = vec!["198.51.100.0/24".parse().expect("cidr")];
     cfg.control_rate_limit_rps = 0.01;
     cfg.control_rate_limit_burst = 2.0;
-    cfg.upstreams = loopback_upstreams(upstream_addr);
+    cfg.upstreams = loopback_upstreams(upstream.addr);
 
     let edge = RunningEdge::start(cfg, None, EdgeMetrics::new(true, None)).await;
 
@@ -102,8 +73,6 @@ async fn trusted_ingress_client_cidr_and_per_client_rate_limit() {
     let _ = other_client.into_body().collect().await;
 
     edge.stop();
-    upstream_shutdown.notify_one();
-    let _ = upstream_task.await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -113,33 +82,11 @@ async fn readiness_distinguishes_proxy_listener_from_unrelated_listener() {
     // 1. Start an active unrelated HTTP listener on `occupied_addr` that accepts TCP
     //    connections and responds with its own marker body. A naive TCP connect probe
     //    would falsely see the port as connectable.
-    let unrelated_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let occupied_addr = unrelated_listener.local_addr().expect("addr");
-    let unrelated_shutdown = Arc::new(Notify::new());
-    let unrelated_shutdown_rx = Arc::clone(&unrelated_shutdown);
-    let unrelated_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = unrelated_shutdown_rx.notified() => break,
-                (tcp, _) = streaming::net::accept_resilient(&unrelated_listener) => {
-                    tokio::spawn(async move {
-                        let io = TokioIo::new(tcp);
-                        let svc = service_fn(|_req: Request<Incoming>| async {
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from_static(b"unrelated-listener")))
-                                    .expect("resp"),
-                            )
-                        });
-                        let _ = AutoHttpBuilder::new(TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await;
-                    });
-                }
-            }
-        }
-    });
+    let unrelated = Upstream::start(None, |_, _| async {
+        Response::new(Full::new(Bytes::from_static(b"unrelated-listener")))
+    })
+    .await;
+    let occupied_addr = unrelated.addr;
 
     // Confirm the unrelated listener is actively accepting connections on `occupied_addr`.
     let probe_unrelated = send_h1_request(
@@ -184,38 +131,14 @@ async fn readiness_distinguishes_proxy_listener_from_unrelated_listener() {
         "serve_with_shutdown must surface bind conflict cleanly"
     );
 
-    unrelated_shutdown.notify_one();
-    let _ = unrelated_task.await;
+    drop(unrelated);
 
     // 3. Once the daemon binds its own serving socket, /readyz becomes 200, another bind on
     //    the same address fails with AddrInUse, and requests are served by THIS proxy.
-    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let upstream_addr = upstream_listener.local_addr().expect("addr");
-    let upstream_shutdown = Arc::new(Notify::new());
-    let upstream_shutdown_rx = Arc::clone(&upstream_shutdown);
-    let upstream_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = upstream_shutdown_rx.notified() => break,
-                (tcp, _) = streaming::net::accept_resilient(&upstream_listener) => {
-                    tokio::spawn(async move {
-                        let io = TokioIo::new(tcp);
-                        let svc = service_fn(|_req: Request<Incoming>| async {
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from_static(b"from-gamja-edge-proxy")))
-                                    .expect("resp"),
-                            )
-                        });
-                        let _ = AutoHttpBuilder::new(TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await;
-                    });
-                }
-            }
-        }
-    });
+    let upstream = Upstream::start(None, |_, _| async {
+        Response::new(Full::new(Bytes::from_static(b"from-gamja-edge-proxy")))
+    })
+    .await;
 
     let edge_addr = free_loopback_addr();
     let probe_addr = free_loopback_addr();
@@ -225,7 +148,7 @@ async fn readiness_distinguishes_proxy_listener_from_unrelated_listener() {
     cfg.downstream_tls = DownstreamTlsMode::Plaintext;
     cfg.upstream_tls = false;
     cfg.drain_timeout_seconds = 0;
-    cfg.upstreams = loopback_upstreams(upstream_addr);
+    cfg.upstreams = loopback_upstreams(upstream.addr);
 
     let daemon = RunningDaemon::start(cfg, None).await;
 
@@ -294,9 +217,6 @@ async fn readiness_distinguishes_proxy_listener_from_unrelated_listener() {
         .await
         .expect("join");
     assert!(res.is_ok(), "daemon must exit cleanly");
-
-    upstream_shutdown.notify_one();
-    let _ = upstream_task.await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -308,48 +228,18 @@ async fn edge_mints_overwrites_sanitizes_and_echoes_request_id_on_proxy_and_erro
     let observed_headers: Arc<Mutex<ObservedHeaders>> = Arc::new(Mutex::new(Vec::new()));
     let observed_for_srv = Arc::clone(&observed_headers);
 
-    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let upstream_addr = upstream_listener.local_addr().expect("addr");
-    let upstream_shutdown = Arc::new(Notify::new());
-    let upstream_shutdown_rx = Arc::clone(&upstream_shutdown);
-    let upstream_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = upstream_shutdown_rx.notified() => break,
-                (tcp, _) = streaming::net::accept_resilient(&upstream_listener) => {
-                    let observed = Arc::clone(&observed_for_srv);
-                    tokio::spawn(async move {
-                        let io = TokioIo::new(tcp);
-                        let svc = service_fn(move |req: Request<Incoming>| {
-                            let observed = Arc::clone(&observed);
-                            async move {
-                                let req_id = req
-                                    .headers()
-                                    .get(headers::REQUEST_ID)
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(str::to_owned);
-                                let client_id = req
-                                    .headers()
-                                    .get(headers::CLIENT_REQUEST_ID)
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(str::to_owned);
-                                observed.lock().push((req_id, client_id));
-                                Ok::<_, Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .body(Full::new(Bytes::from_static(b"ok")))
-                                        .expect("resp"),
-                                )
-                            }
-                        });
-                        let _ = AutoHttpBuilder::new(TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await;
-                    });
-                }
-            }
-        }
-    });
+    let upstream = Upstream::start(None, move |_, req| {
+        let received = |name: &str| {
+            let value = req.headers().get(name)?;
+            value.to_str().ok().map(str::to_owned)
+        };
+        observed_for_srv.lock().push((
+            received(headers::REQUEST_ID),
+            received(headers::CLIENT_REQUEST_ID),
+        ));
+        async { Response::new(Full::new(Bytes::from_static(b"ok"))) }
+    })
+    .await;
 
     let edge_addr = free_loopback_addr();
     let probe_addr = free_loopback_addr();
@@ -359,7 +249,7 @@ async fn edge_mints_overwrites_sanitizes_and_echoes_request_id_on_proxy_and_erro
     cfg.downstream_tls = DownstreamTlsMode::Plaintext;
     cfg.upstream_tls = false;
     cfg.drain_timeout_seconds = 0;
-    cfg.upstreams = loopback_upstreams(upstream_addr);
+    cfg.upstreams = loopback_upstreams(upstream.addr);
 
     let daemon = RunningDaemon::start(cfg, None).await;
 
@@ -437,6 +327,4 @@ async fn edge_mints_overwrites_sanitizes_and_echoes_request_id_on_proxy_and_erro
 
     daemon.shutdown.notify_one();
     let _ = tokio::task::spawn_blocking(move || daemon.stop()).await;
-    upstream_shutdown.notify_one();
-    let _ = upstream_task.await;
 }

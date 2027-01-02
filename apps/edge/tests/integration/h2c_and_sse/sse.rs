@@ -9,15 +9,12 @@ use gamja_edge::router::EdgeRole;
 use gamja_edge::tls::install_rustls_ring_provider;
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Empty, Full, StreamBody};
-use hyper::body::{Frame, Incoming};
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
-use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc};
+use hyper::body::Frame;
+use tokio::sync::mpsc;
 
 use super::common::{
-    RunningEdge, free_loopback_addr, loopback_upstreams, send_h1_request, send_h2c_request,
+    RunningEdge, Upstream, free_loopback_addr, loopback_upstreams, send_h1_request,
+    send_h2c_request,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -40,67 +37,42 @@ async fn downstream_h1_and_h2c_with_sse_flush_before_eof() {
 async fn exercise_console(role: EdgeRole, events: &'static str, api: &'static str) {
     let (chunk_tx, chunk_rx) = mpsc::channel::<Bytes>(4);
     let chunk_rx = Arc::new(tokio::sync::Mutex::new(Some(chunk_rx)));
-    let upstream_listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind sse upstream");
-    let upstream_addr = upstream_listener.local_addr().expect("addr");
-    let upstream_shutdown = Arc::new(Notify::new());
-    let upstream_shutdown_rx = Arc::clone(&upstream_shutdown);
-
-    let upstream_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = upstream_shutdown_rx.notified() => break,
-                (tcp, _) = streaming::net::accept_resilient(&upstream_listener) => {
-                    let chunk_rx = Arc::clone(&chunk_rx);
-                    tokio::spawn(async move {
-                        let io = TokioIo::new(tcp);
-                        let svc = service_fn(move |req: Request<Incoming>| {
-                            let chunk_rx = Arc::clone(&chunk_rx);
-                            async move {
-                                if req.uri().path() == events {
-                                    let mut rx = chunk_rx
-                                        .lock()
-                                        .await
-                                        .take()
-                                        .expect("single SSE test stream");
-                                    let stream = futures_util::stream::poll_fn(move |cx| {
-                                        rx.poll_recv(cx).map(|opt| {
-                                            opt.map(|b| Ok::<_, Infallible>(Frame::data(b)))
-                                        })
-                                    });
-                                    let resp = Response::builder()
-                                        .status(StatusCode::OK)
-                                        .header(header::CONTENT_TYPE, "text/event-stream")
-                                        .header(header::CACHE_CONTROL, "no-cache")
-                                        .body(StreamBody::new(stream).boxed())
-                                        .expect("sse resp");
-                                    Ok::<_, Infallible>(resp)
-                                } else {
-                                    assert_eq!(req.uri().path(), api);
-                                    if req.uri().query() == Some("slow") {
-                                        tokio::time::sleep(Duration::from_secs(4)).await;
-                                    }
-                                    let resp = Response::builder()
-                                        .status(StatusCode::OK)
-                                        .body(
-                                            Full::new(Bytes::from_static(b"ok"))
-                                                .map_err(|never| match never {})
-                                                .boxed(),
-                                        )
-                                        .expect("ok resp");
-                                    Ok::<_, Infallible>(resp)
-                                }
-                            }
-                        });
-                        let _ = AutoHttpBuilder::new(TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await;
-                    });
+    let upstream = Upstream::start(None, move |_, req| {
+        let chunk_rx = Arc::clone(&chunk_rx);
+        async move {
+            if req.uri().path() == events {
+                let mut rx = chunk_rx
+                    .lock()
+                    .await
+                    .take()
+                    .expect("single SSE test stream");
+                let stream = futures_util::stream::poll_fn(move |cx| {
+                    rx.poll_recv(cx)
+                        .map(|opt| opt.map(|b| Ok::<_, Infallible>(Frame::data(b))))
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .body(StreamBody::new(stream).boxed())
+                    .expect("sse resp")
+            } else {
+                assert_eq!(req.uri().path(), api);
+                if req.uri().query() == Some("slow") {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
                 }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(
+                        Full::new(Bytes::from_static(b"ok"))
+                            .map_err(|never| match never {})
+                            .boxed(),
+                    )
+                    .expect("ok resp")
             }
         }
-    });
+    })
+    .await;
 
     let edge_addr = free_loopback_addr();
     let mut cfg = EdgeConfig::for_role(role);
@@ -109,7 +81,7 @@ async fn exercise_console(role: EdgeRole, events: &'static str, api: &'static st
     cfg.metrics_bind = None;
     cfg.downstream_tls = DownstreamTlsMode::Plaintext;
     cfg.upstream_tls = false;
-    cfg.upstreams = loopback_upstreams(upstream_addr);
+    cfg.upstreams = loopback_upstreams(upstream.addr);
     let metrics = EdgeMetrics::new(true, None);
     let edge = RunningEdge::start(cfg, None, metrics).await;
 
@@ -196,6 +168,4 @@ async fn exercise_console(role: EdgeRole, events: &'static str, api: &'static st
     while body.frame().await.is_some() {}
 
     edge.stop();
-    upstream_shutdown.notify_one();
-    let _ = upstream_task.await;
 }
