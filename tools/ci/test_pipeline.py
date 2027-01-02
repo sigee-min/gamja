@@ -1895,8 +1895,6 @@ class ExecutionTests(unittest.TestCase):
         def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None):  # noqa: ANN001
             with lock:
                 calls.append((name, list(cmd)))
-            import tarfile
-            archive = pathlib.Path(cmd[cmd.index("--archive-file") + 1])
             selected = set(re.findall(r"binary_id\(=([^)]+)\)", cmd[cmd.index("-E") + 1]))
             if duplicate:
                 selected.add("unplanned")
@@ -1911,15 +1909,8 @@ class ExecutionTests(unittest.TestCase):
             meta = {"non-test-binaries": {"staged": [
                 {"path": f"{ci_policy.CI_CARGO_PROFILE}/{b}"} for b in graph_binaries
             ]}}
-            payload = json.dumps({"rust-binaries": rust, "rust-build-meta": meta}).encode()
-            with tarfile.open(archive.with_suffix(""), "w") as tar:
-                header = tarfile.TarInfo("target/nextest/binaries-metadata.json")
-                header.size = len(payload)
-                tar.addfile(header, io.BytesIO(payload))
-                for binary in rust.values():
-                    path = pathlib.Path(binary["binary-path"])
-                    tar.add(path, arcname=str(path.relative_to(root)))
-            subprocess.run(["zstd", "-q", archive.with_suffix("")], check=True)
+            payload = json.dumps({"rust-binaries": rust, "rust-build-meta": meta})
+            pathlib.Path(stdout_path).write_text(payload, encoding="utf-8")
             return 0
 
         tmp = tempfile.TemporaryDirectory()
@@ -1939,6 +1930,7 @@ class ExecutionTests(unittest.TestCase):
         args = argparse.Namespace(workspace=str(root),
                                   report_out=str(report_out), plan=json.dumps(plan))
         with mock.patch.object(runner.JobRunner, "phase", fake_phase), \
+                mock.patch.object(archive_build, "_cargo_metadata", return_value=b"{}"), \
                 mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}):
             rc = archive_build.cmd_build_archive(args)
         report = json.loads(report_out.read_text(encoding="utf-8"))
@@ -1961,7 +1953,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(rc, 0, report["failed"])
         self.assertEqual(report["shard_assignments"], plan["assignments"])
         filters = [
-            cmd[cmd.index("-E") + 1] for _, cmd in calls if "--archive-file" in cmd
+            cmd[cmd.index("-E") + 1] for _, cmd in calls if "binaries-only" in cmd
         ]
         self.assertEqual(sum(f"binary_id(={name})" in expr for expr in filters), 1)
         self.assertNotIn(name, timing.load_timings()["units"])
@@ -1973,7 +1965,7 @@ class ExecutionTests(unittest.TestCase):
         names = [c[0] for c in calls]
         self.assertEqual(names, ["build tests"])
         cmd = calls[0][1]
-        self.assertEqual(cmd[:3], ["cargo", "nextest", "archive"])
+        self.assertEqual(cmd[:3], ["cargo", "nextest", "list"])
         self.assertIn("--workspace", cmd)
         self.assertEqual(cmd[cmd.index("-E") + 1], targets.binary_filter(plan["scope"]["targets"]))
         for job in range(1, ci_policy.TEST_JOBS + 1):
@@ -1999,25 +1991,66 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(sorted(content), sorted(artifacts.archive_content_keys(units)))
             self.assertLessEqual(abs(sum(content.values()) - size), len(content))
 
-    def test_partition_archive_threads_and_failures(self) -> None:
+    def test_write_shard_archives_parity_threads_and_failures(self) -> None:
         import tarfile
-        plan = {"scope": {"metrics_hotpath": False}, "phase_seconds": {"archive": 30}, "active_jobs": [1, 2], "assignments": [["a"], ["b"]]}
+        plan = {"scope": {"metrics_hotpath": False, "build_packages": ["a", "b", "workspace-hack"]}, "phase_seconds": {"archive": 30}, "active_jobs": [1, 2], "assignments": [["a"], ["b"]]}
         with tempfile.TemporaryDirectory() as td, mock.patch.object(archive_build.targets, "selected_targets"), mock.patch.object(archive_build.targets, "binary_ids", return_value={"a", "b"}):
-            root, real_popen, specs, tars = pathlib.Path(td).resolve(), subprocess.Popen, [{"includes": []}, {"includes": []}], {}
-            os.makedirs(deps := root / ci_policy.CI_TARGET_DIR / "deps")
-            [(deps / n).write_bytes(n.encode() * 64) and (deps / n).chmod(0o755) for n in ("a", "b")]
-            meta = json.dumps({"rust-binaries": {n: {"binary-name": n, "package-id": n, "binary-path": str(deps / n)} for n in ("a", "b")}, "rust-build-meta": {"non-test-binaries": {}}}).encode()
-            for path, members in ((root / "s.zst", ("a", "b")), (root / "b.zst", ("a",))):
-                with subprocess.Popen(["zstd", "-q", "-o", path], stdin=subprocess.PIPE) as z, tarfile.open(fileobj=z.stdin, mode="w|") as t:
-                    h = tarfile.TarInfo("target/nextest/binaries-metadata.json"); h.size = len(meta); t.addfile(h, io.BytesIO(meta))
-                    [t.add(deps / n, arcname=f"{ci_policy.CI_TARGET_DIR}/deps/{n}") for n in members]
+            root, real_popen, specs = pathlib.Path(td).resolve(), subprocess.Popen, [{"includes": ["ci-bins"]}, {"includes": []}]
+            deps, out_dir, link_dir, libdir = (root / ci_policy.CI_TARGET_DIR / p for p in ("deps", "build/a/out", "build/l/out", "syslib"))
+            [p.mkdir(parents=True) for p in (deps, out_dir, link_dir, libdir)]
+            for n, mtime in (("a", 1700000001), ("b", 1700000002)):
+                (deps / n).write_bytes(n.encode() * 64); (deps / n).chmod(0o755); os.utime(deps / n, (mtime, mtime))
+            (root / ci_policy.CI_TARGET_DIR / "bin-a").write_bytes(b"bin-a"); (root / ci_policy.CI_TARGET_DIR / "bin-a").chmod(0o755)
+            (out_dir / "gen.rs").write_text("const X: u8 = 1;", encoding="utf-8"); os.utime(out_dir / "gen.rs", (1700000003, 1700000003))
+            os.symlink("gen.rs", out_dir / "gen-link.rs"); os.link(out_dir / "gen.rs", link_dir / "gen-hard.rs")
+            (link_dir / "cmake").mkdir(); (link_dir / "cmake" / "skip.cmake").write_text("skip", encoding="utf-8")
+            (libdir / "libstd-1234.so").write_bytes(b"std"); (libdir / "libstd-1234.so").chmod(0o755)
+            data = {
+                "rust-binaries": {
+                    **{n: {"binary-name": n, "package-id": n, "binary-path": str(deps / n)} for n in ("a", "b")},
+                    "workspace-hack": {"binary-name": "workspace_hack", "package-id": "workspace-hack", "binary-path": str(deps / "a")},
+                },
+                "rust-build-meta": {
+                    "build-directory": str(root / "target"),
+                    "non-test-binaries": {"a": [{"path": f"{ci_policy.CI_CARGO_PROFILE}/bin-a"}]},
+                    "build-script-out-dirs": {"a": f"{ci_policy.CI_CARGO_PROFILE}/build/a/out", "filtered": f"{ci_policy.CI_CARGO_PROFILE}/build/skip/out"},
+                    "linked-paths": [f"{ci_policy.CI_CARGO_PROFILE}/build/l/out"],
+                    "platforms": {"host": {"libdir": {"status": "available", "path": str(libdir)}}, "targets": []},
+                },
+            }
             for cpus, flag in ((1, "-T1"), (4, "-T2"), (16, "-T4")):
-                cmds, outs = [], [root / f"{cpus}-1", root / f"{cpus}-2"]
-                with mock.patch.object(archive_build, "runner_cpus", return_value=cpus), mock.patch.object(archive_build.subprocess, "Popen", side_effect=lambda c, *a, **k: (cmds.append(c), real_popen(c, *a, **k))[1]): archive_build.partition_archive(root / "s.zst", root, outs, specs, plan, (), ())
-                self.assertEqual([c[3] for c in cmds if "-o" in c], [flag, flag]); tars[cpus] = [subprocess.check_output(["zstd", "-dc", o]) for o in outs]
-            self.assertEqual((tars[1], [(m.name, m.mode & 0o777) for o in tars[4] for m in tarfile.open(fileobj=io.BytesIO(o), mode="r:").getmembers()]), (tars[4], [("target/nextest/binaries-metadata.json", 0o644), (f"{ci_policy.CI_TARGET_DIR}/deps/a", 0o755), ("target/nextest/binaries-metadata.json", 0o644), (f"{ci_policy.CI_TARGET_DIR}/deps/b", 0o755)]))
-            with self.assertRaisesRegex(ValueError, "missing test executables"): archive_build.partition_archive(root / "b.zst", root, [root / "m1", root / "m2"], specs, plan, (), ())
-            with mock.patch.object(archive_build.subprocess, "Popen", side_effect=lambda c, *a, **k: real_popen([sys.executable, "-c", "import sys; sys.stdin.read(); sys.exit(1)"] if "-o" in c else c, *a, **k)), self.assertRaisesRegex(ValueError, "archive compression failed"): archive_build.partition_archive(root / "s.zst", root, [root / "f1", root / "f2"], specs, plan, (), ())
+                cmds, outs = [], [root / f"{cpus}-1.zst", root / f"{cpus}-2.zst"]
+                with mock.patch.object(archive_build, "runner_cpus", return_value=cpus), mock.patch.object(archive_build.subprocess, "Popen", side_effect=lambda c, *a, **k: (cmds.append(c), real_popen(c, *a, **k))[1]):
+                    archive_build.write_shard_archives(data, b'{"packages":[]}', root, outs, specs, plan, ("bin-a",), ())
+                self.assertEqual([c[3] for c in cmds if "-o" in c], [flag, flag])
+            def snap(path: pathlib.Path) -> dict[str, tuple[int, int, str, int]]:
+                raw = subprocess.check_output(["zstd", "-dc", path])
+                with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as t:
+                    return {m.name: (m.mode & 0o777, m.type, m.linkname, int(m.mtime)) for m in t.getmembers() if not m.isdir()}
+            s1, s2 = snap(root / "4-1.zst"), snap(root / "4-2.zst")
+            shared = {f"target/{ci_policy.CI_CARGO_PROFILE}/build/a/out/gen.rs", f"target/{ci_policy.CI_CARGO_PROFILE}/build/a/out/gen-link.rs", f"target/{ci_policy.CI_CARGO_PROFILE}/build/l/out/gen-hard.rs", "target/nextest/libdirs/host/libstd-1234.so", "target/nextest/binaries-metadata.json", "target/nextest/cargo-metadata.json"}
+            self.assertEqual(set(s1), shared | {f"target/{ci_policy.CI_CARGO_PROFILE}/deps/a", f"target/{ci_policy.CI_CARGO_PROFILE}/bin-a", f"{ci_policy.CI_BINS_DIR}/bin-a"})
+            self.assertEqual(set(s2), shared | {f"target/{ci_policy.CI_CARGO_PROFILE}/deps/b"})
+            self.assertEqual(s1[f"target/{ci_policy.CI_CARGO_PROFILE}/deps/a"], (0o755, tarfile.REGTYPE, "", 1700000001))
+            self.assertEqual(s2[f"target/{ci_policy.CI_CARGO_PROFILE}/deps/b"], (0o755, tarfile.REGTYPE, "", 1700000002))
+            self.assertEqual(s1[f"target/{ci_policy.CI_CARGO_PROFILE}/build/a/out/gen-link.rs"][1:3], (tarfile.SYMTYPE, "gen.rs"))
+            self.assertEqual(s1[f"target/{ci_policy.CI_CARGO_PROFILE}/build/l/out/gen-hard.rs"][1:3], (tarfile.LNKTYPE, f"target/{ci_policy.CI_CARGO_PROFILE}/build/a/out/gen.rs"))
+            self.assertEqual(s1[f"target/{ci_policy.CI_CARGO_PROFILE}/build/a/out/gen.rs"][3], 1700000003)
+            self.assertEqual(s1["target/nextest/cargo-metadata.json"][0], 0o664)
+            self.assertNotIn("build-directory", json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", root / "4-1.zst", "target/nextest/binaries-metadata.json"]))["rust-build-meta"])
+            # Compare unpacked tree of direct shard output against old nextest-style tar repack of the same inputs.
+            ref = root / "ref-1.zst"
+            with subprocess.Popen(["zstd", "-q", "-o", ref], stdin=subprocess.PIPE) as z, tarfile.open(fileobj=z.stdin, mode="w|") as t:
+                for nm, body, mode in (("target/nextest/binaries-metadata.json", b"{}", 0o644), ("target/nextest/cargo-metadata.json", b'{"packages":[]}', 0o664)):
+                    h = tarfile.TarInfo(nm); h.mode = mode; h.size = len(body); t.addfile(h, io.BytesIO(body))
+                t.add(root / ci_policy.CI_BINS_DIR, arcname=ci_policy.CI_BINS_DIR)
+                for p, arc in ((deps / "a", f"target/{ci_policy.CI_CARGO_PROFILE}/deps/a"), (root / ci_policy.CI_TARGET_DIR / "bin-a", f"target/{ci_policy.CI_CARGO_PROFILE}/bin-a"), (out_dir / "gen.rs", f"target/{ci_policy.CI_CARGO_PROFILE}/build/a/out/gen.rs"), (out_dir / "gen-link.rs", f"target/{ci_policy.CI_CARGO_PROFILE}/build/a/out/gen-link.rs"), (link_dir / "gen-hard.rs", f"target/{ci_policy.CI_CARGO_PROFILE}/build/l/out/gen-hard.rs"), (libdir / "libstd-1234.so", "target/nextest/libdirs/host/libstd-1234.so")):
+                    t.add(p, arcname=arc, recursive=False)
+            self.assertEqual(s1, snap(ref))
+            (deps / "b").unlink()
+            with self.assertRaisesRegex(ValueError, "missing test executables"): archive_build.write_shard_archives(data, b"{}", root, [root / "m1", root / "m2"], specs, plan, (), ())
+            (deps / "b").write_bytes(b"b")
+            with mock.patch.object(archive_build.subprocess, "Popen", side_effect=lambda c, *a, **k: real_popen([sys.executable, "-c", "import sys; sys.stdin.read(); sys.exit(1)"] if "-o" in c else c, *a, **k)), self.assertRaisesRegex(ValueError, "archive compression failed"): archive_build.write_shard_archives(data, b"{}", root, [root / "f1", root / "f2"], specs, plan, ("bin-a",), ())
 
     def test_build_archive_rejects_an_unplanned_binary(self) -> None:
         from contextlib import redirect_stderr
