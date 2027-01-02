@@ -100,20 +100,21 @@ struct LocatedRank {
 #[derive(Debug, Default)]
 pub(crate) struct RerankWork {
     approx_heap: BinaryHeap<LocatedRank>,
-    shortlist: Vec<ShortlistEntry>,
+    pub(crate) shortlist: Vec<ShortlistEntry>,
     rerank_targets: Vec<(PostingListId, usize, VectorRecordId)>,
     rerank_vecs: Vec<f32>,
     rerank_heap: BinaryHeap<Rank>,
-    temp_prepared: PreparedQuery,
+    pub(crate) temp_prepared: PreparedQuery,
 }
 
 impl RerankWork {
     pub(crate) fn capacity_bytes(&self) -> usize {
-        self.approx_heap.capacity() * std::mem::size_of::<LocatedRank>()
-            + self.rerank_heap.capacity() * std::mem::size_of::<Rank>()
-            + self.rerank_targets.capacity()
-                * std::mem::size_of::<(PostingListId, usize, VectorRecordId)>()
-            + self.rerank_vecs.capacity() * 4
+        search::heap_bytes(&self.approx_heap)
+            + search::vec_bytes(&self.shortlist)
+            + search::vec_bytes(&self.rerank_targets)
+            + search::vec_bytes(&self.rerank_vecs)
+            + search::heap_bytes(&self.rerank_heap)
+            + self.temp_prepared.capacity_bytes()
     }
 }
 

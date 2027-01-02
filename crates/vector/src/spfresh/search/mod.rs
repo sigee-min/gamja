@@ -11,8 +11,8 @@ use super::PostingListId;
 use crate::{Error, Result};
 
 pub use exec::{SpfreshSearchCtx, search_planned, search_spfresh};
-pub(crate) use scratch::bounded_candidate_cap;
 pub use scratch::{SearchHit, SearchParams, SearchScratch};
+pub(crate) use scratch::{bounded_candidate_cap, heap_bytes, vec_bytes};
 
 const SMALL_FILTER_LIMIT: usize = 4;
 
