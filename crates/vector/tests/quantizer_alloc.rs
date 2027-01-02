@@ -497,18 +497,18 @@ fn float_formats_keep_bits_refusals_and_warm_buffers() {
             simd::l2_squared_f32_scalar(sa, sb),
         );
     }
-    for (d, s, want_h) in [
-        (3, FwhtRotator::default_seed(), 0x0000_3076_943f_67eeu64),
-        (8, 42, 0x964b_4cf9_2e33_818f),
-        (9, 99, 0x287a_5634_aad5_4c78),
+    let s0 = FwhtRotator::default_seed();
+    let raw = b"\x3A\xC5\x1E\x72\xB4\x9D\x0F\x5A\x69\x3C\x81\xE2\x47\xBD";
+    for (d, s, sc, of, off, want_h) in [
+        (3, s0, 0.25f32, -1.5f32, 0, 0x0000_2fd0_bf00_0000u64),
+        (8, 42, 0.125, -0.75, 2, 0x4354_ec5e_5f3d_f026),
+        (9, 99, 0.0625, -0.375, 6, 0x7af5_ff6f_d03f_bfdb),
     ] {
         let (q, r) = (RaBitQ4Quantizer::with_seed(d, s), FwhtRotator::new(d, s));
-        let (n, v) = (q.code_bytes(), deterministic_vec(d, s));
-        let (mut code, mut meta, mut out) = (vec![0u8; n], [0u8; 16], vec![9.0; d]);
-        q.encode(&v, &mut code, &mut meta).unwrap();
-        code[0] ^= 0x5A;
-        let (res, a) = count_thread_allocations(|| q.decode(&code, &meta, &mut out));
-        let [sc, of] = [8, 12].map(|i| f32::from_le_bytes(meta[i..i + 4].try_into().unwrap()));
+        let (n, mut meta, mut out) = (q.code_bytes(), [0u8; 16], vec![9.0; d]);
+        let code = &raw[off..off + n];
+        meta[8..16].copy_from_slice(&[sc.to_le_bytes(), of.to_le_bytes()].concat());
+        let (res, a) = count_thread_allocations(|| q.decode(code, &meta, &mut out));
         let nibs = code.iter().flat_map(|&b| [b & 15, b >> 4]);
         let rv: Vec<_> = nibs.map(|x| of + sc * x as f32).collect();
         let (orig, mut want, mut bad, ok) = (bits(&rv), vec![9.0; d], vec![9.0; d], vec![9.0; d]);
