@@ -52,7 +52,7 @@ def partition_archive(source, workspace, archives, specs, plan, staged, spawned)
     """Route one nextest stream into the existing per-job transport artifacts."""
     hotpath = plan["scope"]["metrics_hotpath"]
     selected = [set() for _ in archives]
-    expected = targets.binary_ids(plan["scope"]["targets"])
+    expected = targets.binary_ids(targets.selected_targets(plan["scope"]))
     with ExitStack() as stack:
         reader = stack.enter_context(subprocess.Popen(["zstd", "-dc", source], stdout=subprocess.PIPE))
         writers = []
@@ -206,7 +206,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
         archive.unlink(missing_ok=True)
         if runner.phase(
             "build tests",
-            ["cargo", "nextest", "archive", *graph, "-E", targets.binary_filter(scope["targets"]),
+            ["cargo", "nextest", "archive", *graph, "-E", targets.binary_filter(targets.selected_targets(scope)),
              "--archive-file", str(archive), "--zstd-level=-5"],
             env=env, cwd=str(workspace),
         ):

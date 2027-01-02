@@ -18,7 +18,10 @@ import re
 import tarfile
 import tempfile
 
-from targets import CONSOLE_PACKAGE, METRICS_PACKAGE, SANDBOX, UI_PACKAGES, fast_targets, inventory
+from targets import (
+    CONSOLE_PACKAGE, METRICS_PACKAGE, SANDBOX, UI_PACKAGES,
+    durable_targets, fast_targets, inventory, selected_targets,
+)
 from components import MANIFEST, REQUIRED_BINARIES
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -375,24 +378,27 @@ def select(paths, graphs, *, local=False, changed_only=False):
             unknown.add(path)
 
     direct = set(reasons)
+    reach = reasons.copy()
     if not changed_only:
         queue = deque(sorted(direct))
         while queue:
             current = queue.popleft()
             for dependent in sorted(reverse.get(current, ())):
-                if dependent not in reasons:
-                    reasons[dependent] = f"depends on {current}"
-                    if local:
-                        queue.append(dependent)
+                if dependent not in reach:
+                    reach[dependent] = f"depends on {current}"
+                    queue.append(dependent)
+                    # CI fast consumers stop after one edge. Durability follows every edge.
+                    if local or current in direct:
+                        reasons[dependent] = reach[dependent]
     # Treat these as test roots only after production reverse expansion.
     for name in shared:
         direct.add(name)
         reasons.setdefault(name, "test support")
-    return direct, reasons, tests, runtime, unknown, shared
+    return direct, reasons, tests, runtime, unknown, shared, reach | reasons
 
 
 def compute_affected(changed_files, metadata, *, changed_only):
-    direct, reasons, _, tests, _, _ = select(changed_files, [metadata], local=True, changed_only=changed_only)
+    direct, reasons, _, tests, *_ = select(changed_files, [metadata], local=True, changed_only=changed_only)
     names = workspace_names(metadata)
     full = not changed_only and any(map(is_workspace_trigger, changed_files))
     selected = names if full else (set(reasons) | tests) & names
@@ -412,7 +418,7 @@ def dag_required(paths, full):
 def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallback=""):
     paths = sorted(set(changed_files))
     graphs = [metadata] if base_metadata is None else [base_metadata, metadata]
-    direct, reasons, tests, runtime, unknown, shared = select(paths, graphs)
+    direct, reasons, tests, runtime, unknown, shared, reach = select(paths, graphs)
     names = workspace_names(metadata)
     if base_metadata is not None and tests:
         # --no-renames reports both names. A removed integration entry point
@@ -456,7 +462,11 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
     else:
         targets = fast_targets([p for p in members if p["name"] in testable], direct, consumers,
                                tests, runtime, broad, sandbox, ui)
-    packages = set(targets)
+    durable = names if broad else names & (reach.keys() | tests.keys() | runtime)
+    durability = durable_targets(durable if full else durable - (UI_PACKAGES - ui), full)
+    if any(set(durability.get(p["name"], ())) - inventory(p).keys() for p in members):
+        raise ValueError("stale durability target")
+    packages = set(selected_targets({"targets": targets, "durability": durability}))
     deploy = units & {"helm", "docker"}
     if full or "deploy" in units:
         deploy.update(("helm", "docker"))
@@ -484,7 +494,7 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
     }
     signals["lint"] = bool(dag or clippy or console or any(v for k, v in signals.items() if k.endswith("_tests")))
     selected = packages | fixed
-    explanations = {p: ("full workspace" if full else fallback or reasons.get(
+    explanations = {p: ("full workspace" if full else fallback or reach.get(
         p, "test input" if p in tests else "declared input")) for p in sorted(selected)}
     explanations.update({key: "declared input or invariant" for key, enabled in signals.items() if enabled})
     explanations.update(dict.fromkeys(build - packages, "build prerequisite"))
@@ -494,7 +504,7 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         "revision": os.getenv("GITHUB_SHA", ""),
         "changed_paths": paths,
         "fallback": fallback or ("full run" if full else ""),
-        "empty_reason": "no fast test targets" if not selected else "",
+        "empty_reason": "no test targets" if not selected else "",
         "reasons": explanations,
         "excluded_checks": sorted(name for name, active in signals.items() if not active),
         "excluded": sorted((testable | FIXED_CONSUMERS) - selected),
@@ -509,6 +519,7 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         "runtime_tests": sorted(runtime),
         "sandbox_inputs": sorted(sandbox),
         "targets": targets,
+        "durability": durability,
         "packages": sorted(packages),
         "test_packages": sorted(packages),
         "clippy_packages": sorted(clippy),

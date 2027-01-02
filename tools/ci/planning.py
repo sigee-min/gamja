@@ -11,6 +11,7 @@ from ci_policy import (
     DEPLOY_UNIT,
     PHASE_SECONDS,
     METRICS_UNIT,
+    PROFILES,
 )
 import affected
 import compiler
@@ -36,7 +37,7 @@ def expected(scope, plan):
                     "checks": scope["lint"], "web": scope["web"]},
         "tier": "standard" if scope["full"] else "fast",
         "phase_seconds": PHASE_SECONDS.copy(),
-        "budgets": budgets if scope["full"] else {"fast": budgets["fast"]},
+        "budgets": budgets if scope["full"] else {p: budgets[p] for p in PROFILES},
         "cache_inputs": {"profile": CI_CARGO_PROFILE, "mold": MOLD_SHA256, "compiler": compiler.SHA256,
                          "rustflags": os.getenv("RUSTFLAGS", ""), "incremental": os.getenv("CARGO_INCREMENTAL", "")},
         "version": 3,
@@ -139,8 +140,10 @@ def _validate_scope(scope):
     packages = set(scope["test_packages"])
     if set(scope["build_only"]) != set(scope["build_packages"]) - packages:
         raise SystemExit("Invalid prerequisites")
-    if not isinstance(scope["targets"], dict) or set(scope["targets"]) != packages:
+    if not isinstance(scope["targets"], dict) or targets.selected_targets(scope).keys() != packages:
         raise SystemExit("Invalid target inventory")
+    if scope["durability"] != targets.durable_targets(packages, scope["full"]):
+        raise SystemExit("Invalid durability selection")
     if not scope["full"]:
         if (scope["smoke"] or scope["metrics_hotpath"] or scope["metrics_binaries"]
                 or scope["deploy_binaries"] or set(scope["fixed_units"]) - {DEPLOY_UNIT}

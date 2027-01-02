@@ -167,7 +167,11 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
     cpu_start, wall_start = read_proc_stat(), time.monotonic()
     failed: list[str] = []
 
-    profiles = PROFILES if scope["full"] else ("fast",)
+    def owned(profile, pkgs):
+        """The planned targets of `pkgs` under `profile`."""
+        chosen = scope["targets" if profile == "fast" else "durability"]
+        return {p: chosen[p] for p in pkgs if p in chosen}
+
     invocations = [("packages", packages, None)] if packages else []
     invocations.extend((unit, [unit_package(unit)], unit_partition(unit)) for unit in shards)
     if scope["build_packages"] and runner.phase(
@@ -178,7 +182,7 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
     def expression(profile, pkgs):
         if scope["full"]:
             return profile_expr(profile, pkgs)
-        expr = f"default() & ({targets.binary_filter({p: scope['targets'][p] for p in pkgs})})"
+        expr = f"default() & ({targets.binary_filter(owned(profile, pkgs))})"
         if "gateway-e2e" in pkgs:
             expr += " - test(/^cold_boot_blackout::/)"
         return expr
@@ -219,15 +223,17 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
         proofs: dict[str, dict[str, Any]] = {}
         for name, pkgs, partition in invocations:
             tag = _unit_tag(name)
-            selected = []
-            for profile in profiles:
+            selected = {}
+            for profile in PROFILES:
+                if not scope["full"] and not owned(profile, pkgs):
+                    continue
                 expr = expression(profile, pkgs)
                 out = temp / f"nextest-list-{profile}-{tag}.json"
                 if nextest_list(f"list {profile} {name}", profile, expr, out, *partition_args(partition)):
                     return 1
                 own = listed[profile, name] = listed_test_ids(out)
                 if partition is None:
-                    selected.append(own)
+                    selected[profile] = own
                     continue
                 # Exactly-once proof on the archived list: every `count:k/N` of this package.
                 full_out = temp / f"proof-{profile}-{tag}-all.json"
@@ -245,32 +251,36 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
                         return 1
                     parts.append(listed_test_ids(k_out))
                 full = listed_test_ids(full_out)
-                selected.append(full)
+                selected[profile] = full
                 errs = partition_errors(full, parts)
                 proofs[f"{profile} {name}"] = {"tests": len(full), "per_partition": [len(x) for x in parts], "errors": errs}
                 if errs:
                     for e in errs:
                         print(f"[{name}] PARTITION PROOF FAILED ({profile}): {e}", file=sys.stderr)
                     return 1
-            inventory = temp / f"inventory-{tag}.json"
-            if nextest_list(f"inventory {name}", "default" if scope["full"] else "fast", expression("fast", pkgs),
-                            inventory, "--run-ignored", "all"):
-                return 1
-            data = json.loads(inventory.read_text())
-            if not scope["full"]:
-                missing = [binary for pkg in pkgs for key in scope["targets"][pkg]
-                           for binary in targets.binary_ids({pkg: [key]})
-                           if (suite := data["rust-suites"].get(binary, {})).get("status") != "listed"
-                           or key.startswith("test:") and not suite.get("testcases")]
-                if missing:
-                    raise ValueError(f"missing PR discovery evidence: {', '.join(missing)}")
-            tiers.validate_inventory(data, selected)
+            # A full run owns every case of its packages. A PR proves each profile on its own targets.
+            proofs_of = ([("default", "fast", list(selected.values()))] if scope["full"]
+                         else [(profile, profile, [ids]) for profile, ids in selected.items()])
+            for discovery, profile, groups in proofs_of:
+                inventory = temp / f"inventory-{discovery}-{tag}.json"
+                if nextest_list(f"inventory {discovery} {name}", discovery, expression(profile, pkgs),
+                                inventory, "--run-ignored", "all"):
+                    return 1
+                data = json.loads(inventory.read_text())
+                if not scope["full"]:
+                    missing = [binary for pkg, keys in owned(profile, pkgs).items() for key in keys
+                               for binary in targets.binary_ids({pkg: [key]})
+                               if (suite := data["rust-suites"].get(binary, {})).get("status") != "listed"
+                               or key.startswith("test:") and not suite.get("testcases")]
+                    if missing:
+                        raise ValueError(f"missing PR discovery evidence: {', '.join(missing)}")
+                tiers.validate_inventory(data, groups)
         report["listed_tests"] = {f"{profile} {name}": len(ids) for (profile, name), ids in listed.items()}
         report["partition_proofs"] = proofs
         rc_all = 0
         for name, pkgs, partition in invocations:
-            for profile in profiles:
-                if not listed[profile, name]:
+            for profile in PROFILES:
+                if not listed.get((profile, name)):
                     continue
                 with test_tempdir(profile, temp, args.job) as tmpdir:
                     print(f"{profile} TMPDIR={tmpdir}", flush=True)
@@ -343,7 +353,7 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
 
     work_cpu, work_iowait = cpu_delta(cpu_start, read_proc_stat())
     tests_by_package: dict[str, dict[str, float]] = {}
-    for profile in profiles:
+    for profile in PROFILES:
         sums: dict[str, float] = {}
         for path in sorted(temp.glob(f"junit-{profile}-*.xml")):
             for pkg, (secs, _) in parse_junit_stats(path).items():
