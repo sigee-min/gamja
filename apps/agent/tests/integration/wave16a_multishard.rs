@@ -151,14 +151,17 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
             b"corrupt-no-terminator",
         ]
         .concat();
-        let stop = AtomicBool::new(false);
+        let (stop, checkpoints) = (AtomicBool::new(false), parking_lot::RwLock::new(()));
         std::thread::scope(|scope| -> Result<()> {
             for shard in &shards {
-                let (runtime, stop) = (shard.runtime(), &stop);
+                let (runtime, stop, checkpoints) = (shard.runtime(), &stop, &checkpoints);
                 scope.spawn(move || {
                     while !stop.load(Ordering::SeqCst) {
                         runtime.dispatch_batch(Duration::from_millis(5)).unwrap();
-                        let _ = runtime.background_checkpoint(runtime.checkpoint_batch_limit());
+                        // Held back while memory is measured, without a wait: a pass needs dispatch.
+                        if let Some(_turn) = checkpoints.try_read() {
+                            let _ = runtime.background_checkpoint(runtime.checkpoint_batch_limit());
+                        }
                     }
                 });
             }
@@ -192,25 +195,23 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                 // had nothing left, and the worst held bytes, retained segments
                 // and horizon age seen between passes.
                 type Run = (usize, Duration, (Duration, Duration), [usize; 3], [u64; 3]);
+                let put = |name: String| -> Result<Duration> {
+                    let (write, objects) = (Instant::now(), shards[1].runtime().user_objects());
+                    let any = ObjectCondition::Any;
+                    objects.put_object_bytes(DatasetId(200), &name, b"x", any, &[])?;
+                    Ok(write.elapsed())
+                };
                 let collect = |until: &[usize]| -> Result<Run> {
                     let started = Instant::now();
                     let (mut ticks, mut slowest) = (0, Duration::ZERO);
                     let (mut writing, mut cleared, mut worst) = (Duration::ZERO, [0; 3], [0; 3]);
-                    let objects = shards[1].runtime().user_objects();
                     loop {
-                        // Foreground work beside the pass.
-                        let write = Instant::now();
-                        let name = format!("live-{ticks}");
-                        objects.put_object_bytes(
-                            DatasetId(200),
-                            &name,
-                            b"x",
-                            ObjectCondition::Any,
-                            &[],
-                        )?;
-                        slowest = slowest.max(write.elapsed());
-                        writing += write.elapsed();
-                        let _ = housekeeping.try_run_gc_once(request);
+                        // Foreground work beside the pass. A name used again would leave garbage.
+                        let write = put(format!("live-{until:?}-{ticks}"))?;
+                        slowest = slowest.max(write);
+                        writing += write;
+                        let pass = housekeeping.try_run_gc_once(request).map(|_| ());
+                        assert!(pass.is_ok() || until != [0], "{pass:?}");
                         ticks += 1;
                         let seen = housekeeping.online_gc_snapshot();
                         if let Some(report) = &seen.last_report {
@@ -220,38 +221,30 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                             worst[1] = worst[1].max(report.retained_segments);
                         }
                         worst[2] = worst[2].max(seen.oldest_pinned_snapshot_age_secs);
-                        let mut left = 0;
+                        let mut left = [0; 3];
                         for &shard in until {
-                            let remaining = manifests(shard)?;
-                            if remaining == 0 && cleared[shard] == 0 {
+                            left[shard] = manifests(shard)?;
+                            if left[shard] == 0 && cleared[shard] == 0 {
                                 cleared[shard] = ticks;
                             }
-                            left += remaining;
                         }
-                        if left == 0 {
+                        if left == [0; 3] {
                             let write = (writing / ticks as u32, slowest);
                             return Ok((ticks, started.elapsed(), write, cleared, worst));
                         }
                         assert!(
                             started.elapsed() < Duration::from_secs(60),
-                            "{:?}",
-                            housekeeping.online_gc_snapshot().last_report
+                            "left={left:?} cleared={cleared:?} {pass:?} {:?}",
+                            seen.last_report
                         );
                     }
                 };
                 // The same write with no collection beside it.
                 let (mut idle, mut idling) = (Duration::ZERO, Duration::ZERO);
                 for n in 0..16 {
-                    let write = Instant::now();
-                    shards[1].runtime().user_objects().put_object_bytes(
-                        DatasetId(200),
-                        &format!("idle-{n}"),
-                        b"x",
-                        ObjectCondition::Any,
-                        &[],
-                    )?;
-                    idle = idle.max(write.elapsed());
-                    idling += write.elapsed();
+                    let write = put(format!("idle-{n}"))?;
+                    idle = idle.max(write);
+                    idling += write;
                 }
                 let idle = (idling / 16, idle);
                 let healthy = collect(&[1, 2])?;
@@ -270,6 +263,7 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                 // charged beyond its idle level between the steps of a pass; the
                 // tables themselves are in an unlinked scratch file, which the
                 // budget does not see.
+                let _quiet = checkpoints.write();
                 for (n, shard) in shards.iter().enumerate() {
                     let marks = |pages: u64| -> Result<bool> {
                         let config = OnlineGcConfig {
@@ -312,7 +306,13 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                     };
                     let runtime = shard.runtime().clone();
                     let pass = OnlineGcEngine::for_runtime(runtime, parked)?;
-                    let (idle, mut peak) = (held(), 0);
+                    // What a pass deletes is charged until its checkpoint and flush.
+                    let level = || -> Result<usize> {
+                        shard.runtime().settle_all_pending_objects()?;
+                        shard.raw_store().flush_delta_overlay()?;
+                        Ok(held())
+                    };
+                    let (idle, mut peak) = (level()?, 0);
                     let started = std::time::Instant::now();
                     let report = loop {
                         let report = pass.run_once(OnlineGcRequest {
@@ -333,7 +333,7 @@ fn collection_converges_beside_a_shard_that_keeps_failing() -> Result<()> {
                     );
                     assert!(peak >= 2 * 4096, "shard={n} {peak}");
                     drop(pass);
-                    assert_eq!(held(), idle, "shard={n}");
+                    assert_eq!(level()?, idle, "shard={n}");
                     eprintln!(
                         "budget_ms={mark_timeout_ms} shard={n} mark_page_limit={enough} \
                          mark_held_peak_bytes={peak} mark_scratch_peak_bytes={scratch}"

@@ -250,29 +250,31 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
             assert!(won.term > AuthorityTerm(epoch.min_term) && won.durable_order >= 2);
         }
     });
-    let leaders = || {
-        ns.iter()
-            .filter(|(n, _)| status(n).role == ReplicaRole::Primary)
+    // The observation that ends the wait names the primary: asked again, it may differ.
+    let sole = |members: &[&AgentNode]| {
+        let mut seen = vec![];
+        type Seen = (Result<(ReplicaRole, AuthorityTerm, bool)>, bool);
+        let led = |s: &Seen| matches!(s, (Ok((ReplicaRole::Primary, ..)), true));
+        let settled = wait_for(20, || {
+            let state = |n: &&AgentNode| {
+                let report = n.replication_cluster().unwrap().status();
+                (report.map(|r| (r.role, r.term, r.fenced)), ready(n))
+            };
+            seen = members.iter().map(state).collect();
+            seen.iter().filter(|s| led(s)).count() == 1 && seen.iter().all(|s| s.1)
+        });
+        assert!(settled, "no single primary with ready followers: {seen:?}");
+        seen.iter().position(led).unwrap()
     };
-    assert!(wait_for(20, || leaders().count() == 1));
-    let ncli = test_pki().block(leaders().next().unwrap().0.rpc_addr())?;
+    let members = [&ns[0].0, &ns[1].0];
+    let at = sole(&members);
+    let (lead, idle) = (members[at], members[1 - at]);
+    let ncli = test_pki().block(lead.rpc_addr())?;
     let mut got = vec![0u8; SECTOR_BYTES];
     ncli.read(acc1, 0, &mut got)?;
     assert_eq!(got, vec![0xA5; SECTOR_BYTES]);
     ncli.write(acc1, (2 * SECTOR_BYTES) as u64, &vec![0x7E; SECTOR_BYTES])?;
     ncli.flush(acc1)?;
-    let members = [&ns[0].0, &ns[1].0];
-    let primary = |n: &&AgentNode| {
-        let report = n.replication_cluster().unwrap().status();
-        report.is_ok_and(|r| r.role == ReplicaRole::Primary)
-    };
-    assert!(wait_for(20, || members
-        .iter()
-        .filter(|n| primary(n))
-        .count()
-        == 1));
-    let lead = *members.iter().find(|n| primary(n)).unwrap();
-    let idle = *members.iter().find(|n| !primary(n)).unwrap();
     let cordoned = |node: &AgentNode, revision: u64, state: &str| -> Result<ClusterMapEpoch> {
         let agent = serde_json::json!({"replica_id": node.replica_id(), "pool_id": "p",
             "node_id": "n", "rack": "r", "rpc_addr": "127.0.0.1:1", "role": "follower",
@@ -290,13 +292,13 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
         assert!(stood.promote_from_cluster_epoch(&gone).is_err());
     }
     // A cordoned leader keeps leading. Standing follows the view without an epoch.
+    // The cordon is lifted again, or this member could not stand in the last election.
     let leader = lead.replication_cluster().unwrap();
-    assert!(
-        leader
-            .promote_from_cluster_epoch(&cordoned(lead, 1, "cordoned")?)?
-            .is_some()
-    );
-    assert!(leader.ready());
+    for (revision, state) in [(1, "cordoned"), (2, "active")] {
+        let view = cordoned(lead, revision, state)?;
+        assert!(leader.promote_from_cluster_epoch(&view)?.is_some());
+        assert!(leader.ready());
+    }
     let view = transport::SharedClusterMap::default();
     idle.replication_cluster()
         .unwrap()
@@ -321,17 +323,15 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
     // A fenced lane ends the leadership of its member, and the healthy ones elect.
     let old1 = AgentNode::start(restart)?;
     let members = [&old1, &ns[0].0, &ns[1].0];
-    assert!(wait_for(20, || members.iter().all(|n| ready(n))));
-    let faulty = *members.iter().find(|n| primary(n)).unwrap();
-    for shard in faulty.microstore_router().shards().iter() {
-        let store = shard.runtime().pool().raw_store();
-        store.inject_overlay_wal_sync_failure_after_write()?;
-    }
-    let cli = test_pki().block(faulty.rpc_addr())?;
-    let _ = cli.write(acc1, 0, &p);
-    assert!(wait_for(20, || members.iter().any(|n| primary(n)
-        && ready(n)
-        && n.replica_id() != faulty.replica_id())));
+    let at = sole(&members);
+    let faulty = members[at];
+    test_pki().block(faulty.rpc_addr())?.write(acc1, 0, &p)?;
+    // The commit meets the fault at once; a block write leaves it to a later job.
+    let store = faulty.microstore_router().shards()[0].raw_store();
+    store.inject_overlay_wal_sync_failure_after_write()?;
+    let put = volume::KvOp::Put(b"fault", b"x");
+    assert!(store.commit_kv_ops(&[put], Duration::from_secs(5)).is_err());
+    sole(&[members[(at + 1) % 3], members[(at + 2) % 3]]);
     let report = faulty.agent_admin().status()?;
     assert!(report.role == ReplicaRole::Follower && report.replication.unwrap().fenced);
     for n in [old1].into_iter().chain(ns.into_iter().map(|n| n.0)) {
