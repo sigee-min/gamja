@@ -91,12 +91,9 @@ impl Parser<'_> {
                 break;
             }
         }
-        self.set_values = Some(values.clone());
-        Ok(Statement::Set {
-            name,
-            value: values.join(", "),
-            local,
-        })
+        let value = values.join(", ");
+        self.set_values = Some(values);
+        Ok(Statement::Set { name, value, local })
     }
 
     fn parse_read_mode(&mut self) -> RdbResult<bool> {
