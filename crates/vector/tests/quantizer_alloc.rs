@@ -15,8 +15,9 @@ use std::{
 };
 use vector::{
     AlignedBlock32, Bm25Params, DistanceMetric, DistanceMetricExt, Error, FastScanBlock32,
-    Int8ScalarQuantizer, MultiVectorCompression, MultiVectorIndex, MultiVectorSearchScratch,
-    PreparedQuery, Quantizer, QuantizerKind, QueryLut4, WandSearchScratch,
+    FwhtRotator, Int8ScalarQuantizer, MultiVectorCompression, MultiVectorIndex,
+    MultiVectorSearchScratch, PreparedQuery, Quantizer, QuantizerKind, QueryLut4, RaBitQ4Quantizer,
+    WandSearchScratch,
     fastscan::{fastscan32_lut_blocks, fastscan32_lut_blocks_batch, fastscan64_lut_blocks},
     make_quantizer, simd,
     sparse::{PostingList, SparseScoreMode, wand_search_lists_with_df_and_scratch},
@@ -495,6 +496,35 @@ fn float_formats_keep_bits_refusals_and_warm_buffers() {
             simd::l2_squared_f32(sa, sb),
             simd::l2_squared_f32_scalar(sa, sb),
         );
+    }
+    let s0 = FwhtRotator::default_seed();
+    let raw = b"\x3A\xC5\x1E\x72\xB4\x9D\x0F\x5A\x69\x3C\x81\xE2\x47\xBD";
+    for (d, s, sc, of, off, want_h) in [
+        (3, s0, 0.25f32, -1.5f32, 0, 0x0000_2fd0_bf00_0000u64),
+        (8, 42, 0.125, -0.75, 2, 0x4354_ec5e_5f3d_f026),
+        (9, 99, 0.0625, -0.375, 6, 0x7af5_ff6f_d03f_bfdb),
+    ] {
+        let (q, r) = (RaBitQ4Quantizer::with_seed(d, s), FwhtRotator::new(d, s));
+        let (n, mut meta, mut out) = (q.code_bytes(), [0u8; 16], vec![9.0; d]);
+        let code = &raw[off..off + n];
+        meta[8..16].copy_from_slice(&[sc.to_le_bytes(), of.to_le_bytes()].concat());
+        let (res, a) = count_thread_allocations(|| q.decode(code, &meta, &mut out));
+        let nibs = code.iter().flat_map(|&b| [b & 15, b >> 4]);
+        let rv: Vec<_> = nibs.map(|x| of + sc * x as f32).collect();
+        let (orig, mut want, mut bad, ok) = (bits(&rv), vec![9.0; d], vec![9.0; d], vec![9.0; d]);
+        r.inverse_rotate_into(&rv, &mut want).unwrap();
+        let h = Iterator::fold(bits(&out).into_iter(), 0u64, |h, x| {
+            h.rotate_left(7) ^ x as u64
+        });
+        assert!(res.is_ok() && a <= 1 && (bits(&rv), bits(&out), h) == (orig, bits(&want), want_h));
+        for (c, m, l) in [(n - 1, 16, d), (n, 15, d), (n, 16, d - 1)] {
+            let e = text(q.decode(&code[..c], &meta[..m], &mut bad[..l]));
+            assert!(e == "quantizer decode buffer dimension mismatch" && bad == ok);
+        }
+        let (r0, a0) = count_thread_allocations(|| r.inverse_rotate_into(&rv[1..], &mut bad[1..]));
+        assert!(text(r0) == "rotated padded vector length mismatch" && a0 == 0 && bad == ok);
+        let (r1, a1) = count_thread_allocations(|| r.inverse_rotate_into(&rv, &mut bad[1..]));
+        assert!(text(r1) == "output vector dimension mismatch" && a1 == 0 && bad == ok);
     }
 }
 

@@ -239,13 +239,12 @@ impl Quantizer for RaBitQ4Quantizer {
         )?;
         let scale = read_f32_le(meta, 8);
         let offset = read_f32_le(meta, 12);
-        let padded_dim = self.rotator.padded_dim();
-        let mut rotated = vec![0.0f32; padded_dim];
+        let mut rotated = vec![0.0f32; self.rotator.padded_dim()];
         for (pair_idx, &byte) in code.iter().enumerate() {
             rotated[2 * pair_idx] = offset + scale * ((byte & 0x0F) as f32);
             rotated[2 * pair_idx + 1] = offset + scale * ((byte >> 4) as f32);
         }
-        self.rotator.inverse_rotate_into(&rotated, out)
+        self.rotator.inverse_rotate_in_place(&mut rotated, out)
     }
 
     fn prepare_query_into(&self, query: &[f32], out: &mut PreparedQuery) -> Result<()> {
