@@ -182,8 +182,9 @@ impl PostingList {
         mut lookup: impl FnMut(u64) -> Result<u32>,
     ) -> Result<()> {
         if !weight.is_finite() || weight <= 0.0 {
-            let msg = "sparse posting weight must be finite and positive";
-            return Err(Error::InvalidArgument(msg.into()));
+            return Err(Error::InvalidArgument(
+                "sparse posting weight must be finite and positive".into(),
+            ));
         }
         let dl = doc_len.max(1);
         let index = if self.blocks.last().is_none_or(|b| b.max_doc_id < doc_id) {
@@ -195,11 +196,12 @@ impl PostingList {
             self.blocks.partition_point(|b| b.max_doc_id < doc_id)
         };
         let block = &mut self.blocks[index];
-        let pos = match if block.is_empty() || doc_id > block.max_doc_id {
+        let position = if block.is_empty() || doc_id > block.max_doc_id {
             Err(block.len())
         } else {
             block.doc_ids.binary_search(&doc_id)
-        } {
+        };
+        let pos = match position {
             Ok(pos) => {
                 let (tf, len) = block.extrema(0..block.len(), Some(doc_id), &mut lookup)?;
                 block.weights[pos] = weight;
