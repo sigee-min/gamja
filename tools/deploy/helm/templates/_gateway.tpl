@@ -1,12 +1,16 @@
 {{/*
-Shared stateless protocol gateway Deployment and Service templates.
+Shared stateless Deployment and Service templates of the protocol gateways and the two consoles.
 Args: dict with keys:
   root           - chart root context ($)
   component      - component slug, e.g. "gw-s3"
   values         - gateway values map, e.g. .Values.s3
   image          - image values map, e.g. .Values.images.gwS3 (Deployment only)
   ports          - list of (dict "name" <port-name> "port" <int>) excluding metrics
-  certDns        - optional bool (default true): emit GAMJA_CERT_DNS_NAMES (Deployment only)
+  certDns        - optional bool (default true): emit GAMJA_CERT_DNS (Deployment only)
+  command, args  - optional container command and args (default: gamja-gateway with the role of the slug)
+  config         - optional name of the mounted `<config>.toml` (default: component)
+  env            - optional rendered env entries placed before `extraEnv`
+  envFrom        - optional list of Secret names
   recreateSingle - optional bool (default false): Recreate strategy for single-replica Deployment
   customService  - optional bool (default false): honor serviceType, serviceAnnotations, externalTrafficPolicy
 */}}
@@ -18,6 +22,9 @@ Args: dict with keys:
 {{- $ports := .ports -}}
 {{- $certDns := not (and (hasKey . "certDns") (not .certDns)) -}}
 {{- $recreateSingle := and (hasKey . "recreateSingle") .recreateSingle -}}
+{{- $config := default $component .config -}}
+{{- $command := default "/usr/local/bin/gamja-gateway" .command -}}
+{{- $args := default (list "--role" (trimPrefix "gw-" $component) "serve" (printf "/etc/gamja/%s.toml" $config)) .args -}}
 {{- $fullname := include "gamja.fullname" $root }}
 apiVersion: apps/v1
 kind: Deployment
@@ -74,8 +81,8 @@ spec:
         - name: {{ $component }}
           image: {{ include "gamja.imageRef" (list $root $image) | quote }}
           imagePullPolicy: {{ $image.pullPolicy }}
-          command: ["/usr/local/bin/gamja-gateway"]
-          args: ["--role", {{ trimPrefix "gw-" $component | quote }}, "serve", {{ printf "/etc/gamja/%s.toml" $component }}]
+          command: [{{ $command | quote }}]
+          args: {{ toJson $args }}
           securityContext:
             {{- include "gamja.containerSecurity" $root | nindent 12 }}
           ports:
@@ -96,11 +103,21 @@ spec:
             {{- if $certDns }}
             {{- include "gamja.certDnsEnv" (list $root $component) | nindent 12 }}
             {{- end }}
+            {{- with .env }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
             {{- range $root.Values.extraEnv }}
             - name: {{ .name }}
               value: {{ .value | quote }}
             {{- end }}
             {{- include "gamja.authzEnv" $root | nindent 12 }}
+          {{- with .envFrom }}
+          envFrom:
+            {{- range . }}
+            - secretRef:
+                name: {{ . | quote }}
+            {{- end }}
+          {{- end }}
           startupProbe:
             httpGet: {path: /readyz, port: metrics}
             periodSeconds: {{ $root.Values.probes.startup.periodSeconds }}
@@ -138,8 +155,8 @@ spec:
           configMap:
             name: {{ $fullname }}-config
             items:
-              - key: {{ $component }}.toml
-                path: {{ $component }}.toml
+              - key: {{ $config }}.toml
+                path: {{ $config }}.toml
         - name: pki
           emptyDir: {sizeLimit: 16Mi}
         - name: tmp
