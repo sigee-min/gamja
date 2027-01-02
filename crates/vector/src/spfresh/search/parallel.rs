@@ -8,7 +8,7 @@ use std::{mem, ops::Range, sync::Arc};
 use model::exec::global_fanout_pool;
 
 use super::super::{
-    PostingListId, VectorRecordId,
+    PostingListId,
     cascade::{
         BlockScanCtx, CascadeListQuery, CascadeStats, DedupMap, OrderedF32, STAGE1_MIN_LIST_LEN,
         fill_block_masks_from_s1, prepare_rabitq4_query, push_bounded, record_latest_approx,
@@ -16,7 +16,7 @@ use super::super::{
     },
     list::PostingList,
 };
-use super::scratch::{MAX_RERANK_CANDIDATES, SearchScratch};
+use super::scratch::{MAX_RERANK_CANDIDATES, QueryScratch, SearchScratch, map_bytes, vec_bytes};
 use crate::{
     DistanceMetric, PreparedQuery, RaBitQ4Quantizer, Result, fastscan::FASTSCAN_BLOCK_LANES, simd,
 };
@@ -37,8 +37,7 @@ struct ListStage1Meta {
 
 #[derive(Debug, Default)]
 struct WorkerScratch {
-    prepared: PreparedQuery,
-    query_residual: Vec<f32>,
+    query: QueryScratch,
     entries: Vec<ListStage1Meta>,
     block_masks: Vec<u32>,
     list_candidates: Vec<(f32, usize)>,
@@ -57,7 +56,7 @@ fn reset_vec<T>(buf: &mut Vec<T>) {
 impl WorkerScratch {
     fn clear_transient(&mut self) {
         self.entries.clear();
-        self.query_residual.clear();
+        self.query.query_residual.clear();
         reset_vec(&mut self.block_masks);
         reset_vec(&mut self.list_candidates);
         reset_vec(&mut self.s1_candidates);
@@ -98,15 +97,13 @@ impl WorkerScratch {
     }
 
     fn capacity_bytes(&self) -> usize {
-        self.prepared.capacity_bytes()
-            + self.query_residual.capacity() * 4
-            + self.entries.capacity() * mem::size_of::<ListStage1Meta>()
-            + self.block_masks.capacity() * 4
-            + (self.list_candidates.capacity() + self.s1_candidates.capacity())
-                * mem::size_of::<(f32, usize)>()
-            + self.s1_uppers.capacity() * 4
-            + self.dedup_map.capacity()
-                * mem::size_of::<(VectorRecordId, (u64, f32, PostingListId, usize))>()
+        self.query.capacity_bytes()
+            + vec_bytes(&self.entries)
+            + vec_bytes(&self.block_masks)
+            + vec_bytes(&self.list_candidates)
+            + vec_bytes(&self.s1_candidates)
+            + vec_bytes(&self.s1_uppers)
+            + map_bytes(&self.dedup_map)
     }
 }
 
@@ -119,6 +116,15 @@ struct ParallelShared {
     prepared: PreparedQuery,
     cos_table: Vec<f32>,
     lists: Vec<PostingListPair>,
+}
+
+impl ParallelShared {
+    fn capacity_bytes(&self) -> usize {
+        vec_bytes(&self.query)
+            + self.prepared.capacity_bytes()
+            + vec_bytes(&self.cos_table)
+            + vec_bytes(&self.lists)
+    }
 }
 
 /// Reusable per-query parallel scoring state owned by [`SearchScratch`].
@@ -134,11 +140,10 @@ impl ParallelScratch {
             .iter()
             .map(WorkerScratch::capacity_bytes)
             .sum::<usize>()
-            + self.shared.as_deref().map_or(0, |s| {
-                (s.query.capacity() + s.cos_table.capacity()) * 4
-                    + s.prepared.capacity_bytes()
-                    + s.lists.capacity() * mem::size_of::<PostingListPair>()
-            })
+            + self
+                .shared
+                .as_deref()
+                .map_or(0, ParallelShared::capacity_bytes)
     }
 }
 
@@ -216,14 +221,18 @@ fn run_stage1_task(mut task: WorkerTask) -> (WorkerTask, Result<()>) {
     let (s, w) = (&task.shared, &mut task.scratch);
     let (mut mask_start, mut res) = (0usize, Ok(()));
     for ((_, list), entry) in s.lists[task.range.clone()].iter().zip(&mut w.entries) {
-        let prepared =
-            match active_prepared(s, &list.centroid, &mut w.query_residual, &mut w.prepared) {
-                Ok(p) => p,
-                Err(err) => {
-                    res = Err(err);
-                    break;
-                }
-            };
+        let prepared = match active_prepared(
+            s,
+            &list.centroid,
+            &mut w.query.query_residual,
+            &mut w.query.prepared,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                res = Err(err);
+                break;
+            }
+        };
         entry.centroid_dot_q = simd::dot_f32(&s.query, &list.centroid);
         entry.s1_ran = list.len() >= STAGE1_MIN_LIST_LEN && !list.rabitq1_codes.is_empty();
         if entry.s1_ran {
@@ -272,14 +281,18 @@ fn run_stage2_task(mut task: WorkerTask) -> (WorkerTask, Result<()>) {
         if block_masks.iter().all(|&m| m == 0) {
             continue;
         }
-        let prepared =
-            match active_prepared(s, &list.centroid, &mut w.query_residual, &mut w.prepared) {
-                Ok(p) => p,
-                Err(err) => {
-                    res = Err(err);
-                    break;
-                }
-            };
+        let prepared = match active_prepared(
+            s,
+            &list.centroid,
+            &mut w.query.query_residual,
+            &mut w.query.prepared,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                res = Err(err);
+                break;
+            }
+        };
         let query = CascadeListQuery {
             prepared,
             metric: s.metric,
@@ -456,7 +469,7 @@ mod tests {
         SearchParams as P, SpfreshSearchCtx as Ctx, exec::search_spfresh_with_cascade_inner as s,
     };
     use super::*;
-    use crate::{QuantizerKind::RaBitQ4, spfresh::*};
+    use crate::{Quantizer, QuantizerKind::RaBitQ4, spfresh::*};
     use std::array::from_fn;
 
     #[test]
@@ -497,8 +510,36 @@ mod tests {
             };
             assert_eq!(run(&mut par, true), run(&mut SearchScratch::new(), false));
             let cap = par.reserved_bytes();
-            assert!(cap > 0 && (prev == 0 || cap <= prev));
+            assert!(cap > 0 && (prev == 0 || cap == prev));
             prev = cap;
         }
+    }
+
+    #[test]
+    fn omitted_buffers_accounted_and_retained_after_clear() {
+        let (mut s, mut base) = (SearchScratch::new(), 0);
+        macro_rules! check {
+            ($buf:expr, $t:ty) => {{
+                $buf.reserve(8);
+                let d = $buf.capacity() * mem::size_of::<$t>();
+                assert!(d > 0 && s.reserved_bytes() == base + d);
+                $buf.clear();
+                assert_eq!(s.reserved_bytes(), base + d);
+                base += d;
+            }};
+        }
+        check!(s.stage1.cos_table, f32);
+        check!(s.stage1.upper_heap, OrderedF32);
+        check!(s.stage1.candidates, (f32, usize));
+        check!(s.stage1.block_masks, u32);
+        check!(s.rerank.loaded_lists, (PostingListId, Arc<PostingList>));
+        check!(s.rerank.work.shortlist, cascade::ShortlistEntry);
+        RaBitQ4Quantizer::new(16)
+            .prepare_query_into(&[0.5; 16], &mut s.rerank.work.temp_prepared)
+            .unwrap();
+        let d = s.rerank.work.temp_prepared.capacity_bytes();
+        assert!(d > 0 && s.reserved_bytes() == base + d);
+        s.rerank.work.temp_prepared.rabitq1_bits.clear();
+        assert_eq!(s.reserved_bytes(), base + d);
     }
 }
