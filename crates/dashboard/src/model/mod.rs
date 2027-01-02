@@ -131,9 +131,29 @@ pub struct Sample {
     pub accounted_bytes: u64,
 }
 
+const MAX_SNAPSHOT_BYTES: usize = 60 * 1024;
+
 impl Snapshot {
     pub fn validate(&self) -> ::model::Result<()> {
-        use ::model::Error;
+        self.validate_fields()?;
+        self.encode_bounded().map(|_| ())
+    }
+
+    pub(crate) fn validate_sample(sample: &Sample) -> ::model::Result<()> {
+        if [sample.read_iops, sample.write_iops, sample.p99_ms]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.is_finite() || v < 0.0)
+        {
+            return Err(::model::Error::InvalidArgument(
+                "invalid dashboard measurement".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_fields(&self) -> ::model::Result<()> {
+        use model::Error;
         if self.devices.len() > 32
             || self.services.len() > 8
             || self.jobs.len() > 16
@@ -207,17 +227,6 @@ impl Snapshot {
             .into_iter()
             .flatten()
             .any(|v| !v.is_finite() || v < 0.0)
-            || self
-                .history
-                .iter()
-                .chain(&self.history_hour)
-                .chain(&self.history_six_hours)
-                .any(|s| {
-                    [s.read_iops, s.write_iops, s.p99_ms]
-                        .into_iter()
-                        .flatten()
-                        .any(|v| !v.is_finite() || v < 0.0)
-                })
             || self.jobs.iter().any(|j| {
                 j.progress
                     .is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
@@ -227,12 +236,24 @@ impl Snapshot {
                 "invalid dashboard measurement".into(),
             ));
         }
-        let bytes = serde_json::to_vec(self).map_err(Error::backend)?;
-        if bytes.len() > 60 * 1024 {
-            return Err(Error::ResourceExhausted(
+        for sample in self
+            .history
+            .iter()
+            .chain(&self.history_hour)
+            .chain(&self.history_six_hours)
+        {
+            Self::validate_sample(sample)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode_bounded(&self) -> ::model::Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self).map_err(::model::Error::backend)?;
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(::model::Error::ResourceExhausted(
                 "dashboard snapshot exceeds60KiB".into(),
             ));
         }
-        Ok(())
+        Ok(bytes)
     }
 }
