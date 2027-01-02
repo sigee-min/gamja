@@ -110,7 +110,9 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
     let planned: serde_json::Value = serde_json::from_slice(&planned_bytes).unwrap();
     assert_eq!(planned["revision"], 1);
     let (a, b, c) = tokio::join!(ui.snapshot(), ui.snapshot(), ui.snapshot());
-    for bytes in [a?, b?, c?] {
+    let [a, b, c] = [a?, b?, c?];
+    assert!(a == b && b == c);
+    for bytes in [a, b, c] {
         let value: Snapshot = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value.devices.len(), 3);
         assert_eq!(value.source, "preview");

@@ -2,12 +2,9 @@ use crate::{model::Sample, provider::Provider};
 use ::model::{Error, Result};
 use contracts::console::{ConsoleAsset, ConsoleUi};
 use parking_lot::Mutex;
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 #[derive(Clone)]
 pub struct Settings {
@@ -23,7 +20,7 @@ impl Default for Settings {
     }
 }
 struct Cache {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     updated_at: Instant,
 }
 pub struct Dashboard {
@@ -35,7 +32,7 @@ pub struct Dashboard {
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     operation: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     jobs: Arc<Mutex<crate::management::Jobs>>,
-    closing: Arc<std::sync::atomic::AtomicBool>,
+    closing: Arc<AtomicBool>,
 }
 impl Dashboard {
     pub async fn new(provider: Arc<dyn Provider>, settings: Settings) -> Result<Arc<Self>> {
@@ -52,7 +49,7 @@ impl Dashboard {
             provider,
             settings: settings.clone(),
             cache: Mutex::new(Cache {
-                bytes: Vec::new(),
+                bytes: Arc::new(Vec::new()),
                 updated_at: Instant::now(),
             }),
             history: Mutex::new(crate::history::History::new(settings.history_samples)),
@@ -60,7 +57,7 @@ impl Dashboard {
             task: tokio::sync::Mutex::new(None),
             operation: tokio::sync::Mutex::new(None),
             jobs: Arc::new(Mutex::new(crate::management::Jobs::default())),
-            closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
         });
         this.refresh().await?;
         let weak = Arc::downgrade(&this);
@@ -136,9 +133,12 @@ impl Dashboard {
         } else {
             snapshot.encode_bounded()?
         };
-        let mut cache = self.cache.lock();
-        cache.bytes = bytes;
-        cache.updated_at = Instant::now();
+        let next = Arc::new(bytes);
+        drop({
+            let mut cache = self.cache.lock();
+            cache.updated_at = Instant::now();
+            std::mem::replace(&mut cache.bytes, next)
+        });
         Ok(())
     }
 }
@@ -152,7 +152,7 @@ impl ConsoleUi for Dashboard {
                 .operation
                 .try_lock()
                 .map_err(|_| Error::Conflict("management worker is busy".into()))?;
-            if self.closing.load(std::sync::atomic::Ordering::Acquire) {
+            if self.closing.load(Ordering::Acquire) {
                 return Err(Error::ResourceExhausted("console is draining".into()));
             }
             if slot.as_ref().is_some_and(|task| !task.is_finished()) {
@@ -175,7 +175,6 @@ impl ConsoleUi for Dashboard {
         bytes: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
         Box::pin(async move {
-            use std::sync::atomic::Ordering;
             let request: crate::management::Request = serde_json::from_slice(&bytes)
                 .map_err(|_| Error::InvalidArgument("invalid management command".into()))?;
             let mut slot = self.operation.lock().await;
@@ -189,23 +188,20 @@ impl ConsoleUi for Dashboard {
                 task.await
                     .map_err(|_| Error::ResourceExhausted("management worker failed".into()))?;
             }
+            let bytes = Arc::clone(&self.cache.lock().bytes);
+            let snapshot: crate::model::Snapshot =
+                serde_json::from_slice(&bytes).map_err(|_| Error::NotFound)?;
+            if !snapshot
+                .management
+                .iter()
+                .any(|c| c == request.command.name())
             {
-                let cache = self.cache.lock();
-                let snapshot: crate::model::Snapshot =
-                    serde_json::from_slice(&cache.bytes).map_err(|_| Error::NotFound)?;
-                if !snapshot
-                    .management
-                    .iter()
-                    .any(|c| c == request.command.name())
-                {
-                    return Err(Error::NotFound);
-                }
-                if request.command.name() != "analyze" && request.confirmation != snapshot.volume.id
-                {
-                    return Err(Error::InvalidArgument(
-                        "volume confirmation does not match".into(),
-                    ));
-                }
+                return Err(Error::NotFound);
+            }
+            if request.command.name() != "analyze" && request.confirmation != snapshot.volume.id {
+                return Err(Error::InvalidArgument(
+                    "volume confirmation does not match".into(),
+                ));
             }
             let job = self.jobs.lock().start(request.command.name())?;
             let shutdown = matches!(
@@ -251,8 +247,7 @@ impl ConsoleUi for Dashboard {
     }
     fn quiesce(&self, timeout: Duration) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async move {
-            self.closing
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.closing.store(true, Ordering::Release);
             tokio::time::timeout(timeout, async {
                 let mut operation = self.operation.lock().await;
                 if let Some(task) = operation.as_mut() {
@@ -272,13 +267,46 @@ impl ConsoleUi for Dashboard {
     }
     fn snapshot(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
         Box::pin(async move {
-            let cache = self.cache.lock();
-            if cache.updated_at.elapsed() > self.settings.interval * 3 {
+            let (bytes, updated_at) = {
+                let cache = self.cache.lock();
+                (Arc::clone(&cache.bytes), cache.updated_at)
+            };
+            if updated_at.elapsed() > self.settings.interval * 3 {
                 return Err(Error::ResourceExhausted(
                     "dashboard telemetry is stale".into(),
                 ));
             }
-            Ok(cache.bytes.clone())
+            Ok((*bytes).clone())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Seq(std::sync::atomic::AtomicU64);
+    impl Provider for Seq {
+        fn snapshot(&self) -> Result<crate::model::Snapshot> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            (n != 2).then_some(()).ok_or(Error::NotFound)?;
+            let mut s: crate::model::Snapshot =
+                serde_json::from_str(include_str!("../../examples/fixtures/overview.json"))
+                    .map_err(Error::backend)?;
+            s.captured_at_ms = 1_000 + n;
+            Ok(s)
+        }
+    }
+    #[tokio::test]
+    async fn cached_snapshot_semantics() -> Result<()> {
+        let ui = Dashboard::new(Arc::new(Seq(0.into())), Settings::default()).await?;
+        let v0 = ui.snapshot().await?;
+        let (r, x, y, z) = tokio::join!(ui.refresh(), ui.snapshot(), ui.snapshot(), ui.snapshot());
+        let ((), v1) = (r?, ui.snapshot().await?);
+        assert!(v1 != v0 && [x?, y?, z?].into_iter().all(|b| b == v0 || b == v1));
+        assert!(ui.refresh().await.is_err() && ui.snapshot().await? == v1);
+        ui.cache.lock().updated_at -= Duration::from_secs(16);
+        let stale = ui.snapshot().await;
+        assert!(matches!(stale, Err(Error::ResourceExhausted(_))));
+        ui.stop_sampling(Duration::from_secs(5)).await
     }
 }
