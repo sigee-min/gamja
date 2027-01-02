@@ -1,30 +1,31 @@
 //! Resolve administrative selectors and retain in-flight stripe reservations.
-use super::{NodeCapacity, Target};
+use super::Target;
 use model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn stores<'a>(
-    inventory: &BTreeMap<&'a str, &'a Target>,
-    inventory_nodes: &BTreeMap<&str, NodeCapacity>,
+pub(super) fn stores(
+    pools: &[Target],
+    by_pool: &BTreeMap<&str, usize>,
+    by_node: &BTreeMap<&str, usize>,
     nodes: &BTreeSet<String>,
     stores: &BTreeSet<String>,
-) -> Result<BTreeSet<&'a str>> {
+) -> Result<Vec<bool>> {
     if nodes.len() > super::MAX_POOLS
         || stores.len() > super::MAX_POOLS
         || nodes
             .iter()
-            .any(|node| !inventory_nodes.contains_key(node.as_str()))
+            .any(|node| !by_node.contains_key(node.as_str()))
         || stores
             .iter()
-            .any(|store| !inventory.contains_key(store.as_str()))
+            .any(|store| !by_pool.contains_key(store.as_str()))
     {
         return Err(Error::InvalidArgument(
             "placement selector names a node or Store outside the inventory".into(),
         ));
     }
-    Ok(inventory
+    Ok(pools
         .iter()
-        .filter_map(|(&id, pool)| (nodes.contains(&pool.node) || stores.contains(id)).then_some(id))
+        .map(|pool| nodes.contains(&pool.node) || stores.contains(&pool.pool))
         .collect())
 }
 
