@@ -93,21 +93,22 @@ impl DavDirEntry for Entry {
 #[test]
 fn projection_contract_and_snapshot() {
     use futures_util::FutureExt;
+    let mk = |name: &str, kind: &str, mtime: i64, mode: u32| Node {
+        name: name.into(),
+        kind: kind.into(),
+        size: 7,
+        modified_unix_seconds: mtime,
+        mode,
+        uid: 1,
+        gid: 2,
+        version: "v1".into(),
+    };
     for (name, kind, mtime, mode, want, flags, secs) in [
         ("a", "file", 9, 0o644, b"a" as &[u8], 0u8, 9u64),
         ("한", "file", -86_400, 0o755, b"\xed\x95\x9c", 4, 0),
         ("d", "directory", 0, 0o750, b"d", 5, 0),
     ] {
-        let mut n = Node {
-            name: name.into(),
-            kind: kind.into(),
-            size: 7,
-            modified_unix_seconds: mtime,
-            mode,
-            uid: 1,
-            gid: 2,
-            version: "v1".into(),
-        };
+        let mut n = mk(name, kind, mtime, mode);
         let e = Entry::from_node(n.clone(), "b1".into());
         n.version = "v2".into();
         let v2 = Metadata::from_node(&n, "b1".into()).etag();
@@ -118,5 +119,33 @@ fn projection_contract_and_snapshot() {
             assert_eq!((m.len(), f, m.modified().unwrap()), (7, flags, ts));
             assert_eq!(m.etag().as_deref(), Some("b1-v1"));
         }
+    }
+    for (dir, pfx) in [("", ""), ("a/b", "a/b/")] {
+        let mut buf = FileKind::Directory.resource_path(dir);
+        let (plen, mut checks, mut names) = (buf.len(), Vec::new(), Vec::new());
+        for page in [
+            "long.txt/file x/directory 한글/file s/symlink bad\n/file deny/file",
+            "deny-d/directory o/other",
+            "ok/file sub/directory",
+        ] {
+            let v: Vec<_> = page
+                .split(' ')
+                .map(|r| r.split_once('/').map(|(n, k)| mk(n, k, 0, 0o644)).unwrap())
+                .collect();
+            let mut it = v.into_iter();
+            while let Some(n) = super::take_visible(&mut it, &mut buf, plen, |p, a| {
+                checks.push(format!("{p}:{a}"));
+                !p.ends_with("deny") && !p.ends_with("deny-d/")
+            }) {
+                names.push(Entry::from_node(n, "b1".into()).name());
+            }
+            assert_eq!(buf, pfx);
+        }
+        let want: Vec<_> = "long.txt:get x/:list 한글:get deny:get deny-d/:list ok:get sub/:list"
+            .split(' ')
+            .map(|s| format!("{pfx}{s}"))
+            .collect();
+        let vis = [b"long.txt" as &[u8], b"x", "한글".as_bytes(), b"ok", b"sub"];
+        assert_eq!((checks, names), (want, vis.map(<[u8]>::to_vec).to_vec()));
     }
 }

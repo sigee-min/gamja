@@ -50,81 +50,66 @@ fn error(scope: &Scope, e: Error) -> FsError {
 
 struct DirStreamState {
     fs: Files,
-    directory: String,
+    path_buf: String,
+    prefix_len: usize,
     after: Option<String>,
     version: Option<String>,
     pending: std::vec::IntoIter<Node>,
     eof: bool,
 }
 
-impl DirStreamState {
-    fn new(fs: Files, directory: String) -> Self {
-        Self {
-            fs,
-            directory,
-            after: None,
-            version: None,
-            pending: Vec::new().into_iter(),
-            eof: false,
+fn take_visible(
+    pending: &mut std::vec::IntoIter<Node>,
+    buf: &mut String,
+    prefix_len: usize,
+    mut allowed: impl FnMut(&str, &str) -> bool,
+) -> Option<Node> {
+    for node in pending.by_ref() {
+        buf.truncate(prefix_len);
+        let kind = FileKind::of(&node);
+        if matches!(kind, FileKind::Symlink | FileKind::Other)
+            || node.name.chars().any(char::is_control)
+        {
+            continue;
+        }
+        kind.push_resource_path(buf, &node.name);
+        if allowed(buf, kind.read_action()) {
+            return Some(node);
         }
     }
+    buf.truncate(prefix_len);
+    None
+}
 
-    fn take_visible_entry(&mut self) -> Option<Box<dyn DavDirEntry>> {
-        for node in self.pending.by_ref() {
-            let kind = FileKind::of(&node);
-            if matches!(kind, FileKind::Symlink | FileKind::Other)
-                || node.name.chars().any(char::is_control)
-            {
-                continue;
-            }
-            let child = if self.directory.is_empty() {
-                node.name.clone()
-            } else {
-                format!("{}/{}", self.directory, node.name)
-            };
-            if self
-                .fs
-                .0
-                .allowed(&kind.resource_path(&child), kind.read_action())
-            {
-                return Some(Box::new(Entry::from_node(node, self.fs.0.binding_id())));
-            }
+async fn next_dir_entry(
+    mut s: DirStreamState,
+) -> FsResult<Option<(Box<dyn DavDirEntry>, DirStreamState)>> {
+    loop {
+        if let Some(n) = take_visible(&mut s.pending, &mut s.path_buf, s.prefix_len, |p, a| {
+            s.fs.0.allowed(p, a)
+        }) {
+            return Ok(Some((
+                Box::new(Entry::from_node(n, s.fs.0.binding_id())),
+                s,
+            )));
         }
-        None
-    }
-
-    async fn fetch_next_page(&mut self) -> FsResult<bool> {
-        if self.eof {
-            return Ok(false);
+        if s.eof {
+            return Ok(None);
         }
-        let directory = self.directory.clone();
-        let cursor = self.after.clone();
-        let page = self
-            .fs
-            .work(move |files, share| files.list(share, &directory, cursor.as_deref(), 64))
-            .await?;
-
-        let changed = !matches!(self.fs.0.operation, WebdavOperation::Delete)
-            && self.version.as_ref().is_some_and(|v| v != &page.version);
-        if changed {
+        let dir = s.path_buf[..s.prefix_len.saturating_sub(1)].to_owned();
+        let cur = s.after.clone();
+        let page =
+            s.fs.work(move |f, sh| f.list(sh, &dir, cur.as_deref(), 64))
+                .await?;
+        if !matches!(s.fs.0.operation, WebdavOperation::Delete)
+            && s.version.as_ref().is_some_and(|v| v != &page.version)
+        {
             return Err(FsError::GeneralFailure);
         }
-        self.version = Some(page.version);
-        self.eof = page.next_cursor.is_none();
-        self.after = page.next_cursor;
-        self.pending = page.entries.into_iter();
-        Ok(true)
-    }
-
-    async fn next_entry(mut self) -> FsResult<Option<(Box<dyn DavDirEntry>, Self)>> {
-        loop {
-            if let Some(entry) = self.take_visible_entry() {
-                return Ok(Some((entry, self)));
-            }
-            if !self.fetch_next_page().await? {
-                return Ok(None);
-            }
-        }
+        s.version = Some(page.version);
+        s.eof = page.next_cursor.is_none();
+        s.after = page.next_cursor;
+        s.pending = page.entries.into_iter();
     }
 }
 
@@ -267,11 +252,19 @@ impl Files {
         if self.0.operation.is_deferred_destination(&p) || self.0.is_collection_copy_done(&p) {
             return Ok(Box::pin(stream::empty()));
         }
-        self.require(&FileKind::Directory.resource_path(&p), "list")?;
-        let state = DirStreamState::new(self.clone(), p);
+        let path_buf = FileKind::Directory.resource_path(&p);
+        self.require(&path_buf, "list")?;
         Ok(Box::pin(stream::try_unfold(
-            state,
-            DirStreamState::next_entry,
+            DirStreamState {
+                fs: self.clone(),
+                prefix_len: path_buf.len(),
+                path_buf,
+                after: None,
+                version: None,
+                pending: Vec::new().into_iter(),
+                eof: false,
+            },
+            next_dir_entry,
         )))
     }
 
