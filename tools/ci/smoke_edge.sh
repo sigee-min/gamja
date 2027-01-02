@@ -123,7 +123,7 @@ compile_binaries() {
   shift
   probe="$(mktemp -d)"
   echo 'pub fn probe() {}' >"${probe}/probe.rs"
-  export SCCACHE_DIR="${SCCACHE_DIR:-/sccache}" SCCACHE_CACHE_SIZE=1G SCCACHE_IDLE_TIMEOUT=0 SCCACHE_IGNORE_SERVER_IO_ERROR=1
+  export SCCACHE_DIR="${SCCACHE_DIR:-/sccache}" SCCACHE_CACHE_SIZE=4G SCCACHE_IDLE_TIMEOUT=0 SCCACHE_IGNORE_SERVER_IO_ERROR=1
   if sccache rustc --crate-name probe --crate-type rlib --emit=dep-info,link --out-dir "${probe}" "${probe}/probe.rs" \
     && [[ -s "${probe}/libprobe.rlib" ]]; then
     export RUSTC_WRAPPER=sccache
