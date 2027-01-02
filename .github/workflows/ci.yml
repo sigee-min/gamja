@@ -474,7 +474,7 @@ jobs:
           key: ${{ steps.helm-cache.outputs.cache-primary-key }}
 
       - name: Save smoke compile cache
-        if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.smoke-cache.outcome == 'success' && steps.smoke-cache.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && env.CI_CACHE_WRITE == 'true' && steps.units.outputs.smoke != '' && steps.smoke-cache.outcome == 'success' && steps.smoke-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/smoke-sccache

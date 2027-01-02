@@ -372,9 +372,11 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
     )
     pathlib.Path(args.report_out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     write_job_summary(report)
-    if not failed and os.environ.get("GITHUB_OUTPUT"):
+    outputs = [] if failed else [f"shard_{args.job}={digest(plan)}"]
+    # Also beside a failed unit: a green smoke run has filled its compile cache.
+    if any(p["phase"] == "smoke" and p["exit_code"] == 0 for p in runner.phases):
+        outputs.append(f"smoke={args.job}")
+    if outputs and os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            print(f"shard_{args.job}={digest(plan)}", file=output)
-            if any(p["phase"] == "smoke" and p["exit_code"] == 0 for p in runner.phases):
-                print(f"smoke={args.job}", file=output)
+            output.writelines(line + "\n" for line in outputs)
     return 1 if failed else 0
