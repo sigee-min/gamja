@@ -36,6 +36,7 @@ DOCKER_DIR="${ROOT}/tools/deploy/docker"
 TARGET_DIR="${GAMJA_SMOKE_TARGET_DIR:-${ROOT}/target/smoke-bookworm}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/gamja-smoke.XXXXXX")"
 CARGO_HOME_DIR="${GAMJA_SMOKE_CARGO_HOME:-${WORK}/cargo-home}"
+SCCACHE_FOLDER="${RUNNER_TEMP:-${WORK}}/smoke-sccache"
 PROJECT="gamja-smoke"
 HTTPS_PORT="${GAMJA_SMOKE_HTTPS_PORT:-443}"
 ADMIN_HTTPS_PORT="${GAMJA_SMOKE_ADMIN_HTTPS_PORT:-8445}"
@@ -115,8 +116,32 @@ dump_unhealthy_probes() {
 set_env() { sed -i.bak "/^$1=/d" "${WORK}/.env" && echo "$1=$2" >>"${WORK}/.env"; }
 
 
+# Runs inside the toolchain container. The cache may only shorten the compile: it is used after it
+# compiled a probe crate, and a server that fails later leaves each crate to the plain compiler.
+compile_binaries() {
+  local roles="$1" role probe
+  shift
+  probe="$(mktemp -d)"
+  echo 'pub fn probe() {}' >"${probe}/probe.rs"
+  export SCCACHE_DIR="${SCCACHE_DIR:-/sccache}" SCCACHE_CACHE_SIZE=1G SCCACHE_IDLE_TIMEOUT=0 SCCACHE_IGNORE_SERVER_IO_ERROR=1
+  if sccache rustc --crate-name probe --crate-type rlib --emit=dep-info,link --out-dir "${probe}" "${probe}/probe.rs" \
+    && [[ -s "${probe}/libprobe.rlib" ]]; then
+    export RUSTC_WRAPPER=sccache
+  else
+    echo "compiler cache does not start; compiling without it"
+  fi
+  cargo build --locked --profile ci-smoke "$@"
+  for role in ${roles}; do
+    cargo build --locked --profile ci-smoke --package gamja-gateway --no-default-features --features "${role}" --bin gamja-gateway
+    cp "${CARGO_TARGET_DIR}/ci-smoke/gamja-gateway" "${CARGO_TARGET_DIR}/ci-smoke/gamja-gateway-${role}"
+  done
+  if [[ -n "${RUSTC_WRAPPER:-}" ]]; then
+    { sccache --show-stats && du -sm "${SCCACHE_DIR}" && sccache --stop-server >/dev/null; } || true
+  fi
+}
+
 build_images() {
-  local toolchain="gamja-smoke-toolchain:local" pkgs=() entry comp pkg bin image ctx
+  local toolchain="gamja-smoke-toolchain:local" pkgs=() entry comp pkg bin image ctx sccache cache=()
   for entry in "${COMPONENTS[@]}"; do
     IFS=: read -r _ pkg _ <<<"${entry}"
     [[ " ${pkgs[*]-} " == *" ${pkg} "* ]] || pkgs+=(--package "${pkg}")
@@ -138,19 +163,19 @@ build_images() {
     "${HOME%/}/.cargo"|"${HOME%/}/.cargo/"*)
       fail "GAMJA_SMOKE_CARGO_HOME must not resolve inside ${HOME}/.cargo (would race with host cargo)" ;;
   esac
+  # CI restores and saves this folder. Without the pinned sccache the build runs uncached.
+  if sccache="$(cd "${ROOT}" && python3 tools/ci/compiler.py install)" && mkdir -p "${SCCACHE_FOLDER}"; then
+    cache=(-v "${sccache}:/usr/local/bin/sccache:ro" -v "${SCCACHE_FOLDER}:/sccache")
+  else
+    log "compiler cache unavailable; compiling without it"
+  fi
   docker run --rm --user "$(id -u):$(id -g)" \
     -v "${ROOT}:/source:ro" -v "${TARGET_DIR}:/target" \
-    -v "${CARGO_HOME_DIR}:/cargo-home" \
+    -v "${CARGO_HOME_DIR}:/cargo-home" ${cache[@]+"${cache[@]}"} \
     -e CARGO_HOME=/cargo-home -e HOME=/cargo-home -e CARGO_TARGET_DIR=/target \
-    -w /source "${toolchain}" bash -c '
-      set -euo pipefail
-      roles="$1"; shift
-      cargo build --locked --profile ci-smoke "$@"
-      for role in ${roles}; do
-        cargo build --locked --profile ci-smoke --package gamja-gateway --no-default-features --features "${role}" --bin gamja-gateway
-        cp /target/ci-smoke/gamja-gateway "/target/ci-smoke/gamja-gateway-${role}"
-      done
-    ' smoke-build "${GATEWAY_ROLES[*]}" "${pkgs[@]}"
+    -w /source "${toolchain}" bash -c "set -euo pipefail
+      $(declare -f compile_binaries)
+      compile_binaries \"\$@\"" smoke-build "${GATEWAY_ROLES[*]}" "${pkgs[@]}"
   for entry in "${COMPONENTS[@]}"; do
     IFS=: read -r comp pkg bin image <<<"${entry}"
     ctx="${WORK}/img-${comp}"
