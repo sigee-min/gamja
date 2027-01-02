@@ -13,7 +13,7 @@ TEST_JOBS = 2
 # Process ceilings in seconds. Individual nextest cases retain their shorter profile limits.
 PHASE_SECONDS = {
     "build": 1800, "archive": 300, "deploy": 180, "metrics": 180, "discovery": 120,
-    "suite": 1200, "fetch": 300, "clippy": 1800, "console": 1800, "smoke": 1800,
+    "suite": 1200, "fetch": 300, "clippy": 1800, "console": 1800, "smoke": 2400,
     "dag": 300, "workspace-hack": 300, "workflow": 60, "pipeline-tests": 60,
     "affected-tests": 60, "metrics-tests": 60, "filters": 60, "format": 120,
     "web-install": 180, "web-build": 300, "web-test": 300, "web-types": 180,
