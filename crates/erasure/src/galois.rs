@@ -92,18 +92,17 @@ pub(crate) const fn gf_mul_table(coeff: u8) -> ([u8; 16], [u8; 16]) {
     (lo, hi)
 }
 
-/// Inverts an `n x n` row-major matrix over `GF(2^8)` using Gauss-Jordan elimination.
-/// Returns `None` if the matrix is singular or if `matrix.len() != n * n`.
-pub(crate) fn invert_square(matrix: &[u8], n: usize) -> Option<Vec<u8>> {
+/// Inverts an `n x n` row-major matrix over `GF(2^8)` in place using Gauss-Jordan
+/// elimination. Returns `None` if the matrix is singular or if `a.len() != n * n`.
+pub(crate) fn invert_square(mut a: Vec<u8>, n: usize) -> Option<Vec<u8>> {
     let expected_len = n.checked_mul(n)?;
-    if matrix.len() != expected_len {
+    if a.len() != expected_len {
         return None;
     }
     if n == 0 {
         return Some(Vec::new());
     }
 
-    let mut a = matrix.to_vec();
     let mut inv = vec![0u8; expected_len];
     for i in 0..n {
         inv[i * n + i] = 1;
@@ -208,6 +207,6 @@ pub(crate) fn select_and_invert_rows(
     for &row_idx in &selected {
         sub.extend_from_slice(&rows[row_idx]);
     }
-    let inv = invert_square(&sub, cols)?;
+    let inv = invert_square(sub, cols)?;
     Some((selected, inv))
 }

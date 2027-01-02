@@ -208,7 +208,7 @@ impl ReedSolomon {
                 }
             }
 
-            let inv = invert_square(&sub, t).ok_or_else(|| {
+            let inv = invert_square(sub, t).ok_or_else(|| {
                 Error::Corruption(
                     format!(
                         "singular RS({}, {}) decode submatrix",
