@@ -260,20 +260,50 @@ mod tests {
         assert!(out.is_empty());
         mk(&[(9, 1.0), (3, 1.0), (3, 1.0), (5, 1.0)]).top_nprobe(&[0.0], 3, &mut out);
         assert_eq!(ids(&out), [3, 3, 5]);
-        let p = |c, k, n| {
+        let p = |dir, query, c, k, n| {
             SpfreshSearchCtx {
-                dir: &d,
-                query: &[0.0],
+                dir,
+                query,
                 params: SearchParams::new(k, n),
                 candidate_lists: c,
             }
             .plan()
         };
-        assert_eq!(p(Some(&[31, 31, 30]), 5, 1).unwrap().list_ids(), [31]);
-        assert!(p(Some(&[0, 999]), 5, 1).is_err() && p(None, 5, 0).is_err());
-        assert!(p(Some(&[]), 5, 1).unwrap().list_ids().is_empty());
-        assert!(p(None, 0, 0).unwrap().list_ids().is_empty());
-        assert!(p(Some(&[10, 31, 31, 20]), 5, 2).unwrap().list_ids() == [31, 20]);
+        for (c, k, n, exp) in [
+            (Some(&[31, 31, 30][..]), 5, 1, &[31][..]),
+            (Some(&[31]), 5, 2, &[31]),
+            (Some(&[5, 31, 10, 20]), 5, 3, &[31, 20, 10]),
+            (Some(&[5, 31, 5, 10, 20, 15]), 5, 3, &[31, 20, 15]),
+            (Some(&[10, 31, 31, 20]), 5, 2, &[31, 20]),
+            (Some(&[]), 5, 1, &[]),
+            (None, 0, 0, &[]),
+            (Some(&[999]), 0, 0, &[]),
+        ] {
+            assert_eq!(p(&d, &[0.0], c, k, n).unwrap().list_ids(), exp);
+        }
+        assert!(
+            p(&d, &[0.0], Some(&[0, 999]), 5, 1).is_err()
+                && p(&d, &[0.0], Some(&[31, 30, 29, 28, 999]), 5, 1).is_err()
+                && p(&d, &[0.0], None, 5, 0).is_err()
+                && p(&d, &[0.0], Some(&[]), 5, 0).is_err()
+                && p(&d, &[], Some(&[31]), 0, 0).is_err()
+        );
+        let ties = mk(&[(9, 1.0), (3, 1.0), (5, 1.0), (1, 1.0), (7, 1.0)]);
+        assert_eq!(
+            p(&ties, &[0.0], Some(&[9, 5, 1]), 5, 2).unwrap().list_ids(),
+            [1, 5]
+        );
+        assert_eq!(
+            p(&ties, &[0.0], Some(&[9, 5, 1, 7, 3]), 5, 3)
+                .unwrap()
+                .list_ids(),
+            [1, 3, 5]
+        );
+        let queued = search::QueuedPlan::from(p(&d, &[0.0], Some(&[10, 31, 20]), 5, 1).unwrap());
+        let mut d2 = d.clone();
+        d2.global_version += 1;
+        d2.entries[10].centroid[0] = 0.1;
+        assert_eq!(queued.bind(&d2).unwrap().list_ids(), [10]);
         let check = |src: &[(f32, usize)], got: &[(f32, usize)], k: usize| {
             let mut s = src.to_vec();
             s.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
