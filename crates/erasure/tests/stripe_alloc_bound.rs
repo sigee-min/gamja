@@ -11,7 +11,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use erasure::{LocalReconstructionCode, ReedSolomon};
+use erasure::{ErasureCodec, LocalReconstructionCode, ReedSolomon};
 use model::{Result, STRIPE_CHUNK_BYTES};
 
 const FORCED_WORKERS: usize = 4;
@@ -130,7 +130,7 @@ fn warm_up_fanout_pool() -> Result<()> {
     let rs = ReedSolomon::new(2, 1)?;
     let data = vec![vec![0x11u8; 256 * 1024]; 2];
     let mut parity = vec![vec![0u8; 256 * 1024]; 1];
-    rs.encode_with_workers(&data, &mut parity, FORCED_WORKERS)
+    rs.encode_with_workers(&data, &mut parity, Some(FORCED_WORKERS))
 }
 
 fn measure_rs_pair(shard_len: usize) -> Result<(AllocStats, AllocStats)> {
@@ -142,7 +142,7 @@ fn measure_rs_pair(shard_len: usize) -> Result<(AllocStats, AllocStats)> {
     let mut serial_parity = vec![vec![0u8; shard_len]; rs.parity_shards()];
 
     let (ser_res, ser_stats) =
-        measure_alloc(|| rs.encode_with_workers(&data, &mut serial_parity, 1));
+        measure_alloc(|| rs.encode_with_workers(&data, &mut serial_parity, Some(1)));
     ser_res?;
     assert_eq!(
         ser_stats.allocated_bytes, 0,
@@ -150,7 +150,7 @@ fn measure_rs_pair(shard_len: usize) -> Result<(AllocStats, AllocStats)> {
     );
 
     let (enc_res, enc_stats) =
-        measure_alloc(|| rs.encode_with_workers(&data, &mut parity, FORCED_WORKERS));
+        measure_alloc(|| rs.encode_with_workers(&data, &mut parity, Some(FORCED_WORKERS)));
     enc_res?;
     assert_eq!(parity, serial_parity);
 
@@ -168,8 +168,9 @@ fn measure_rs_pair(shard_len: usize) -> Result<(AllocStats, AllocStats)> {
     shards[3].fill(0x5A);
     shards[6].fill(0x5A);
 
-    let (rec_res, rec_stats) =
-        measure_alloc(|| rs.reconstruct_with_plan_workers(&plan, &mut shards, FORCED_WORKERS));
+    let (rec_res, rec_stats) = measure_alloc(|| {
+        rs.reconstruct_with_plan_workers(&plan, &mut shards, Some(FORCED_WORKERS))
+    });
     rec_res?;
 
     assert_eq!(shards[0], data[0]);
@@ -188,7 +189,7 @@ fn measure_lrc_triple(shard_len: usize) -> Result<(AllocStats, AllocStats, Alloc
     let mut serial_parity = vec![vec![0u8; shard_len]; lrc.parity_shards()];
 
     let (ser_res, ser_stats) =
-        measure_alloc(|| lrc.encode_with_workers(&data, &mut serial_parity, 1));
+        measure_alloc(|| lrc.encode_with_workers(&data, &mut serial_parity, Some(1)));
     ser_res?;
     assert_eq!(
         ser_stats.allocated_bytes, 0,
@@ -196,7 +197,7 @@ fn measure_lrc_triple(shard_len: usize) -> Result<(AllocStats, AllocStats, Alloc
     );
 
     let (enc_res, enc_stats) =
-        measure_alloc(|| lrc.encode_with_workers(&data, &mut parity, FORCED_WORKERS));
+        measure_alloc(|| lrc.encode_with_workers(&data, &mut parity, Some(FORCED_WORKERS)));
     enc_res?;
     assert_eq!(parity, serial_parity);
 
@@ -210,7 +211,7 @@ fn measure_lrc_triple(shard_len: usize) -> Result<(AllocStats, AllocStats, Alloc
         .collect();
     let mut local_dst = vec![0u8; shard_len];
     let (local_res, local_stats) = measure_alloc(|| {
-        lrc.reconstruct_local_with_workers(2, &peers, &mut local_dst, FORCED_WORKERS)
+        lrc.reconstruct_local_with_workers(2, &peers, &mut local_dst, Some(FORCED_WORKERS))
     });
     local_res?;
     assert_eq!(local_dst, all_shards[2]);
@@ -228,8 +229,9 @@ fn measure_lrc_triple(shard_len: usize) -> Result<(AllocStats, AllocStats, Alloc
     for &idx in &[0usize, 3, 6, 8] {
         shards[idx].fill(0x3C);
     }
-    let (rec_res, rec_stats) =
-        measure_alloc(|| lrc.reconstruct_with_plan_workers(&plan, &mut shards, FORCED_WORKERS));
+    let (rec_res, rec_stats) = measure_alloc(|| {
+        lrc.reconstruct_with_plan_workers(&plan, &mut shards, Some(FORCED_WORKERS))
+    });
     rec_res?;
     assert_eq!(shards, all_shards);
 

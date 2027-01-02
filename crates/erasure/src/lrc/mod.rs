@@ -24,7 +24,7 @@ use crate::{
     galois::{GF_EXP, gf_pow},
     simd,
     stripe::{
-        StripeCodec, borrow_dst_src, gf_mul_acc_indexed, gf_mul_acc_slices, run_stripe_encode,
+        ErasureCodec, borrow_dst_src, gf_mul_acc_indexed, gf_mul_acc_slices, run_stripe_encode,
         stripe_chunks, stripe_worker_count,
     },
 };
@@ -93,21 +93,6 @@ impl LocalReconstructionCode {
         })
     }
 
-    /// Number of data shards (`k`).
-    pub fn data_shards(&self) -> usize {
-        self.data_shards
-    }
-
-    /// Total parity shards (`l + r`).
-    pub fn parity_shards(&self) -> usize {
-        self.local_parities + self.global_parities
-    }
-
-    /// Total shards per stripe (`k + l + r`).
-    pub fn total_shards(&self) -> usize {
-        self.data_shards + self.local_parities + self.global_parities
-    }
-
     /// Returns the `data_shards`-length encoding row for global parity `global_idx`.
     fn global_row(&self, global_idx: usize) -> &[u8] {
         let start = global_idx * self.data_shards;
@@ -157,17 +142,7 @@ impl LocalReconstructionCode {
         data: &[D],
         parity: &mut [P],
     ) -> Result<()> {
-        self.encode_inner(data, parity, None)
-    }
-
-    #[doc(hidden)]
-    pub fn encode_with_workers<D: AsRef<[u8]>, P: AsMut<[u8]>>(
-        &self,
-        data: &[D],
-        parity: &mut [P],
-        workers: usize,
-    ) -> Result<()> {
-        self.encode_inner(data, parity, Some(workers))
+        self.encode_with_workers(data, parity, None)
     }
 
     /// Pure-XOR local recovery of a single missing data or local-parity shard
@@ -178,21 +153,11 @@ impl LocalReconstructionCode {
         peer_shards: &[S],
         dst: &mut [u8],
     ) -> Result<()> {
-        self.reconstruct_local_inner(missing_shard, peer_shards, dst, None)
+        self.reconstruct_local_with_workers(missing_shard, peer_shards, dst, None)
     }
 
     #[doc(hidden)]
     pub fn reconstruct_local_with_workers<S: AsRef<[u8]>>(
-        &self,
-        missing_shard: usize,
-        peer_shards: &[S],
-        dst: &mut [u8],
-        workers: usize,
-    ) -> Result<()> {
-        self.reconstruct_local_inner(missing_shard, peer_shards, dst, Some(workers))
-    }
-
-    fn reconstruct_local_inner<S: AsRef<[u8]>>(
         &self,
         missing_shard: usize,
         peer_shards: &[S],
@@ -237,35 +202,22 @@ impl LocalReconstructionCode {
             },
         )
     }
-
-    /// Executes a precomputed [`LrcDecodePlan`] in place with zero heap allocations.
-    pub fn reconstruct_with_plan<S: AsMut<[u8]>>(
-        &self,
-        plan: &LrcDecodePlan,
-        shards: &mut [S],
-    ) -> Result<()> {
-        self.reconstruct_with_plan_inner(plan, shards, None)
-    }
-
-    #[doc(hidden)]
-    pub fn reconstruct_with_plan_workers<S: AsMut<[u8]>>(
-        &self,
-        plan: &LrcDecodePlan,
-        shards: &mut [S],
-        workers: usize,
-    ) -> Result<()> {
-        self.reconstruct_with_plan_inner(plan, shards, Some(workers))
-    }
 }
 
-impl StripeCodec for LocalReconstructionCode {
-    type Plan = LrcDecodePlan;
+impl ErasureCodec for LocalReconstructionCode {
+    type DecodePlan = LrcDecodePlan;
     const NAME: &'static str = "LRC";
-    fn shape(&self) -> (usize, usize) {
-        (self.data_shards, self.parity_shards())
+    fn data_shards(&self) -> usize {
+        self.data_shards
+    }
+    fn parity_shards(&self) -> usize {
+        self.local_parities + self.global_parities
+    }
+    fn plan_reconstruct(&self, present: &[bool]) -> Result<LrcDecodePlan> {
+        self.plan(present)
     }
 
-    fn validate_plan(&self, plan: &Self::Plan) -> Result<()> {
+    fn validate_plan(&self, plan: &Self::DecodePlan) -> Result<()> {
         if !plan.matches_codec(self.data_shards, self.local_parities, self.global_parities) {
             return Err(Error::InvalidArgument(
                 "LRC decode plan does not match codec parameters".into(),
@@ -273,11 +225,11 @@ impl StripeCodec for LocalReconstructionCode {
         }
         Ok(())
     }
-    fn is_noop(plan: &Self::Plan) -> bool {
+    fn is_noop(plan: &Self::DecodePlan) -> bool {
         plan.is_noop()
     }
 
-    fn parallel_indices(plan: &Self::Plan) -> (&[usize], &[usize]) {
+    fn parallel_indices(plan: &Self::DecodePlan) -> (&[usize], &[usize]) {
         (plan.shards_read(), plan.shards_written())
     }
 

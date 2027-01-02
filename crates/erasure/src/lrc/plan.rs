@@ -7,7 +7,10 @@ use std::sync::Arc;
 use model::{Error, Result};
 
 use super::LocalReconstructionCode;
-use crate::galois::{gf_mul, select_and_invert_rows};
+use crate::{
+    ErasureCodec,
+    galois::{gf_mul, select_and_invert_rows},
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct LocalXorStep {
@@ -80,7 +83,7 @@ impl LocalReconstructionCode {
     /// elimination over surviving local and global parity rows.
     /// Pass 3 re-encodes any missing local or global parities.
     /// Fails closed with [`Error::Corruption`] if the remaining system is rank-deficient.
-    pub fn plan_reconstruct(&self, present: &[bool]) -> Result<LrcDecodePlan> {
+    pub(super) fn plan(&self, present: &[bool]) -> Result<LrcDecodePlan> {
         let total = self.total_shards();
         if present.len() != total {
             return Err(Error::InvalidArgument(

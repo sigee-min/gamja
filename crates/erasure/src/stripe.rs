@@ -23,14 +23,24 @@ pub(crate) fn stripe_worker_count(shard_len: usize, forced: Option<usize>) -> us
         .min(shard_len.div_ceil(FANOUT_CHUNK_BYTES))
 }
 
-/// Only the codec kernels and decode-plan semantics differ between RS and LRC.
-pub(crate) trait StripeCodec: Clone + Send + Sync + 'static {
-    type Plan: Clone + Send + Sync + 'static;
+/// Common interface implemented by [`crate::ReedSolomon`] and [`crate::LocalReconstructionCode`].
+/// Only the codec kernels and decode-plan semantics differ between them.
+pub trait ErasureCodec: Clone + Send + Sync + 'static {
+    type DecodePlan: Clone + Send + Sync + 'static;
     const NAME: &'static str;
-    fn shape(&self) -> (usize, usize);
-    fn validate_plan(&self, plan: &Self::Plan) -> Result<()>;
-    fn is_noop(plan: &Self::Plan) -> bool;
-    fn parallel_indices(plan: &Self::Plan) -> (&[usize], &[usize]);
+    /// Number of data shards (`k`).
+    fn data_shards(&self) -> usize;
+    /// Total number of parity shards (`m` for RS, `l + r` for LRC).
+    fn parity_shards(&self) -> usize;
+    /// Total shards per stripe (`data_shards + parity_shards`).
+    fn total_shards(&self) -> usize {
+        self.data_shards() + self.parity_shards()
+    }
+    /// Builds a reusable decode plan for the given `present` bitmap.
+    fn plan_reconstruct(&self, present: &[bool]) -> Result<Self::DecodePlan>;
+    fn validate_plan(&self, plan: &Self::DecodePlan) -> Result<()>;
+    fn is_noop(plan: &Self::DecodePlan) -> bool;
+    fn parallel_indices(plan: &Self::DecodePlan) -> (&[usize], &[usize]);
     fn encode_range<D: AsRef<[u8]>, P: AsMut<[u8]>>(
         &self,
         data: &[D],
@@ -39,23 +49,24 @@ pub(crate) trait StripeCodec: Clone + Send + Sync + 'static {
     );
     fn reconstruct_chunk_range<S: AsMut<[u8]>>(
         &self,
-        plan: &Self::Plan,
+        plan: &Self::DecodePlan,
         shards: &mut [S],
         range: Range<usize>,
     );
-    fn encode_inner<D: AsRef<[u8]>, P: AsMut<[u8]>>(
+
+    /// Encodes `data` into `parity`; `None` picks the worker count from the host.
+    fn encode_with_workers<D: AsRef<[u8]>, P: AsMut<[u8]>>(
         &self,
         data: &[D],
         parity: &mut [P],
         forced_workers: Option<usize>,
     ) -> Result<()> {
-        let (data_count, parity_count) = self.shape();
-        if data.len() != data_count {
+        if data.len() != self.data_shards() {
             return Err(Error::InvalidArgument(
                 format!("{} data shard count mismatch", Self::NAME).into(),
             ));
         }
-        if parity.len() != parity_count {
+        if parity.len() != self.parity_shards() {
             return Err(Error::InvalidArgument(
                 format!("{} parity shard count mismatch", Self::NAME).into(),
             ));
@@ -92,15 +103,23 @@ pub(crate) trait StripeCodec: Clone + Send + Sync + 'static {
         )
     }
 
-    fn reconstruct_with_plan_inner<S: AsMut<[u8]>>(
+    /// Executes a precomputed decode plan in place without per-stripe allocations.
+    fn reconstruct_with_plan<S: AsMut<[u8]>>(
         &self,
-        plan: &Self::Plan,
+        plan: &Self::DecodePlan,
+        shards: &mut [S],
+    ) -> Result<()> {
+        self.reconstruct_with_plan_workers(plan, shards, None)
+    }
+
+    fn reconstruct_with_plan_workers<S: AsMut<[u8]>>(
+        &self,
+        plan: &Self::DecodePlan,
         shards: &mut [S],
         forced_workers: Option<usize>,
     ) -> Result<()> {
         self.validate_plan(plan)?;
-        let (data_count, parity_count) = self.shape();
-        if shards.len() != data_count + parity_count {
+        if shards.len() != self.total_shards() {
             return Err(Error::InvalidArgument(
                 format!("{} shard buffer count mismatch", Self::NAME).into(),
             ));
@@ -373,7 +392,7 @@ pub(crate) fn borrow_dst_src<S: AsMut<[u8]>>(
 
 #[cfg(test)]
 mod tests {
-    use super::{StripeCodec, gf_mul_acc_indexed, stripe_worker_count};
+    use super::{ErasureCodec, gf_mul_acc_indexed, stripe_worker_count};
     use crate::{LocalReconstructionCode, ReedSolomon, galois::gf_mul, tests::det_bytes};
     use model::{Error, STRIPE_CHUNK_BYTES};
 
@@ -430,13 +449,14 @@ mod tests {
         for &(len, plans) in cases {
             let rs_data: Vec<Vec<u8>> = (0..4).map(|i| det_bytes(100 + i, len)).collect();
             let mut rs_ref_p = vec![vec![0u8; len]; 2];
-            rs.encode_with_workers(&rs_data, &mut rs_ref_p, 1).unwrap();
+            rs.encode_with_workers(&rs_data, &mut rs_ref_p, Some(1))
+                .unwrap();
             let mut rs_orig = rs_data.clone();
             rs_orig.extend(rs_ref_p.clone());
 
             let lrc_data: Vec<Vec<u8>> = (0..6).map(|i| det_bytes(200 + i, len)).collect();
             let mut lrc_ref_p = vec![vec![0u8; len]; 4];
-            lrc.encode_with_workers(&lrc_data, &mut lrc_ref_p, 1)
+            lrc.encode_with_workers(&lrc_data, &mut lrc_ref_p, Some(1))
                 .unwrap();
             let mut lrc_orig = lrc_data.clone();
             lrc_orig.extend(lrc_ref_p.clone());
@@ -450,24 +470,24 @@ mod tests {
                     "len={len} workers={workers}"
                 );
                 let mut rs_p = vec![vec![0u8; len]; 2];
-                rs.encode_with_workers(&rs_data, &mut rs_p, workers)
+                rs.encode_with_workers(&rs_data, &mut rs_p, Some(workers))
                     .unwrap();
                 assert_eq!(rs_p, rs_ref_p, "rs encode len={len} workers={workers}");
 
                 let mut rs_shards = rs_orig.clone();
                 rs_shards[0].fill(0xA5);
                 rs_shards[4].fill(0xA5);
-                rs.reconstruct_with_plan_workers(&rs_plan, &mut rs_shards, workers)
+                rs.reconstruct_with_plan_workers(&rs_plan, &mut rs_shards, Some(workers))
                     .unwrap();
                 assert_eq!(rs_shards, rs_orig, "rs rec len={len} workers={workers}");
 
                 let mut lrc_p = vec![vec![0u8; len]; 4];
-                lrc.encode_with_workers(&lrc_data, &mut lrc_p, workers)
+                lrc.encode_with_workers(&lrc_data, &mut lrc_p, Some(workers))
                     .unwrap();
                 assert_eq!(lrc_p, lrc_ref_p, "lrc encode len={len} workers={workers}");
 
                 let mut local_dst = vec![0x5Au8; len];
-                lrc.reconstruct_local_with_workers(2, &peers, &mut local_dst, workers)
+                lrc.reconstruct_local_with_workers(2, &peers, &mut local_dst, Some(workers))
                     .unwrap();
                 assert_eq!(
                     local_dst, lrc_orig[2],
@@ -478,7 +498,7 @@ mod tests {
                 let mut sel = lrc_orig.clone();
                 sel[1].fill(0xC3);
                 sel[4].fill(0xEE);
-                lrc.reconstruct_with_plan_workers(&lrc_local_plan, &mut sel, workers)
+                lrc.reconstruct_with_plan_workers(&lrc_local_plan, &mut sel, Some(workers))
                     .unwrap();
                 assert_eq!(sel[1], lrc_orig[1], "lrc sel len={len} workers={workers}");
                 assert!(sel[4].iter().all(|&b| b == 0xEE));
@@ -487,7 +507,7 @@ mod tests {
                 for &idx in &[0usize, 3, 6, 8] {
                     full[idx].fill(0x3C);
                 }
-                lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut full, workers)
+                lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut full, Some(workers))
                     .unwrap();
                 assert_eq!(full, lrc_orig, "lrc full len={len} workers={workers}");
             }
@@ -503,11 +523,11 @@ mod tests {
                             for &i in &[0, 3, 6, 8] {
                                 fl[i].fill(0x3C);
                             }
-                            rs.reconstruct_with_plan_workers(&rs_plan, &mut r, *w)
+                            rs.reconstruct_with_plan_workers(&rs_plan, &mut r, Some(*w))
                                 .unwrap();
-                            lrc.reconstruct_with_plan_workers(&lrc_local_plan, &mut sl, *w)
+                            lrc.reconstruct_with_plan_workers(&lrc_local_plan, &mut sl, Some(*w))
                                 .unwrap();
-                            lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut fl, *w)
+                            lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut fl, Some(*w))
                                 .unwrap();
                             assert_eq!((&r, &sl, &fl), (&rs_orig, &lrc_orig, &lrc_orig));
                         });
@@ -520,32 +540,38 @@ mod tests {
         let other_lrc = LocalReconstructionCode::new(4, 2, 1).unwrap();
         let mut zero_lrc = vec![Vec::<u8>::new(); 10];
         let all_present = lrc.plan_reconstruct(&[true; 10]).unwrap();
-        lrc.reconstruct_with_plan_workers(&all_present, &mut zero_lrc, 4)
+        lrc.reconstruct_with_plan_workers(&all_present, &mut zero_lrc, Some(4))
             .unwrap();
         let mut short_shards = vec![vec![0u8; 4 * c]; 9];
         assert!(matches!(
-            lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut short_shards, 4),
+            lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut short_shards, Some(4)),
             Err(Error::InvalidArgument(_))
         ));
         let mut bad_len = vec![vec![0u8; 4 * c]; 10];
         bad_len[5].push(0);
         assert!(matches!(
-            lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut bad_len, 4),
+            lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut bad_len, Some(4)),
             Err(Error::InvalidArgument(_))
         ));
         let mut mismatch_plan_shards = vec![vec![0u8; 4 * c]; 7];
         assert!(matches!(
-            other_lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut mismatch_plan_shards, 4),
+            other_lrc.reconstruct_with_plan_workers(
+                &lrc_full_plan,
+                &mut mismatch_plan_shards,
+                Some(4)
+            ),
             Err(Error::InvalidArgument(_))
         ));
     }
 
-    fn check_rebuild<C: StripeCodec>(codec: &C, plan: &C::Plan, missing: &[usize]) {
+    fn check_rebuild<C: ErasureCodec>(codec: &C, plan: &C::DecodePlan, missing: &[usize]) {
         let len = 5 * STRIPE_CHUNK_BYTES + 13;
-        let (data_count, parity_count) = codec.shape();
+        let (data_count, parity_count) = (codec.data_shards(), codec.parity_shards());
         let mut orig: Vec<_> = (0..data_count as u64).map(|i| det_bytes(i, len)).collect();
         let mut parity = vec![vec![0u8; len]; parity_count];
-        codec.encode_inner(&orig, &mut parity, Some(1)).unwrap();
+        codec
+            .encode_with_workers(&orig, &mut parity, Some(1))
+            .unwrap();
         orig.append(&mut parity);
         for workers in [1, 2, 4] {
             let mut shards = orig.clone();
@@ -553,7 +579,7 @@ mod tests {
                 shards[idx].fill(0xA5);
             }
             codec
-                .reconstruct_with_plan_inner(plan, &mut shards, Some(workers))
+                .reconstruct_with_plan_workers(plan, &mut shards, Some(workers))
                 .unwrap();
             for (idx, (got, want)) in shards.iter().zip(&orig).enumerate() {
                 let name = C::NAME;

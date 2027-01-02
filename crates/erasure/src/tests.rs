@@ -21,7 +21,7 @@ fn encode_all<C: ErasureCodec>(c: &C, len: usize, seed: u64) -> Vec<Vec<u8>> {
         .map(|i| det_bytes(seed + i as u64 + 1, len))
         .collect();
     let mut p: Vec<Vec<u8>> = (0..c.parity_shards()).map(|_| vec![0u8; len]).collect();
-    c.encode(&all, &mut p).unwrap();
+    c.encode_with_workers(&all, &mut p, None).unwrap();
     all.extend(p);
     all
 }
