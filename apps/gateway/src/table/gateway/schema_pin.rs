@@ -153,17 +153,8 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         self.apply_fences(port, |p, f| p.with_schema_fences(f), "table port")
     }
 
-    fn scan_port_for_partition(
-        &self,
-        table_id: TableId,
-        partition_id: PartitionId,
-    ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
-        let port = self.inner.scan_port_for_partition(table_id, partition_id)?;
-        self.apply_fences(port, |p, f| p.with_schema_fences(f), "table scan port")
-    }
-
-    fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
-        let port = self.inner.primary_scan_port()?;
+    fn scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
+        let port: Arc<dyn TableScanPort> = Arc::new(self.inner.pooled.clone());
         self.apply_fences(port, |p, f| p.with_schema_fences(f), "table scan port")
     }
 

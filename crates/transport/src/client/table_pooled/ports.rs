@@ -123,11 +123,11 @@ impl PooledTableClient {
     ) -> Result<T> {
         let platform = self.is_platform();
         let limit = req.response_limit(rpc_cap(platform));
-        let frame = Cell::new(Some(encode_rpc_request_ref(req, &[], platform)?));
+        let frame = Cell::new(Some(encode_rpc_request_ref(req, &self.schema_fences, platform)?));
         route(&|client| {
             let bytes = match frame.take() {
                 Some(b) => b,
-                None => encode_rpc_request_ref(req, &[], platform)?,
+                None => encode_rpc_request_ref(req, &self.schema_fences, platform)?,
             };
             client.call_encoded(bytes, limit)
         })
@@ -340,6 +340,12 @@ contracts::for_each_table_op!(impl_pooled_ordinary_ports);
 
 impl TableScanPort for PooledTableClient {
     pooled_validated!(scan(ScanReq) -> ScanResp => execute_scan;);
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
+        let mut fenced = self.clone();
+        fenced.schema_fences = Arc::from(fences);
+        Some(Arc::new(fenced))
+    }
 }
 
 impl VectorSearchPort for PooledTableClient {

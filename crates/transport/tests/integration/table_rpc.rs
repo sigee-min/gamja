@@ -1686,6 +1686,20 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
             assert!(matches!(r, Err(Error::InvalidArgument(m)) if m == "peer-err"));
         }
     }
+    desc.store(0, Ordering::Relaxed);
+    let fingerprint = b1.schema.incarnation_fingerprint();
+    for (fence, want_calls) in [(fingerprint, 2), (fingerprint ^ 1, 0)] {
+        for b in [&b1, &b2] {
+            *b.ctl.lock().unwrap() = Default::default();
+        }
+        let fenced = TableScanPort::with_schema_fences(&pooled, &[(tid, fence)]).unwrap();
+        let r = fenced.scan(&sr);
+        let calls: usize = [&b1, &b2]
+            .map(|b| b.ctl.lock().unwrap().1.len())
+            .iter()
+            .sum();
+        assert_eq!((r.is_ok(), calls), (want_calls > 0, want_calls), "{r:?}");
+    }
     for b in [&b1, &b2] {
         b.ctl.lock().unwrap().1.clear();
     }
