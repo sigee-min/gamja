@@ -28,13 +28,13 @@ struct ValidatedPools<'a> {
     nodes: Vec<NodeCapacity>,
 }
 
-struct PlanState<'a> {
+struct PlanState<'a, 'u> {
     candidates: &'a [Candidate<'a>],
     by_pool: &'a BTreeMap<&'a str, usize>,
     max_growth_bytes: Option<u64>,
     usage: Vec<u64>,
     nodes: Vec<NodeCapacity>,
-    stripes: BTreeMap<String, scope::StripeReservations<'a>>,
+    stripes: BTreeMap<&'u str, scope::StripeReservations<'a>>,
     backing_devices: BTreeMap<String, BTreeSet<String>>,
     growth_bytes: u64,
 }
@@ -43,7 +43,15 @@ fn is_store_scoped(current: Option<Candidate<'_>>, target: Candidate<'_>) -> boo
     current.is_some_and(|source| source.drain_store || target.explicit_joining)
 }
 
-impl<'a> PlanState<'a> {
+impl<'a, 'u> PlanState<'a, 'u> {
+    fn reserve_stripe(&mut self, unit: &'u Unit, owner: &'a Target) {
+        if unit.id.kind == StorageKind::BlockStripe {
+            self.stripes
+                .entry(unit.id.resource.as_str())
+                .or_default()
+                .reserve(owner);
+        }
+    }
     fn select_target(
         &self,
         unit: &Unit,
@@ -52,7 +60,7 @@ impl<'a> PlanState<'a> {
         growing: bool,
     ) -> Result<Option<(Candidate<'a>, u64)>> {
         let stripe = (unit.id.kind == StorageKind::BlockStripe)
-            .then(|| self.stripes.get(&unit.id.resource))
+            .then(|| self.stripes.get(unit.id.resource.as_str()))
             .flatten();
         let current_target = current.map(|source| source.target);
         let eligible = self
@@ -80,6 +88,15 @@ impl<'a> PlanState<'a> {
                 (reserved <= candidate.target.capacity_bytes).then_some((candidate, reserved))
             });
 
+        let exhausted = || {
+            Error::ResourceExhausted(
+                format!(
+                    "no eligible Pool can reserve {} bytes for {:?}",
+                    unit.bytes, unit.id
+                )
+                .into(),
+            )
+        };
         if self.max_growth_bytes.is_some() {
             let key = unit.id.rank_key(unit.lane);
             let rank = |candidate: Candidate<'a>| {
@@ -105,15 +122,7 @@ impl<'a> PlanState<'a> {
             return eligible
                 .max_by_key(|(candidate, _)| rank(*candidate))
                 .map(Some)
-                .ok_or_else(|| {
-                    Error::ResourceExhausted(
-                        format!(
-                            "no eligible Pool can reserve {} bytes for {:?}",
-                            unit.bytes, unit.id
-                        )
-                        .into(),
-                    )
-                });
+                .ok_or_else(exhausted);
         }
 
         eligible
@@ -137,18 +146,10 @@ impl<'a> PlanState<'a> {
                 .then_with(|| a.target.pool.cmp(&b.target.pool))
             })
             .map(Some)
-            .ok_or_else(|| {
-                Error::ResourceExhausted(
-                    format!(
-                        "no eligible Pool can reserve {} bytes for {:?}",
-                        unit.bytes, unit.id
-                    )
-                    .into(),
-                )
-            })
+            .ok_or_else(exhausted)
     }
 
-    fn apply_unit(&mut self, unit: Unit) -> Result<Option<Change>> {
+    fn apply_unit(&mut self, unit: &'u Unit) -> Result<Option<(usize, u64, bool)>> {
         let current = unit
             .current
             .as_ref()
@@ -163,8 +164,7 @@ impl<'a> PlanState<'a> {
         {
             return Ok(None);
         }
-        let Some((target, reserved)) = self.select_target(&unit, current, draining, growing)?
-        else {
+        let Some((target, reserved)) = self.select_target(unit, current, draining, growing)? else {
             return Ok(None);
         };
         let epoch = unit
@@ -184,31 +184,18 @@ impl<'a> PlanState<'a> {
         // Source and destination remain charged until durable cutover.
         self.usage[target.index] = reserved;
         self.nodes[target.node_index].reserved += unit.bytes;
-        if unit.id.kind == StorageKind::BlockStripe {
-            self.stripes
-                .entry(unit.id.resource.clone())
-                .or_default()
-                .reserve(target.target);
-        }
+        self.reserve_stripe(unit, target.target);
         let store_scoped = is_store_scoped(current, target);
         if store_scoped {
             for pool in current.into_iter().chain(std::iter::once(target)) {
-                self.backing_devices
-                    .entry(pool.target.pool.clone())
-                    .or_insert_with(|| pool.target.backing_devices.iter().cloned().collect());
+                if !self.backing_devices.contains_key(pool.target.pool.as_str()) {
+                    let devices = pool.target.backing_devices.iter().cloned().collect();
+                    self.backing_devices
+                        .insert(pool.target.pool.clone(), devices);
+                }
             }
         }
-        Ok(Some(Change {
-            id: unit.id,
-            bytes: unit.bytes,
-            source: unit.current,
-            target: Owner {
-                pool: target.target.pool.clone(),
-                epoch,
-            },
-            target_node: target.target.node.clone(),
-            store_scoped,
-        }))
+        Ok(Some((target.index, epoch, store_scoped)))
     }
 }
 
@@ -307,14 +294,9 @@ impl Request {
             .transpose()
     }
 
-    fn validate_and_reserve_units<'a>(
-        &'a self,
-        units: &[Unit],
-        validated: &mut ValidatedPools<'a>,
-    ) -> Result<BTreeMap<String, scope::StripeReservations<'a>>> {
+    fn validate_units(&self, units: &[Unit], validated: &mut ValidatedPools<'_>) -> Result<()> {
         let mut seen = BTreeSet::new();
         let mut lanes = BTreeSet::new();
-        let mut stripes = BTreeMap::<String, scope::StripeReservations<'a>>::new();
         for unit in units {
             if !valid_id(&unit.id.resource) || unit.bytes == 0 || !seen.insert(&unit.id) {
                 return Err(Error::InvalidArgument(
@@ -347,12 +329,6 @@ impl Request {
                     .ok_or(Error::InvalidArgument(
                         "current owner is absent or incompatible".into(),
                     ))?;
-                if unit.id.kind == StorageKind::BlockStripe {
-                    stripes
-                        .entry(unit.id.resource.clone())
-                        .or_default()
-                        .reserve(candidate.target);
-                }
                 if current.epoch == 0 {
                     return Err(Error::InvalidArgument("owner epoch must be nonzero".into()));
                 }
@@ -369,7 +345,7 @@ impl Request {
             // Every Pool's reservation is bounded by its share of this capacity.
             validated.nodes[candidate.node_index].reserved += validated.usage[candidate.index];
         }
-        Ok(stripes)
+        Ok(())
     }
 
     pub(super) fn plan(mut self) -> Result<Plan> {
@@ -398,7 +374,7 @@ impl Request {
             candidate.draining = draining[index];
             candidate.joining = joining.as_ref().is_some_and(|flags| flags[index]);
         }
-        let stripes = self.validate_and_reserve_units(&units, &mut validated)?;
+        self.validate_units(&units, &mut validated)?;
 
         // Place large reservations first. The stable ID order makes retries deterministic.
         units.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.id.cmp(&b.id)));
@@ -409,20 +385,43 @@ impl Request {
             max_growth_bytes: self.growth.as_ref().map(|growth| growth.max_move_bytes),
             usage: validated.usage,
             nodes: validated.nodes,
-            stripes,
+            stripes: BTreeMap::new(),
             backing_devices: BTreeMap::new(),
             growth_bytes: 0,
         };
-        let mut changes = Vec::new();
-        for unit in units {
-            if let Some(change) = state.apply_unit(unit)? {
-                changes.push(change);
+        for unit in &units {
+            if let Some(current) = &unit.current {
+                let owner = validated.candidates[validated.by_pool[current.pool.as_str()]].target;
+                state.reserve_stripe(unit, owner);
+            }
+        }
+        let planned = units
+            .iter()
+            .map(|unit| state.apply_unit(unit))
+            .collect::<Result<Vec<_>>>()?;
+        let backing_devices = state.backing_devices;
+        drop(state.stripes);
+        let mut changes = Vec::with_capacity(planned.iter().flatten().count());
+        for (unit, planned) in units.into_iter().zip(planned) {
+            if let Some((target, epoch, store_scoped)) = planned {
+                let target = &self.pools[target];
+                changes.push(Change {
+                    id: unit.id,
+                    bytes: unit.bytes,
+                    source: unit.current,
+                    target: Owner {
+                        pool: target.pool.clone(),
+                        epoch,
+                    },
+                    target_node: target.node.clone(),
+                    store_scoped,
+                });
             }
         }
         Ok(Plan {
             revision: self.revision,
             changes,
-            backing_devices: state.backing_devices,
+            backing_devices,
             growth: self.growth.is_some(),
         })
     }
@@ -458,5 +457,35 @@ mod tests {
             r#"{{"revision":1,"pools":[{{"pool":"{p1}","node":"n1","capacity_bytes":100,"unavailable_bytes":0,"protocols":["s3"]}},{{"pool":"{p1}","node":"n2","capacity_bytes":100,"unavailable_bytes":0,"protocols":["s3"]}}],"units":[]}}"#
         );
         assert!(plan_bytes(dup.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn reservation_keys_cover_stripes_store_scope_and_errors() {
+        let (p1, p2, p3) = (
+            "00000000000000000000000000000001",
+            "00000000000000000000000000000002",
+            "00000000000000000000000000000003",
+        );
+        let drain = format!(
+            r#"{{"revision":1,"pools":[{{"pool":"{p1}","node":"n1","backing_devices":["d1"],"capacity_bytes":100,"unavailable_bytes":0,"protocols":["block"],"block_shards":[0,1]}},{{"pool":"{p2}","node":"n1","backing_devices":["d2"],"capacity_bytes":100,"unavailable_bytes":0,"protocols":["block"],"block_shards":[0,1]}},{{"pool":"{p3}","node":"n2","backing_devices":["d3"],"capacity_bytes":100,"unavailable_bytes":0,"protocols":["block"],"block_shards":[0,1]}}],"drain_stores":["{p1}"],"units":[{{"id":{{"protocol":"block","resource":"{p1}","shard":0}},"bytes":40,"current":{{"pool":"{p1}","epoch":1}},"lane":0}},{{"id":{{"protocol":"block","resource":"{p1}","shard":1}},"bytes":40,"current":{{"pool":"{p2}","epoch":1}},"lane":1}},{{"id":{{"protocol":"block","resource":"{p2}","shard":0}},"bytes":40,"current":{{"pool":"{p1}","epoch":1}},"lane":0}}]}}"#
+        );
+        let plan = plan_bytes(drain.as_bytes()).unwrap();
+        assert_eq!(plan.changes.len(), 2);
+        assert!(plan.changes.iter().all(|c| c.store_scoped));
+        assert_eq!(plan.changes[0].target.pool, p3);
+        assert_eq!(plan.changes[1].target.pool, p2);
+        assert_eq!(plan.backing_devices.len(), 3);
+        assert!(plan.backing_devices[p1].contains("d1") && plan.backing_devices[p2].contains("d2"));
+        assert!(plan.backing_devices[p3].contains("d3"));
+        for bad in [
+            format!(
+                r#"{{"revision":1,"pools":[{{"pool":"{p1}","node":"n1","backing_devices":["d1"],"capacity_bytes":100,"unavailable_bytes":0,"protocols":["s3"]}},{{"pool":"{p2}","node":"n1","backing_devices":["d1"],"capacity_bytes":100,"unavailable_bytes":0,"protocols":["s3"]}}],"drain_stores":["{p1}"],"units":[{{"id":{{"protocol":"s3","resource":"r1","shard":0}},"bytes":10,"current":{{"pool":"{p1}","epoch":1}},"lane":null}}]}}"#
+            ),
+            format!(
+                r#"{{"revision":1,"pools":[{{"pool":"{p1}","node":"n1","capacity_bytes":50,"unavailable_bytes":0,"protocols":["s3"]}},{{"pool":"{p2}","node":"n2","capacity_bytes":50,"unavailable_bytes":0,"protocols":["s3"]}}],"drain_nodes":["n1"],"units":[{{"id":{{"protocol":"s3","resource":"r1","shard":0}},"bytes":30,"current":{{"pool":"{p1}","epoch":1}},"lane":null}},{{"id":{{"protocol":"s3","resource":"r2","shard":0}},"bytes":30,"current":{{"pool":"{p1}","epoch":1}},"lane":null}}]}}"#
+            ),
+        ] {
+            assert!(plan_bytes(bad.as_bytes()).is_err());
+        }
     }
 }
