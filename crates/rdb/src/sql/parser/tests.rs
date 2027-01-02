@@ -1,5 +1,5 @@
 use super::super::ast::{Expr, SelectItem};
-use super::{Statement, parse_expr_str, parse_sql};
+use super::{Statement, parse_expr_str, parse_sql, parse_sql_with_set_values};
 use contracts::rdb::{RdbColumnType, RdbErrorCode};
 
 #[test]
@@ -438,4 +438,34 @@ fn binary_operators_bind_by_strength_and_fold_left() {
         (chain, folds) = (*left, folds + 1);
     }
     assert_eq!(folds, 300);
+}
+
+#[test]
+fn set_returns_joined_text_and_separate_values() {
+    for (list, joined, separate) in [
+        ("1", "1", &["1"][..]),
+        ("'a,b', \"C,d\", e", "a,b, C,d, e", &["a,b", "C,d", "e"]),
+        ("-1, +2.5", "-1, +2.5", &["-1", "+2.5"]),
+    ] {
+        let (stmt, values) =
+            parse_sql_with_set_values(&format!("SET LOCAL v = {list}"), "public").expect(list);
+        assert!(
+            matches!(stmt, Statement::Set { name, value, local: true } if name == "v" && value == joined),
+            "{list}"
+        );
+        assert_eq!(values.expect(list), separate, "{list}");
+    }
+    for (list, want) in [
+        ("", "expected value in SET assignment, found Eof"),
+        ("1,", "expected value in SET assignment, found Eof"),
+        ("1,,2", "expected value in SET assignment, found Comma"),
+        ("-", "expected numeric literal after '-', found Eof"),
+    ] {
+        let err = parse_sql(&format!("SET v = {list}")).expect_err(list);
+        assert_eq!(
+            (err.sqlstate(), err.message.as_str()),
+            ("42601", want),
+            "{list}"
+        );
+    }
 }
