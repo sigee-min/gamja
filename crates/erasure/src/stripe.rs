@@ -13,18 +13,14 @@ pub(crate) const PARALLEL_STRIPE_MIN_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_STRIPE_WORKERS: usize = 4;
 pub(crate) const FANOUT_CHUNK_BYTES: usize = STRIPE_CHUNK_BYTES;
 
-pub(crate) fn stripe_worker_count_for(shard_len: usize, max_workers: usize) -> usize {
+pub(crate) fn stripe_worker_count(shard_len: usize, forced: Option<usize>) -> usize {
     if shard_len < PARALLEL_STRIPE_MIN_BYTES {
         return 1;
     }
-    let num_chunks = shard_len.div_ceil(FANOUT_CHUNK_BYTES);
-    max_workers.clamp(1, MAX_STRIPE_WORKERS).min(num_chunks)
-}
-
-pub(crate) fn stripe_worker_count(shard_len: usize, forced: Option<usize>) -> usize {
-    let available =
-        forced.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    stripe_worker_count_for(shard_len, available)
+    forced
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .clamp(1, MAX_STRIPE_WORKERS)
+        .min(shard_len.div_ceil(FANOUT_CHUNK_BYTES))
 }
 
 /// Only the codec kernels and decode-plan semantics differ between RS and LRC.
@@ -202,6 +198,9 @@ struct StripeWindowOps<FM, FG, FL, FR, FS> {
 /// the caller's slices without copying and fanning the remaining chunks across
 /// [`global_fanout_pool`] using fixed-size per-worker scratch buffers recycled in
 /// order across every window.
+///
+/// Callers finish empty and serial work first: `shard_len` is nonzero and `workers`
+/// is a [`stripe_worker_count`] result of at least two.
 fn run_stripe_windows<State, Scratch, FM, FG, FL, FR, FS>(
     mut state: State,
     shard_len: usize,
@@ -216,15 +215,7 @@ where
     FR: Fn(&mut Scratch, usize) + Send + Sync + 'static,
     FS: FnMut(&mut State, &Scratch, Range<usize>),
 {
-    if shard_len == 0 {
-        return Ok(());
-    }
-    let workers = workers.min(MAX_STRIPE_WORKERS);
-    if workers <= 1 {
-        (ops.run_local)(&mut state, 0..shard_len);
-        return Ok(());
-    }
-
+    debug_assert!(shard_len > 0 && (2..=MAX_STRIPE_WORKERS).contains(&workers));
     let remote_workers = workers - 1;
     let mut scratch_pool: Vec<Scratch> =
         (0..remote_workers).map(|_| (ops.make_scratch)()).collect();
@@ -382,7 +373,7 @@ pub(crate) fn borrow_dst_src<S: AsMut<[u8]>>(
 
 #[cfg(test)]
 mod tests {
-    use super::{StripeCodec, gf_mul_acc_indexed};
+    use super::{StripeCodec, gf_mul_acc_indexed, stripe_worker_count};
     use crate::{LocalReconstructionCode, ReedSolomon, galois::gf_mul};
     use model::{Error, STRIPE_CHUNK_BYTES};
 
@@ -400,9 +391,38 @@ mod tests {
     }
 
     #[test]
+    fn worker_count_keeps_small_stripes_serial_and_caps_forced_and_automatic_counts() {
+        let forced = [0, 1, 2, 4, 5, 64];
+        let automatic = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let (small, large) = ([1; 6], [1, 1, 2, 4, 4, 4]);
+        const KIB: usize = 1024;
+        for (len, auto, want) in [
+            (0, 1, small),
+            (1, 1, small),
+            (256 * KIB - 1, 1, small),
+            (256 * KIB, automatic, large),
+            (256 * KIB + 1, automatic, large),
+            (5 * STRIPE_CHUNK_BYTES + 13, automatic, large),
+            (8192 * KIB, automatic, large),
+        ] {
+            assert_eq!(stripe_worker_count(len, None), auto, "len={len} automatic");
+            let got = forced.map(|count| stripe_worker_count(len, Some(count)));
+            assert_eq!(got, want, "len={len} forced={forced:?}");
+        }
+    }
+
+    #[test]
     fn multi_worker_boundaries_selective_reconstruct_and_errors() {
         let c = STRIPE_CHUNK_BYTES;
-        let lengths = [4 * c, 4 * c + 1, 5 * c, 5 * c + 1, 6 * c + 13, 8 * c + 137];
+        let lengths = [
+            4 * c - 1,
+            4 * c,
+            4 * c + 1,
+            5 * c,
+            5 * c + 1,
+            6 * c + 13,
+            8 * c + 137,
+        ];
         let rs = ReedSolomon::new(4, 2).unwrap();
         let lrc = LocalReconstructionCode::new(6, 2, 2).unwrap();
         let rs_plan = rs
