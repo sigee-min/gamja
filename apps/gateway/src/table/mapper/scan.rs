@@ -1,4 +1,4 @@
-//! `Scan` mapper (single- and multi-partition) for DynamoDB JSON 1.0.
+//! `Scan` mapper for DynamoDB JSON 1.0.
 
 use super::{
     DispatchContext, as_obj, item::Selection, opt_bool, opt_str, opt_uint, require_table_name,
@@ -8,7 +8,7 @@ use crate::table::{
     dynamo::{decode_attr_names, decode_attr_values, decode_key, encode_key},
     error::{DynamoError, DynamoErrorMapper},
 };
-use contracts::table::{FilterExpr, ScanReq, ScanResp};
+use contracts::table::{FilterExpr, ScanReq};
 use serde_json::Value;
 
 pub(super) fn handle_scan(ctx: &DispatchContext<'_>, body: &Value) -> Result<Value, DynamoError> {
@@ -47,7 +47,7 @@ pub(super) fn handle_scan(ctx: &DispatchContext<'_>, body: &Value) -> Result<Val
             ));
         }
     };
-    let mut req = ScanReq {
+    let req = ScanReq {
         table_id: schema.id,
         index_name,
         filter,
@@ -70,57 +70,10 @@ pub(super) fn handle_scan(ctx: &DispatchContext<'_>, body: &Value) -> Result<Val
     let resp = if let Some(branch) = branch_ctx {
         ctx.backend.execute_branch(&req, branch)?
     } else {
-        let dir = executor.directory(schema.id)?;
-        if dir.partitions.len() <= 1 {
-            let port = match dir.partitions.first() {
-                Some(p) => executor.scan_port_for_partition(schema.id, p.id)?,
-                None => executor.primary_scan_port()?,
-            };
-            port.scan(&req)
-                .map_err(DynamoErrorMapper::from_model_error)?
-        } else {
-            let start_idx = match &req.exclusive_start_key {
-                Some(k) => {
-                    let pk = k
-                        .encode_partition_key()
-                        .map_err(|e| DynamoError::validation(e.to_string()))?;
-                    let idx = dir
-                        .partitions
-                        .partition_point(|p| p.start_key.as_slice() <= pk.as_slice());
-                    if idx > 0 && dir.partitions[idx - 1].contains(&pk) {
-                        idx - 1
-                    } else {
-                        0
-                    }
-                }
-                None => 0,
-            };
-            let mut items = Vec::new();
-            let mut scanned_count = 0;
-            let mut last_evaluated_key = None;
-            for part in &dir.partitions[start_idx..] {
-                if req.limit == 0 {
-                    break;
-                }
-                let sub = executor
-                    .scan_port_for_partition(req.table_id, part.id)?
-                    .scan(&req)
-                    .map_err(DynamoErrorMapper::from_model_error)?;
-                req.exclusive_start_key = None;
-                req.limit = req.limit.saturating_sub(sub.scanned_count);
-                scanned_count += sub.scanned_count;
-                items.extend(sub.items);
-                if sub.last_evaluated_key.is_some() {
-                    last_evaluated_key = sub.last_evaluated_key;
-                    break;
-                }
-            }
-            ScanResp {
-                items,
-                last_evaluated_key,
-                scanned_count,
-            }
-        }
+        executor
+            .scan_port()?
+            .scan(&req)
+            .map_err(DynamoErrorMapper::from_model_error)?
     };
 
     let lek = resp

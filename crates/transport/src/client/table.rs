@@ -52,7 +52,7 @@ impl TableClient {
         }
     }
 
-    fn with_fences(&self, fences: &[(TableId, u64)]) -> Self {
+    pub(super) fn with_fences(&self, fences: &[(TableId, u64)]) -> Self {
         let mut cloned = self.clone();
         cloned.schema_fences = Arc::from(fences);
         cloned

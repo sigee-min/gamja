@@ -39,6 +39,7 @@ pub struct PooledTableClient {
     directory_fetcher: Option<Arc<DirectoryFetcher>>,
     cache: Arc<TableDirectoryCache>,
     is_platform: bool,
+    schema_fences: Arc<[(TableId, u64)]>,
 }
 
 impl PooledTableClient {
@@ -67,6 +68,7 @@ impl PooledTableClient {
             directory_fetcher: None,
             cache: Arc::new(TableDirectoryCache::new(cap)),
             is_platform: false,
+            schema_fences: Arc::from([]),
         }
     }
 
@@ -323,11 +325,12 @@ impl PooledTableClient {
     }
 
     fn raw_client_at(&self, addr: SocketAddr) -> Result<TableClient> {
-        if self.is_platform {
+        let client = if self.is_platform {
             self.pool.platform_table_client_at(addr)
         } else {
             self.pool.table_client_at(addr)
-        }
+        }?;
+        Ok(client.with_fences(&self.schema_fences))
     }
 
     fn client_at(&self, addr: SocketAddr) -> Result<Arc<TableClient>> {

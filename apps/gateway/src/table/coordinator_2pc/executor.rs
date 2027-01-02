@@ -42,12 +42,8 @@ pub trait PartitionExecutor: Send + Sync {
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TablePort>, DynamoError>;
     fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError>;
-    fn scan_port_for_partition(
-        &self,
-        table_id: TableId,
-        partition_id: PartitionId,
-    ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError>;
-    fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError>;
+    /// Whole-table scan port; the pooled client owns partition order, paging and retry.
+    fn scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError>;
     fn stream_port_for_partition(
         &self,
         table_id: TableId,

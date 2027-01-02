@@ -9,7 +9,7 @@ use crate::table::{
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
     PartitionId, PartitionRange, StreamConsumerPort, TableDdlPort, TableId, TableName, TablePort,
-    TableScanPort, TableSchema, VectorSearchPort,
+    TableSchema, VectorSearchPort,
 };
 use model::Error;
 use std::sync::Arc;
@@ -379,20 +379,6 @@ impl LiveTableBackend {
     }
 
     pub(crate) fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
-        Ok(Arc::new(self.pooled.clone()))
-    }
-
-    pub(crate) fn scan_port_for_partition(
-        &self,
-        table_id: TableId,
-        partition_id: PartitionId,
-    ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
-        Ok(self.partition_client(table_id, partition_id)?)
-    }
-
-    pub(crate) fn primary_scan_port(
-        &self,
-    ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
         Ok(Arc::new(self.pooled.clone()))
     }
 
