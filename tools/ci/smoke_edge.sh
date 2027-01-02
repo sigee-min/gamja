@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Compose deploy smoke for #646/#647/#648: every gateway and both consoles are reached only via
-# gamja-edge-data (:443, public rustls TLS) and gamja-edge-control (:8445, public rustls TLS) over
-# HTTP/2 cluster mTLS as PeerRole::Edge.
+# gamja-edge-data (public rustls TLS) and gamja-edge-control (public rustls TLS) over HTTP/2 cluster
+# mTLS as PeerRole::Edge. This stack listens on ports and subnets of its own (data :14443, control
+# :18445); the `gamja up` stack of step 5 runs beside it on the production defaults (:443, :8445).
 #
 #   1. Compile all images' binaries (incl. the `gamja` CLI behind init-storage) ONCE inside the
 #      edge Dockerfile's `toolchain` stage (pinned bookworm Rust image + cmake; the runner's glibc
@@ -10,7 +11,7 @@
 #      The production compose files are used unchanged: the io_uring data-plane services run
 #      under tools/deploy/seccomp/gamja-io_uring.json exactly as in a real Docker >= 25 deployment.
 #   2. init-storage / init-controller, issue one join token per service, `up --wait`.
-#   3. Assert directly against gamja-edge-data (:443) and gamja-edge-control (:8445): one non-5xx
+#   3. Assert directly against gamja-edge-data and gamja-edge-control: one non-5xx
 #      request per API route (DynamoDB ListTables, SQS ListQueues, Lambda ListFunctions, rds-data
 #      ExecuteStatement, OIDC discovery); S3 PUT+GET, a /v2/ manifest read and a WebDAV PROPFIND
 #      answered by their gateways (protocol-shaped bodies/statuses, never the Edge's 404 deny);
@@ -24,6 +25,8 @@
 #      to every Edge-fronted listener is rejected.
 #   4. Exercise the website guides with real sessions, Shield readback, signed S3,
 #      DynamoDB and vector requests, User Portal projections and an OCI range read.
+#   5. Run the whole `gamja up`/`status`/`down` lifecycle while the one-minute Function schedule of
+#      step 4 is due, then prove that the schedule fired and remove it.
 #
 # Env: GAMJA_SMOKE_TARGET_DIR (cargo target dir for the containerized `ci-smoke` build),
 #      GAMJA_SMOKE_CARGO_HOME (isolated CARGO_HOME for the container; must not point inside
