@@ -157,11 +157,24 @@ compile_binaries() {
   fi
 }
 
+wrap_image() {
+  local comp="$1" src="$2" bin="$3" image="$4" note="$5" ctx="${WORK}/img-$1" out="${WORK}/img-$1.log" dpid=""
+  trap '[[ -z "${dpid}" ]] || { kill "${dpid}" 2>/dev/null || true; wait "${dpid}" 2>/dev/null || true; }; exit 143' TERM INT
+  mkdir -p "${ctx}" && cp "${TARGET_DIR}/ci-smoke/${src}" "${ctx}/${bin}"
+  # Keep the ARG header and the real runtime stage; replace only the build stage.
+  awk -v bin="${bin}" '/^FROM .* AS (toolchain|web-build)$/{s=1;next} /^FROM .* AS build$/{print "FROM scratch AS build\nCOPY "bin" /out/"bin;s=1;next} /^FROM .* AS runtime$/{s=0} !s' \
+    "${DOCKER_DIR}/${comp}/Dockerfile" >"${ctx}/Dockerfile"
+  docker build --quiet -t "${image}" "${ctx}" >"${out}" 2>&1 & dpid=$!
+  wait "${dpid}" || { cat "${out}" >&2; return 1; }
+  log "image ${image}${note}"
+}
+
 build_images() {
-  local toolchain="gamja-smoke-toolchain:local" pkgs=() entry comp pkg bin image ctx sccache cache=()
+  local toolchain="gamja-smoke-toolchain:local" pkgs=() wraps=() entry comp pkg bin image sccache cache=() role src note done_pid done_img rc i=0
   for entry in "${COMPONENTS[@]}"; do
-    IFS=: read -r _ pkg _ <<<"${entry}"
+    IFS=: read -r comp pkg bin image <<<"${entry}"
     [[ " ${pkgs[*]-} " == *" ${pkg} "* ]] || pkgs+=(--package "${pkg}")
+    wraps+=("${comp}|${bin}|${bin}|${image}|")
   done
   # The edge Dockerfile's `toolchain` stage is the pinned Rust image plus the native build deps
   # (cmake for pingora's libz-ng-sys); it is a superset of every other component's build stage.
@@ -193,37 +206,20 @@ build_images() {
     -w /source "${toolchain}" bash -c "set -euo pipefail
       $(declare -f compile_binaries)
       compile_binaries \"\$@\"" smoke-build "${GATEWAY_ROLES[*]}" "${pkgs[@]}"
-  for entry in "${COMPONENTS[@]}"; do
-    IFS=: read -r comp pkg bin image <<<"${entry}"
-    ctx="${WORK}/img-${comp}"
-    mkdir -p "${ctx}"
-    cp "${TARGET_DIR}/ci-smoke/${bin}" "${ctx}/${bin}"
-    # Keep the ARG header and the real runtime stage; replace only the build stage.
-    awk -v bin="${bin}" '
-      /^FROM .* AS toolchain$/ { skip=1; next }
-      /^FROM .* AS build$/ { print "FROM scratch AS build"; print "COPY " bin " /out/" bin; skip=1; next }
-      /^FROM .* AS runtime$/ { skip=0 }
-      /^FROM .* AS web-build$/ { skip=1; next }
-      !skip { print }
-    ' "${DOCKER_DIR}/${comp}/Dockerfile" >"${ctx}/Dockerfile"
-    docker build --quiet -t "${image}" "${ctx}" >/dev/null
-    log "image ${image}"
-  done
-  for role in "${GATEWAY_ROLES[@]}"; do
-    comp="gw-${role}"
-    image="gamja-${comp}:local"
-    ctx="${WORK}/img-${comp}"
-    mkdir -p "${ctx}"
-    cp "${TARGET_DIR}/ci-smoke/gamja-gateway-${role}" "${ctx}/gamja-gateway"
-    awk -v bin="gamja-gateway" '
-      /^FROM .* AS toolchain$/ { skip=1; next }
-      /^FROM .* AS build$/ { print "FROM scratch AS build"; print "COPY " bin " /out/" bin; skip=1; next }
-      /^FROM .* AS runtime$/ { skip=0 }
-      /^FROM .* AS web-build$/ { skip=1; next }
-      !skip { print }
-    ' "${DOCKER_DIR}/${comp}/Dockerfile" >"${ctx}/Dockerfile"
-    docker build --quiet -t "${image}" "${ctx}" >/dev/null
-    log "image ${image} (isolated feature: ${role})"
+  for role in "${GATEWAY_ROLES[@]}"; do wraps+=("gw-${role}|gamja-gateway-${role}|gamja-gateway|gamja-gw-${role}:local| (isolated feature: ${role})"); done
+  # Relies on Bash >= 5.1 (`wait -n -p`, associative arrays) on the runner.
+  local -A wrap_images=()
+  while ((i < ${#wraps[@]} || ${#wrap_images[@]} > 0)); do
+    while ((i < ${#wraps[@]} && ${#wrap_images[@]} < 4)); do
+      IFS='|' read -r comp src bin image note <<<"${wraps[i++]}"
+      wrap_image "${comp}" "${src}" "${bin}" "${image}" "${note}" & wrap_images[$!]="${image}"
+    done
+    rc=0; wait -n -p done_pid "${!wrap_images[@]}" || rc=$?
+    done_img="${wrap_images[${done_pid}]}"; unset "wrap_images[${done_pid}]"
+    if ((rc != 0)); then
+      ((${#wrap_images[@]} == 0)) || { kill "${!wrap_images[@]}" 2>/dev/null || true; wait "${!wrap_images[@]}" 2>/dev/null || true; }
+      fail "image ${done_img} build failed"
+    fi
   done
 }
 
