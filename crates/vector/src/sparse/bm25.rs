@@ -112,7 +112,7 @@ impl PostingBlock {
         self.doc_ids.is_empty()
     }
 
-    fn set_bounds(&mut self, max_tf: f32, min_dl: u32, avg_dl: f32, params: Bm25Params) {
+    fn set_bounds(&mut self, (max_tf, min_dl): (f32, u32), avg_dl: f32, params: Bm25Params) {
         self.max_doc_id = self.doc_ids[self.len() - 1];
         self.max_tf = max_tf;
         self.min_doc_len = min_dl;
@@ -121,17 +121,16 @@ impl PostingBlock {
     }
 
     // Collect extrema before publishing edits so a failed read leaves the list intact.
-    fn extrema_except<E>(
+    fn extrema<E>(
         &self,
-        excluded: u64,
+        range: std::ops::Range<usize>,
+        skip: Option<u64>,
         lookup: &mut impl FnMut(u64) -> std::result::Result<u32, E>,
     ) -> std::result::Result<(f32, u32), E> {
-        let mut max_tf = 0.0_f32;
-        let mut min_dl = u32::MAX;
-        for (&id, &tf) in self.doc_ids.iter().zip(&self.weights) {
-            if id != excluded {
-                max_tf = max_tf.max(tf);
-                min_dl = min_dl.min(lookup(id)?.max(1));
+        let (mut max_tf, mut min_dl) = (0.0_f32, u32::MAX);
+        for (&id, &tf) in self.doc_ids[range.clone()].iter().zip(&self.weights[range]) {
+            if skip != Some(id) {
+                (max_tf, min_dl) = (max_tf.max(tf), min_dl.min(lookup(id)?.max(1)));
             }
         }
         Ok((max_tf, min_dl))
@@ -149,6 +148,18 @@ impl PostingBlock {
     pub fn dot_upper_bound(&self) -> f32 {
         self.max_tf * BOUND_EPSILON
     }
+}
+
+fn split_vec<T: Copy>(src: &mut Vec<T>, split: usize, pos: usize, val: T) -> Vec<T> {
+    let mut right = Vec::with_capacity(BLOCK_SIZE + 1 - BLOCK_SIZE / 2);
+    right.extend_from_slice(&src[split..pos.max(split)]);
+    right.extend((pos >= BLOCK_SIZE / 2).then_some(val));
+    right.extend_from_slice(&src[pos.max(split)..]);
+    src.truncate(split);
+    if pos < BLOCK_SIZE / 2 {
+        src.insert(pos, val);
+    }
+    right
 }
 
 /// Inverted posting list partitioned into blocks of up to 128 documents.
@@ -171,9 +182,8 @@ impl PostingList {
         mut lookup: impl FnMut(u64) -> Result<u32>,
     ) -> Result<()> {
         if !weight.is_finite() || weight <= 0.0 {
-            return Err(Error::InvalidArgument(
-                "sparse posting weight must be finite and positive".into(),
-            ));
+            let msg = "sparse posting weight must be finite and positive";
+            return Err(Error::InvalidArgument(msg.into()));
         }
         let dl = doc_len.max(1);
         let index = if self.blocks.last().is_none_or(|b| b.max_doc_id < doc_id) {
@@ -185,48 +195,38 @@ impl PostingList {
             self.blocks.partition_point(|b| b.max_doc_id < doc_id)
         };
         let block = &mut self.blocks[index];
-        let position = if block.is_empty() || doc_id > block.max_doc_id {
+        let pos = match if block.is_empty() || doc_id > block.max_doc_id {
             Err(block.len())
         } else {
             block.doc_ids.binary_search(&doc_id)
-        };
-        let pos = match position {
+        } {
             Ok(pos) => {
-                let (tf, len) = block.extrema_except(doc_id, &mut lookup)?;
+                let (tf, len) = block.extrema(0..block.len(), Some(doc_id), &mut lookup)?;
                 block.weights[pos] = weight;
-                block.set_bounds(tf.max(weight), len.min(dl), avg_dl, params);
+                block.set_bounds((tf.max(weight), len.min(dl)), avg_dl, params);
                 return Ok(());
             }
             Err(pos) => pos,
         };
         if block.len() == BLOCK_SIZE {
-            // Stage only the full block until both halves have been read.
-            let mut left = block.clone();
-            left.doc_ids.insert(pos, doc_id);
-            left.weights.insert(pos, weight);
-            let mid = left.len() / 2;
+            let in_right = usize::from(pos >= BLOCK_SIZE / 2);
+            let split = BLOCK_SIZE / 2 - (1 - in_right);
+            let mut ext = [
+                block.extrema(0..split, None, &mut lookup)?,
+                block.extrema(split..BLOCK_SIZE, None, &mut lookup)?,
+            ];
+            ext[in_right] = (ext[in_right].0.max(weight), ext[in_right].1.min(dl));
             let mut right = PostingBlock::new();
-            right.doc_ids = left.doc_ids.split_off(mid);
-            right.weights = left.weights.split_off(mid);
-            for half in [&mut left, &mut right] {
-                let (tf, len) = half.extrema_except(doc_id, &mut lookup)?;
-                if half.doc_ids.binary_search(&doc_id).is_ok() {
-                    half.set_bounds(tf.max(weight), len.min(dl), avg_dl, params);
-                } else {
-                    half.set_bounds(tf, len, avg_dl, params);
-                }
-            }
-            *block = left;
+            right.doc_ids = split_vec(&mut block.doc_ids, split, pos, doc_id);
+            right.weights = split_vec(&mut block.weights, split, pos, weight);
+            block.set_bounds(ext[0], avg_dl, params);
+            right.set_bounds(ext[1], avg_dl, params);
             self.blocks.insert(index + 1, right);
         } else {
             block.doc_ids.insert(pos, doc_id);
             block.weights.insert(pos, weight);
-            block.set_bounds(
-                block.max_tf.max(weight),
-                block.min_doc_len.min(dl),
-                avg_dl,
-                params,
-            );
+            let ext = (block.max_tf.max(weight), block.min_doc_len.min(dl));
+            block.set_bounds(ext, avg_dl, params);
         }
         self.doc_freq += 1;
         Ok(())
@@ -251,10 +251,10 @@ impl PostingList {
         if block.len() == 1 {
             self.blocks.remove(index);
         } else {
-            let (tf, len) = block.extrema_except(doc_id, &mut lookup)?;
+            let ext = block.extrema(0..block.len(), Some(doc_id), &mut lookup)?;
             block.doc_ids.remove(pos);
             block.weights.remove(pos);
-            block.set_bounds(tf, len, avg_dl, params);
+            block.set_bounds(ext, avg_dl, params);
         }
         self.doc_freq -= 1;
         Ok(())

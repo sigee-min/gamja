@@ -504,7 +504,7 @@ fn check_ranked_searches<K: Ord + std::fmt::Debug>(key: impl Fn(u64) -> K) {
     let score = |id: u64| (if id < 40 { 6 + id % 2 } else { 1 + id % 7 }) as f32;
     let mut lists = [PostingList::default(), PostingList::default()];
     let mut index = MultiVectorIndex::new(1, MultiVectorCompression::ExactF32).unwrap();
-    for id in 0..600 {
+    for id in (0..600).map(|i| (i * 173) % 600) {
         let (split, params) = ((id % 3) as f32 / 4.0, Bm25Params::default());
         for (list, weight) in lists.iter_mut().zip([score(id) - split, split]) {
             if weight > 0.0 {
@@ -591,4 +591,34 @@ fn ranked_searches_match_a_full_sort_and_reuse_their_scratch() {
     struct Owned(Vec<u8>); // neither Clone nor Copy
     check_ranked_searches(|id| 1000 - id); // later documents win ties
     check_ranked_searches(|id| Owned((id * 389 % 601).to_be_bytes().to_vec()));
+    let (dl, e) = (|d: u64| 20 + ((d * 17 + 3) % 41) as u32, || Error::NotFound);
+    let (p, mut base) = (Bm25Params::default(), PostingList::default());
+    for (id, w) in (0..128u64).map(|i| (2 * i + 10, 1.0 + ((i * 7 + 1) % 13) as f32 * 0.25)) {
+        base.upsert(id, w, dl(id), 40.0, p, |d| Ok(dl(d))).unwrap();
+    }
+    for (id, wl, lo) in [
+        (1u64, 0x4000_0d8cu32, 0xe869c1dae1ceedba607495eb70fb1d4cu128),
+        (135, 0x4000_0d8c, 0xdf381b3e9e3300a2ef4a0a22ba6cc3f4),
+        (137, 0x3fed_2308, 0x0499d67ca76d7b739f05c8a572af22c6),
+        (139, 0x3fed_2308, 0xf1e32709097cdad8c5b491b8f4838f16),
+        (263, 0x3fed_2308, 0x3967c72e97d214e3e8628f0fb5f3b9c9),
+    ] {
+        let mut l = base.clone();
+        l.blocks.reserve(1);
+        let (ptr, cap) = (l.blocks[0].doc_ids.as_ptr(), l.blocks[0].doc_ids.capacity());
+        for f in 0..=128 {
+            let mut s = Vec::with_capacity(128);
+            let mut lk = |d| (s.push(d), s.len() <= f).1.then(|| dl(d)).ok_or_else(e);
+            let (r, a) = count_thread_allocations(|| l.upsert(id, 5.5, 11, 40.0, p, &mut lk));
+            assert!(r.is_ok() == (f == 128) && s == base.blocks[0].doc_ids[..=f.min(127)]);
+            assert!((f < 128 && l == base) || (f == 128 && a == 2));
+        }
+        let enc = vector::sparse::encode_posting_list(7, &l).unwrap();
+        assert!((l.blocks[0].doc_ids.as_ptr(), l.blocks[0].doc_ids.capacity()) == (ptr, cap));
+        assert!((l.blocks[0].len(), l.blocks[1].len(), l.doc_freq) == (64, 65, 129));
+        assert!(l.blocks[0].block_max_score.to_bits() == wl && enc[1628..1644] == lo.to_le_bytes());
+    }
+    assert!(base.upsert(136, 0.0, 11, 40.0, p, |_| panic!()).is_err() && base.doc_freq == 128);
+    assert!(base.upsert(136, 6.0, 9, 40.0, p, |d| Ok(dl(d))).is_ok() && base.doc_freq == 128);
+    assert!(base.upsert(300, 2.0, 15, 40.0, p, |_| panic!()).is_ok() && base.doc_freq == 129);
 }
