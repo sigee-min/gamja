@@ -91,14 +91,9 @@ pub struct AssembleInput<'a> {
 
 impl Tier2EvidenceDossier {
     /// Assemble a scrubbed Tier-2 evidence dossier from `ClusterBackend` metadata,
-    /// preflight `EvidenceBundle`, `ClusterFeatureVector`, and `MaintenanceConflictGuard`,
-    /// then seal it with a canonical BLAKE3 `evidence_hash`.
-    pub async fn assemble(input: AssembleInput<'_>) -> Self {
-        let marker = input.maintenance.active_for_alert(input.alert);
-        Self::assemble_resolved(input, marker).await
-    }
-
-    pub(in crate::decision) async fn assemble_resolved(
+    /// preflight `EvidenceBundle`, `ClusterFeatureVector`, and the maintenance `marker`
+    /// of the alert, then seal it with a canonical BLAKE3 `evidence_hash`.
+    pub(in crate::decision) async fn assemble(
         input: AssembleInput<'_>,
         marker: Option<&crate::MaintenanceMarker>,
     ) -> Self {
@@ -134,28 +129,13 @@ impl Tier2EvidenceDossier {
             rollback_plan: scrub_text_bounded(input.rollback_plan, MAX_DOSSIER_TEXT_BYTES),
             evidence_hash: String::new(),
         };
-        digest::seal_assembled(&mut dossier);
+        digest::seal(&mut dossier);
         dossier
-    }
-
-    /// Scrub all fields in a single deterministic pass and compute the canonical BLAKE3
-    /// hex digest of the scrubbed dossier JSON (with `evidence_hash` excluded).
-    pub fn scrub_and_seal(&mut self) {
-        digest::scrub_and_seal(self);
-    }
-
-    /// Compute the canonical BLAKE3 hex digest over the dossier JSON with `evidence_hash` empty.
-    pub fn compute_evidence_hash(&self) -> String {
-        digest::compute_evidence_hash(self)
-    }
-
-    /// Verify that `self.evidence_hash` matches the canonical BLAKE3 digest of this dossier.
-    pub fn verify_evidence_hash(&self) -> bool {
-        digest::verify_evidence_hash(self)
     }
 
     /// Return a scrubbed `serde_json::Value` representation safe for outbound Decision AI prompts.
     pub fn to_scrubbed_json(&self) -> serde_json::Value {
-        digest::to_scrubbed_json(self)
+        let value = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        scrub_json_value(&value).0
     }
 }

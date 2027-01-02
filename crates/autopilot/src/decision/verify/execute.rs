@@ -27,7 +27,7 @@ pub(in crate::decision) async fn issue_tier2_card(
             blast_radius,
             rollback_hint: policy_rb,
         } => {
-            let dossier = Tier2EvidenceDossier::assemble_resolved(
+            let dossier = Tier2EvidenceDossier::assemble(
                 AssembleInput {
                     alert: ctx.alert,
                     action: &gated,

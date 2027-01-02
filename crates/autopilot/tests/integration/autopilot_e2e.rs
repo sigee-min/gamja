@@ -931,8 +931,11 @@ async fn decision_ai_tier2_approve_reject_fallbacks_circuit_breaker_and_modes() 
     let card = &d.cards[0];
     let dossier = card.dossier.as_ref().unwrap();
     let rev = card.ai_review.as_ref().unwrap();
+    let mut unsealed = dossier.clone();
+    unsealed.evidence_hash.clear();
+    let digest = blake3::hash(&serde_json::to_vec(&unsealed).unwrap());
     assert!(
-        dossier.verify_evidence_hash()
+        dossier.evidence_hash == digest.to_hex().as_str()
             && dossier.cluster_summary.term == 9
             && dossier.cluster_summary.revision == 128
     );
