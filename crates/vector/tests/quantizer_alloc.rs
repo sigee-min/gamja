@@ -18,7 +18,7 @@ use vector::{
     Int8ScalarQuantizer, MultiVectorCompression, MultiVectorIndex, MultiVectorSearchScratch,
     PreparedQuery, Quantizer, QuantizerKind, QueryLut4, WandSearchScratch,
     fastscan::{fastscan32_lut_blocks, fastscan32_lut_blocks_batch, fastscan64_lut_blocks},
-    make_quantizer,
+    make_quantizer, simd,
     sparse::{PostingList, SparseScoreMode, wand_search_lists_with_df_and_scratch},
 };
 
@@ -485,6 +485,16 @@ fn float_formats_keep_bits_refusals_and_warm_buffers() {
         assert_eq!(score(&code), scores[0], "prepared query changed");
         let short = AssertUnwindSafe(|| score(&code[..size / dim * (dim - 1)]));
         assert!(catch_unwind(short).is_err(), "scored a short code");
+    }
+    let (a, b) = (deterministic_vec(67, 11), deterministic_vec(67, 13));
+    for (o, n) in (0..4).flat_map(|o| [0, 1, 7, 8, 9, 15, 16, 17, 31, 33, 63].map(|n| (o, n))) {
+        let (sa, sb) = (&a[o..o + n], &b[o..o + n]);
+        let ok = |g: f32, w: f32| assert!((g - w).abs() <= 1e-5 * (1.0 + w.abs()));
+        ok(simd::dot_f32(sa, sb), simd::dot_f32_scalar(sa, sb));
+        ok(
+            simd::l2_squared_f32(sa, sb),
+            simd::l2_squared_f32_scalar(sa, sb),
+        );
     }
 }
 
