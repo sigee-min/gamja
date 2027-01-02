@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import ExitStack
 import io
 import tarfile
 import threading
@@ -48,76 +47,181 @@ from runner import (
 )
 
 
-def partition_archive(source, workspace, archives, specs, plan, staged, spawned):
-    """Route one nextest stream into the existing per-job transport artifacts."""
+def _cargo_metadata(workspace: pathlib.Path, env: dict[str, str]) -> bytes:
+    """Capture workspace cargo metadata for nextest archive reuse."""
+    return subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--locked"],
+        cwd=str(workspace),
+        env=env,
+    )
+
+
+def _iter_tree(root: pathlib.Path, prefix: str) -> list[tuple[pathlib.Path, str]]:
+    """Collect regular files and symlinks under `root` in deterministic order."""
+    if not root.is_dir():
+        return []
+    entries: list[tuple[pathlib.Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        base = pathlib.Path(dirpath)
+        rel_dir = base.relative_to(root)
+        for name in list(dirnames):
+            entry = base / name
+            if entry.is_symlink():
+                dirnames.remove(name)
+                rel = name if rel_dir == pathlib.Path(".") else f"{rel_dir}/{name}"
+                entries.append((entry, f"{prefix}/{rel}"))
+        for name in filenames:
+            entry = base / name
+            rel = name if rel_dir == pathlib.Path(".") else f"{rel_dir}/{name}"
+            entries.append((entry, f"{prefix}/{rel}"))
+    return entries
+
+
+def _stdlib_entries(build_meta: dict) -> list[tuple[pathlib.Path, str]]:
+    """Collect Rust standard library shared objects nextest stores under target/nextest/libdirs/."""
+    platforms = build_meta.get("platforms") or {}
+    libdirs: list[tuple[dict, str]] = []
+    if isinstance(platforms.get("host"), dict):
+        libdirs.append((platforms["host"].get("libdir") or {}, "target/nextest/libdirs/host"))
+    for idx, target in enumerate(platforms.get("targets") or []):
+        if isinstance(target, dict):
+            libdirs.append((target.get("libdir") or {}, f"target/nextest/libdirs/target/{idx}"))
+    entries: list[tuple[pathlib.Path, str]] = []
+    for libdir, prefix in libdirs:
+        if libdir.get("status") != "available" or not libdir.get("path"):
+            continue
+        root = pathlib.Path(libdir["path"])
+        if not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir()):
+            if (entry.name.startswith("libstd-") and entry.suffix in (".so", ".dylib")) or (
+                entry.name.startswith("std-") and entry.suffix == ".dll"
+            ):
+                entries.append((entry, f"{prefix}/{entry.name}"))
+    return entries
+
+
+def write_shard_archives(data, cargo_meta, workspace, archives, specs, plan, staged, spawned):
+    """Write per-job nextest archives directly from disk, compressing each shard's bytes once."""
     hotpath = plan["scope"]["metrics_hotpath"]
     selected = [set() for _ in archives]
     expected = targets.binary_ids(targets.selected_targets(plan["scope"]))
-    with ExitStack() as stack:
-        reader = stack.enter_context(subprocess.Popen(["zstd", "-dc", source], stdout=subprocess.PIPE))
-        writers = []
+    rust = data["rust-binaries"]
+    if rust.keys() != expected:
+        raise ValueError(f"unexpected or missing archive targets: {sorted(expected ^ rust.keys())}")
+    missing = stage_binaries(workspace, data, staged, spawned)
+    if missing:
+        raise ValueError("missing staged binaries: " + ", ".join(missing))
+    missing_tests = sorted(
+        str(pathlib.Path(meta["binary-path"]).relative_to(workspace))
+        for meta in rust.values()
+        if not pathlib.Path(meta["binary-path"]).is_file()
+    )
+    if missing_tests:
+        raise ValueError(f"missing test executables: {missing_tests}")
 
-        def expire():
-            for process in (reader, *writers):
+    built = {key: meta["binary-name"] for key, meta in rust.items()}
+    build_meta = data["rust-build-meta"]
+    non_test = build_meta.get("non-test-binaries", {})
+    all_packages = {meta["package-id"] for meta in rust.values()}
+    out_dirs = {
+        pkg: rel for pkg, rel in build_meta.get("build-script-out-dirs", {}).items()
+        if pkg in all_packages
+    }
+    shared_entries: list[tuple[pathlib.Path, str]] = []
+    seen_shared: set[str] = set()
+    for rel in sorted({*out_dirs.values(), *build_meta.get("linked-paths", ())}):
+        for entry, arcname in _iter_tree(workspace / "target" / rel, f"target/{rel}"):
+            if arcname not in seen_shared:
+                seen_shared.add(arcname)
+                shared_entries.append((entry, arcname))
+    for entry, arcname in _stdlib_entries(build_meta):
+        if arcname not in seen_shared:
+            seen_shared.add(arcname)
+            shared_entries.append((entry, arcname))
+
+    threads = max(1, min(4, runner_cpus() // max(1, len(plan["active_jobs"]))))
+    writers: list[subprocess.Popen] = []
+    writers_lock = threading.Lock()
+    worker_errors: list[BaseException] = []
+
+    def write_one(job: int) -> None:
+        i = job - 1
+        keys = {unit.split(":")[0] for unit in plan["assignments"][i]}
+        binaries = {bid: rust[bid] for bid, name in built.items()
+                    if any(k in keys for k in binary_archive_keys(bid, name, metrics_hotpath=hotpath))}
+        selected[i] = set(binaries)
+        packages = {b["package-id"] for b in binaries.values()}
+        meta = {**build_meta, "non-test-binaries": {
+            pkg: bins for pkg, bins in non_test.items() if pkg in packages}}
+        if "build-script-out-dirs" in build_meta:
+            meta["build-script-out-dirs"] = out_dirs
+        payload = json.dumps({"rust-build-meta": meta, "rust-binaries": binaries}).encode()
+        seen: set[str] = set()
+        try:
+            with subprocess.Popen(
+                ["zstd", "-q", "--long", f"-T{threads}", "-o", archives[i]], stdin=subprocess.PIPE
+            ) as writer:
+                with writers_lock:
+                    writers.append(writer)
+                with tarfile.open(fileobj=writer.stdin, mode="w|", bufsize=65536, copybufsize=65536) as out:
+                    for name, content in (
+                        ("target/nextest/binaries-metadata.json", payload),
+                        ("target/nextest/cargo-metadata.json", cargo_meta),
+                    ):
+                        header = tarfile.TarInfo(name)
+                        header.size = len(content)
+                        out.addfile(header, io.BytesIO(content))
+                        seen.add(name)
+                    if CI_BINS_DIR.removeprefix("target/") in specs[i]["includes"]:
+                        out.add(workspace / CI_BINS_DIR, arcname=CI_BINS_DIR)
+                        seen.add(CI_BINS_DIR)
+                        for _, arcname in _iter_tree(workspace / CI_BINS_DIR, CI_BINS_DIR):
+                            seen.add(arcname)
+                    for bid in sorted(binaries):
+                        src = pathlib.Path(binaries[bid]["binary-path"])
+                        arcname = str(src.relative_to(workspace))
+                        if arcname not in seen:
+                            seen.add(arcname)
+                            out.add(src, arcname=arcname, recursive=False)
+                    for pkg, bins in non_test.items():
+                        for b in bins:
+                            rel = b["path"]
+                            if pkg in packages or rel in specs[i]["includes"]:
+                                arcname = f"target/{rel}"
+                                if arcname not in seen:
+                                    seen.add(arcname)
+                                    out.add(workspace / "target" / rel, arcname=arcname, recursive=False)
+                    for entry, arcname in shared_entries:
+                        if arcname not in seen:
+                            seen.add(arcname)
+                            out.add(entry, arcname=arcname, recursive=False)
+        except BaseException as exc:
+            with writers_lock:
+                worker_errors.append(exc)
+
+    def expire() -> None:
+        with writers_lock:
+            for process in writers:
                 process.kill()
 
-        timer = threading.Timer(plan["phase_seconds"]["archive"], expire)
-        timer.start()
-        stack.callback(timer.join)
-        stack.callback(timer.cancel)
-        stream = stack.enter_context(tarfile.open(fileobj=reader.stdout, mode="r|", bufsize=1024**2))
-        first = stream.next()
-        if first is None or first.name != "target/nextest/binaries-metadata.json":
-            raise ValueError("missing leading nextest metadata")
-        data = json.load(stream.extractfile(first))
-        rust = data["rust-binaries"]
-        if rust.keys() != expected:
-            raise ValueError(f"unexpected or missing archive targets: {sorted(expected ^ rust.keys())}")
-        missing = stage_binaries(workspace, data, staged, spawned)
-        if missing:
-            raise ValueError("missing staged binaries: " + ", ".join(missing))
-        built = {key: meta["binary-name"] for key, meta in rust.items()}
-        paths = {str(pathlib.Path(meta["binary-path"]).relative_to(workspace)): key for key, meta in rust.items()}
-        non_test = data["rust-build-meta"]["non-test-binaries"]
-        executables = {"target/" + b["path"]: pkg for pkg, bins in non_test.items() for b in bins}
-        outputs = {}
-        threads = max(1, min(4, runner_cpus() // max(1, len(plan["active_jobs"]))))
-        for job in plan["active_jobs"]:
-            i = job - 1
-            keys = {unit.split(":")[0] for unit in plan["assignments"][i]}
-            binaries = {bid: rust[bid] for bid, name in built.items()
-                        if any(k in keys for k in binary_archive_keys(bid, name, metrics_hotpath=hotpath))}
-            selected[i] = set(binaries)
-            packages = {b["package-id"] for b in binaries.values()}
-            meta = {**data["rust-build-meta"], "non-test-binaries": {
-                pkg: bins for pkg, bins in non_test.items() if pkg in packages}}
-            payload = json.dumps({"rust-build-meta": meta, "rust-binaries": binaries}).encode()
-            writer = stack.enter_context(subprocess.Popen(
-                ["zstd", "-q", "--long", f"-T{threads}", "-o", archives[i]], stdin=subprocess.PIPE))
-            writers.append(writer)
-            # Match tar copy and stream blocks so each write flushes without rebuilding a MiB buffer.
-            out = stack.enter_context(tarfile.open(fileobj=writer.stdin, mode="w|", bufsize=65536, copybufsize=65536))
-            header = tarfile.TarInfo(first.name)
-            header.size = len(payload)
-            out.addfile(header, io.BytesIO(payload))
-            outputs[i] = out, packages
-            if CI_BINS_DIR.removeprefix("target/") in specs[i]["includes"]:
-                out.add(workspace / CI_BINS_DIR, arcname=CI_BINS_DIR)
-        pending = set(paths)
-        while member := stream.next():
-            pending.discard(member.name)
-            recipients = [out for i, (out, packages) in outputs.items()
-                          if (member.name not in paths or paths[member.name] in selected[i])
-                          and (member.name not in executables or executables[member.name] in packages
-                               or member.name.removeprefix("target/") in specs[i]["includes"])]
-            if recipients:
-                payload = stream.extractfile(member).read() if member.isfile() else None
-                for out in recipients:
-                    out.addfile(member, io.BytesIO(payload) if payload is not None else None)
-        reader.stdout.read()
-        if pending:
-            raise ValueError(f"missing test executables: {sorted(pending)}")
-    if reader.returncode or any(w.returncode for w in writers):
+    timer = threading.Timer(plan["phase_seconds"]["archive"], expire)
+    timer.start()
+    try:
+        worker_threads = [threading.Thread(target=write_one, args=(job,)) for job in plan["active_jobs"]]
+        for t in worker_threads:
+            t.start()
+        for t in worker_threads:
+            t.join()
+    finally:
+        timer.cancel()
+        timer.join()
+
+    if worker_errors:
+        raise worker_errors[0]
+    if any(w.returncode for w in writers):
         raise ValueError("archive compression failed")
     return data, built, selected
 
@@ -179,7 +283,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     shutil.rmtree(stage_root, ignore_errors=True)
     work = workspace / "target" / "ci-archive"
     work.mkdir(parents=True, exist_ok=True)
-    archive = work / "selected.tar.zst"
+    binaries_meta = work / "binaries-metadata.json"
     specs = [shard_archive_spec(units, metrics_hotpath=hotpath, staged=bool(staged))
              for units in plan["assignments"]]
     archives = [workspace / shard_stage_dir(j) / ARCHIVE_FILE for j in range(1, TEST_JOBS + 1)]
@@ -204,26 +308,30 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     graph = ["--locked", "--cargo-profile", CI_CARGO_PROFILE, *targets.cargo_flags(scope),
              "--config-file", str(tiers.CONFIG)]
     if build_packages:
-        archive.unlink(missing_ok=True)
+        binaries_meta.unlink(missing_ok=True)
         if runner.phase(
             "build tests",
-            ["cargo", "nextest", "archive", *graph, "-E", targets.binary_filter(targets.selected_targets(scope)),
-             "--archive-file", str(archive), "--zstd-level=-5"],
-            env=env, cwd=str(workspace),
+            ["cargo", "nextest", "list", *graph, "-E", targets.binary_filter(targets.selected_targets(scope)),
+             "--list-type", "binaries-only", "--message-format", "json"],
+            env=env, cwd=str(workspace), stdout_path=str(binaries_meta),
         ):
             failed.append("build tests")
         else:
             try:
                 started = time.monotonic()
-                data, built, selected = partition_archive(archive, workspace, archives, specs, plan, staged, spawned)
-                print(f"Partitioned nextest archive in {time.monotonic() - started:.2f}s", flush=True)
+                data = json.loads(binaries_meta.read_text(encoding="utf-8"))
+                cargo_meta = _cargo_metadata(workspace, env)
+                data, built, selected = write_shard_archives(
+                    data, cargo_meta, workspace, archives, specs, plan, staged, spawned
+                )
+                print(f"Archived shards directly in {time.monotonic() - started:.2f}s", flush=True)
                 proof.extend(archive_partition_errors(plan, built, selected, build_only=build_only, metrics_hotpath=hotpath))
                 shard_bytes = [a.stat().st_size if a.exists() else 0 for a in archives]
                 sizes = content_key_sizes(data, workspace / "target", path_bytes, metrics_hotpath=hotpath)
-            except (OSError, ValueError, KeyError, tarfile.TarError) as exc:
+            except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as exc:
                 proof.append(f"cannot verify archive inventory: {exc}")
             finally:
-                archive.unlink(missing_ok=True)
+                binaries_meta.unlink(missing_ok=True)
     if proof:
         for err in proof:
             print(f"ARCHIVE PARTITION PROOF FAILED: {err}", file=sys.stderr)
