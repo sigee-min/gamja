@@ -149,12 +149,19 @@ pub fn encode(
             37 => out.string(&attrs.gid.to_string()),
             45 => out.u64(attrs.size),
             47 => time(&mut out, attrs.atime),
-            51 => out.fixed(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            51 => time(
+                &mut out,
+                FileTime {
+                    seconds: 0,
+                    nanos: 1,
+                },
+            ),
             52 => time(&mut out, attrs.ctime),
             53 => time(&mut out, attrs.mtime),
             _ => return Err(NfsError(ATTRNOTSUPP)),
         }
     }
+    // The length goes into its place in front of the values, as an XDR opaque would write it.
     let len = out.bytes.len() - start;
     let wire_len = u32::try_from(len).map_err(|_| NfsError(SERVERFAULT))?;
     out.bytes[start - 4..start].copy_from_slice(&wire_len.to_be_bytes());
