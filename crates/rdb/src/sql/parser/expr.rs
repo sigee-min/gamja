@@ -52,7 +52,7 @@ impl Parser<'_> {
     }
 
     fn parse_comparison(&mut self) -> RdbResult<Expr> {
-        let mut left = self.parse_concat()?;
+        let mut left = self.parse_binary(1)?;
         loop {
             if self.consume_kw("IS") {
                 let negated = self.consume_kw("NOT");
@@ -115,9 +115,9 @@ impl Parser<'_> {
             }
 
             if self.consume_kw("BETWEEN") {
-                let low = self.parse_concat()?;
+                let low = self.parse_binary(1)?;
                 self.expect_kw("AND")?;
-                let high = self.parse_concat()?;
+                let high = self.parse_binary(1)?;
                 left = Expr::Between {
                     expr: Box::new(left),
                     low: Box::new(low),
@@ -132,7 +132,7 @@ impl Parser<'_> {
                     self.tokens.get(self.pos.saturating_sub(1)),
                     Some(Token::Ident(s)) if s.eq_ignore_ascii_case("ILIKE")
                 );
-                let right = self.parse_concat()?;
+                let right = self.parse_binary(1)?;
                 let mut node = Expr::Binary {
                     left: Box::new(left),
                     op: if is_ilike {
@@ -162,7 +162,7 @@ impl Parser<'_> {
                 _ => break,
             };
             self.advance();
-            let right = self.parse_concat()?;
+            let right = self.parse_binary(1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
@@ -172,76 +172,29 @@ impl Parser<'_> {
         Ok(left)
     }
 
-    fn parse_concat(&mut self) -> RdbResult<Expr> {
-        let mut left = self.parse_additive()?;
-        loop {
-            let op = match self.peek() {
-                Token::Concat => BinaryOp::Concat,
-                Token::VecL2 => BinaryOp::VecL2,
-                Token::VecCosine => BinaryOp::VecCosine,
-                Token::VecInner => BinaryOp::VecInner,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_additive()?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_additive(&mut self) -> RdbResult<Expr> {
-        let mut left = self.parse_multiplicative()?;
-        loop {
-            let op = match self.peek() {
-                Token::Plus => BinaryOp::Add,
-                Token::Minus => BinaryOp::Sub,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_multiplicative()?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_multiplicative(&mut self) -> RdbResult<Expr> {
-        let mut left = self.parse_json_arrow()?;
-        loop {
-            let op = match self.peek() {
-                Token::Star => BinaryOp::Mul,
-                Token::Slash => BinaryOp::Div,
-                Token::Percent => BinaryOp::Mod,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_json_arrow()?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_json_arrow(&mut self) -> RdbResult<Expr> {
+    /// Fold binary operators that bind at least as tightly as `min`; equal strengths fold left.
+    fn parse_binary(&mut self, min: u8) -> RdbResult<Expr> {
         let mut left = self.parse_unary()?;
         loop {
-            let op = match self.peek() {
-                Token::Arrow => BinaryOp::JsonArrow,
-                Token::ArrowText => BinaryOp::JsonArrowText,
+            let (op, strength) = match self.peek() {
+                Token::Concat => (BinaryOp::Concat, 1),
+                Token::VecL2 => (BinaryOp::VecL2, 1),
+                Token::VecCosine => (BinaryOp::VecCosine, 1),
+                Token::VecInner => (BinaryOp::VecInner, 1),
+                Token::Plus => (BinaryOp::Add, 2),
+                Token::Minus => (BinaryOp::Sub, 2),
+                Token::Star => (BinaryOp::Mul, 3),
+                Token::Slash => (BinaryOp::Div, 3),
+                Token::Percent => (BinaryOp::Mod, 3),
+                Token::Arrow => (BinaryOp::JsonArrow, 4),
+                Token::ArrowText => (BinaryOp::JsonArrowText, 4),
                 _ => break,
             };
+            if strength < min {
+                break;
+            }
             self.advance();
-            let right = self.parse_unary()?;
+            let right = self.parse_binary(strength + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
