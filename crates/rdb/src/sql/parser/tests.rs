@@ -1,5 +1,5 @@
 use super::super::ast::{Expr, SelectItem};
-use super::{Statement, parse_sql};
+use super::{Statement, parse_expr_str, parse_sql};
 use contracts::rdb::{RdbColumnType, RdbErrorCode};
 
 #[test]
@@ -378,4 +378,64 @@ fn rejects_duplicate_limit_and_offset_clauses() {
             "{sql}"
         );
     }
+}
+
+#[test]
+fn binary_operators_bind_by_strength_and_fold_left() {
+    // Parentheses leave no node of their own, so equal debug text means equal trees.
+    let tree = |sql: &str| format!("{:?}", parse_expr_str(sql).expect(sql));
+    let levels: [&[&str]; 4] = [
+        &["||", "<->", "<=>", "<#>"],
+        &["+", "-"],
+        &["*", "/", "%"],
+        &["->", "->>"],
+    ];
+    let ops = || {
+        (0..)
+            .zip(levels)
+            .flat_map(|(l, ops)| ops.iter().map(move |op| (l, op)))
+    };
+    for (l, x) in ops() {
+        for (r, y) in ops() {
+            let flat = format!("-a {x} -b::int8 {y} -c");
+            let grouped = if r > l {
+                format!("(-a) {x} ((-(b::int8)) {y} (-c))")
+            } else {
+                format!("((-a) {x} (-(b::int8))) {y} (-c)")
+            };
+            assert_eq!(tree(&flat), tree(&grouped), "{flat}");
+        }
+        for (sql, want) in [
+            (format!("a {x}"), "unexpected token Eof in expression"),
+            (
+                format!("a {x} b c"),
+                "unexpected trailing token in expression",
+            ),
+        ] {
+            assert_eq!(parse_expr_str(&sql).unwrap_err().message, want, "{sql}");
+        }
+    }
+    for (flat, grouped) in [
+        ("a-1-2", "(a - 1) - 2"),
+        ("(a + b) * c - d", "((a + b) * c) - d"),
+        ("a || b + c * d -> e", "a || (b + (c * (d -> e)))"),
+        ("a -> b * c + d || e", "(((a -> b) * c) + d) || e"),
+        (
+            "a BETWEEN b + c AND d - e AND f",
+            "(a BETWEEN (b + c) AND (d - e)) AND f",
+        ),
+        ("a || b LIKE c || d AND e", "((a || b) LIKE (c || d)) AND e"),
+        ("a + b < c - d", "(a + b) < (c - d)"),
+        ("a - b IN (c - d - e, f)", "(a - b) IN ((c - d) - e, f)"),
+    ] {
+        assert_eq!(tree(flat), tree(grouped), "{flat}");
+    }
+    assert_ne!(tree("a - (b - c)"), tree("a - b - c"));
+    let mut chain = parse_expr_str(&format!("a{}", " - a".repeat(300))).unwrap();
+    let mut folds = 0;
+    while let Expr::Binary { left, right, .. } = chain {
+        assert!(matches!(*right, Expr::Column { .. }));
+        (chain, folds) = (*left, folds + 1);
+    }
+    assert_eq!(folds, 300);
 }
