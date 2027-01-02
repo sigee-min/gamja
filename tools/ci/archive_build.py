@@ -47,13 +47,12 @@ from runner import (
 )
 
 
-def _cargo_metadata(workspace: pathlib.Path, env: dict[str, str]) -> bytes:
+def _cargo_metadata(workspace: pathlib.Path, env: dict[str, str], host_triple: str | None = None) -> bytes:
     """Capture workspace cargo metadata for nextest archive reuse."""
-    return subprocess.check_output(
-        ["cargo", "metadata", "--format-version", "1", "--locked"],
-        cwd=str(workspace),
-        env=env,
-    )
+    cmd = ["cargo", "metadata", "--format-version", "1", "--locked"]
+    if host_triple:
+        cmd.extend(["--filter-platform", host_triple])
+    return subprocess.check_output(cmd, cwd=str(workspace), env=env)
 
 
 def _iter_tree(root: pathlib.Path, prefix: str) -> list[tuple[pathlib.Path, str]]:
@@ -108,9 +107,17 @@ def write_shard_archives(data, cargo_meta, workspace, archives, specs, plan, sta
     hotpath = plan["scope"]["metrics_hotpath"]
     selected = [set() for _ in archives]
     expected = targets.binary_ids(targets.selected_targets(plan["scope"]))
-    rust = data["rust-binaries"]
-    if rust.keys() != expected:
-        raise ValueError(f"unexpected or missing archive targets: {sorted(expected ^ rust.keys())}")
+    build_packages = set(plan["scope"].get("build_packages", ()))
+    raw_rust = data["rust-binaries"]
+    unexpected = sorted(
+        bid for bid in raw_rust
+        if bid not in expected and bid.split("::", 1)[0] not in build_packages
+    )
+    missing_expected = sorted(expected - raw_rust.keys())
+    if unexpected or missing_expected:
+        raise ValueError(f"unexpected or missing archive targets: {sorted(unexpected + missing_expected)}")
+    rust = {bid: raw_rust[bid] for bid in sorted(expected)}
+    data = {**data, "rust-binaries": rust}
     missing = stage_binaries(workspace, data, staged, spawned)
     if missing:
         raise ValueError("missing staged binaries: " + ", ".join(missing))
@@ -320,7 +327,13 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
             try:
                 started = time.monotonic()
                 data = json.loads(binaries_meta.read_text(encoding="utf-8"))
-                cargo_meta = _cargo_metadata(workspace, env)
+                host_triple = (
+                    ((data.get("rust-build-meta") or {}).get("platforms") or {})
+                    .get("host", {})
+                    .get("platform", {})
+                    .get("triple")
+                )
+                cargo_meta = _cargo_metadata(workspace, env, host_triple)
                 data, built, selected = write_shard_archives(
                     data, cargo_meta, workspace, archives, specs, plan, staged, spawned
                 )

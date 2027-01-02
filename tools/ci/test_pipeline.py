@@ -1993,7 +1993,7 @@ class ExecutionTests(unittest.TestCase):
 
     def test_write_shard_archives_parity_threads_and_failures(self) -> None:
         import tarfile
-        plan = {"scope": {"metrics_hotpath": False}, "phase_seconds": {"archive": 30}, "active_jobs": [1, 2], "assignments": [["a"], ["b"]]}
+        plan = {"scope": {"metrics_hotpath": False, "build_packages": ["a", "b", "workspace-hack"]}, "phase_seconds": {"archive": 30}, "active_jobs": [1, 2], "assignments": [["a"], ["b"]]}
         with tempfile.TemporaryDirectory() as td, mock.patch.object(archive_build.targets, "selected_targets"), mock.patch.object(archive_build.targets, "binary_ids", return_value={"a", "b"}):
             root, real_popen, specs = pathlib.Path(td).resolve(), subprocess.Popen, [{"includes": ["ci-bins"]}, {"includes": []}]
             deps, out_dir, link_dir, libdir = (root / ci_policy.CI_TARGET_DIR / p for p in ("deps", "build/a/out", "build/l/out", "syslib"))
@@ -2005,7 +2005,10 @@ class ExecutionTests(unittest.TestCase):
             os.symlink("gen.rs", out_dir / "gen-link.rs"); os.link(out_dir / "gen.rs", link_dir / "gen-hard.rs")
             (libdir / "libstd-1234.so").write_bytes(b"std"); (libdir / "libstd-1234.so").chmod(0o755)
             data = {
-                "rust-binaries": {n: {"binary-name": n, "package-id": n, "binary-path": str(deps / n)} for n in ("a", "b")},
+                "rust-binaries": {
+                    **{n: {"binary-name": n, "package-id": n, "binary-path": str(deps / n)} for n in ("a", "b")},
+                    "workspace-hack": {"binary-name": "workspace_hack", "package-id": "workspace-hack", "binary-path": str(deps / "a")},
+                },
                 "rust-build-meta": {
                     "non-test-binaries": {"a": [{"path": f"{ci_policy.CI_CARGO_PROFILE}/bin-a"}]},
                     "build-script-out-dirs": {"a": f"{ci_policy.CI_CARGO_PROFILE}/build/a/out", "filtered": f"{ci_policy.CI_CARGO_PROFILE}/build/skip/out"},
