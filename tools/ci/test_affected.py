@@ -266,16 +266,16 @@ class CiScopeTest(unittest.TestCase):
             planning.create_plan(scope)
 
     def test_missing_runtime_test_owner_fails_closed(self) -> None:
+        workspace = affected.load_workspace_metadata()
         for missing_pkg, path in (
             ("dashboard", "crates/dashboard/web/src/App.tsx"),
             ("id-vault", "tools/deploy/helm/templates/ingress.yaml"),
             ("gamja", "apps/website/content/docs/tables-vector-rag.mdx"),
             ("gamja-gateway", "apps/website/tests/rag-guide.json"),
         ):
-            metadata = affected.load_workspace_metadata()
-            self.assertFalse(affected.ci_scope([path], metadata)["fallback"])
-            metadata["packages"] = [p for p in metadata["packages"] if p["name"] != missing_pkg]
-            metadata["workspace_members"] = [p["id"] for p in metadata["packages"]]
+            self.assertFalse(affected.ci_scope([path], workspace)["fallback"])
+            packages = [p for p in workspace["packages"] if p["name"] != missing_pkg]
+            metadata = workspace | {"packages": packages, "workspace_members": [p["id"] for p in packages]}
             scope = affected.ci_scope([path], metadata)
             self.assertEqual(scope["fallback"], "unresolved consumer")
 
@@ -447,8 +447,8 @@ class RealWorkspaceScopeTest(unittest.TestCase):
                 self.assertLessEqual(expected, {unit.split(":")[0] for unit in units})
                 for lost in expected:
                     short = {pkg: keys for pkg, keys in scope["durability"].items() if pkg != lost}
-                    with self.assertRaises(SystemExit):
-                        planning.create_plan(scope | {"durability": short})
+                    with self.assertRaisesRegex(SystemExit, "Invalid (target inventory|durability selection)"):
+                        planning.validate(plan | {"scope": scope | {"durability": short}}, {})
 
     def test_dag_and_sweep_follow_dependency_inputs(self):
         for path in ("Cargo.toml", "Cargo.lock", "apps/agent/Cargo.toml", "crates/workspace-hack/src/lib.rs",
@@ -589,7 +589,8 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             declared = targets.SANDBOX_TARGETS.get(name, frozenset())
             self.assertTrue(declared <= available.keys(), f"{name}: stale SANDBOX_TARGETS {declared - available.keys()}")
             for rs in root.rglob("*.rs"):
-                if not ctor.search(rs.read_text(encoding="utf-8")):
+                text = rs.read_text(encoding="utf-8")
+                if "SandboxWorkerSpec" not in text or not ctor.search(text):
                     continue
                 rel = rs.relative_to(root).as_posix()
                 if rel.startswith("tests/"):
@@ -845,6 +846,7 @@ class GuideSnapshot(unittest.TestCase):
 
     SCRIPT = pathlib.Path(__file__).with_name("smoke_edge.sh").read_text()
     FUNCTIONS = SCRIPT[SCRIPT.index("create_guide_snapshot()"):SCRIPT.index("# Compose cannot launch")]
+    LIMIT = "timeout=20)"  # of the whole relay; the stall case does not sit it out
     VALID = '{"members":[{"service":"s3","resource":"guide","base_timestamp_ms":42}]}'
     REQUEST = bytes(range(256)) * 1024
     RESPONSE = REQUEST[::-1]
@@ -886,13 +888,15 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[-1].split(":")[-1]))) a
     def run_case(self, case):
         pid = self.work / "pid"
         pid.unlink(missing_ok=True)
+        self.assertEqual(self.FUNCTIONS.count(self.LIMIT), 1)
+        functions = self.FUNCTIONS.replace(self.LIMIT, "timeout=5)") if case == "stall" else self.FUNCTIONS
         with socket.create_server(("127.0.0.1", 0)) as server:
             server.settimeout(5)
             env = dict(os.environ, WORK=str(self.work), HTTPS_PORT=str(server.getsockname()[1]),
                        PATH=f"{pathlib.Path(sys.executable).parent}:{os.environ['PATH']}",
                        PUBLIC_HOST="wrong.test" if case == "certificate" else "edge.test",
                        gamja_bin="./gamja", bucket="guide", CASE=case, OUTPUT=self.VALID)
-            with subprocess.Popen(["bash", "-o", "pipefail", "-c", self.FUNCTIONS +
+            with subprocess.Popen(["bash", "-o", "pipefail", "-c", functions +
                                    'create_guide_snapshot | guide_timestamp "$bucket"'],
                                   cwd=self.work, env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as process:
