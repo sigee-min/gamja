@@ -115,3 +115,32 @@ fn rs_combinations_pure_xor_and_fail_closed() {
     rs42.reconstruct_with_plan(&big_plan, &mut big).unwrap();
     assert_eq!(big, orig);
 }
+
+#[test]
+fn galois_invert_and_select_contract() {
+    use crate::galois::{gf_mul, invert_square, select_and_invert_rows};
+    assert_eq!(invert_square(vec![], 0), Some(vec![]));
+    for (m, n) in [
+        (vec![1, 2, 3], 2),
+        (vec![0], 1),
+        (vec![1, 2, 1, 2], 2),
+        (vec![], usize::MAX),
+    ] {
+        assert_eq!(invert_square(m, n), None);
+    }
+    let m = vec![0, 2, 3, 5];
+    let inv = invert_square(m.clone(), 2).unwrap();
+    for r in 0..2 {
+        for c in 0..2 {
+            assert_eq!(
+                gf_mul(m[r * 2], inv[c]) ^ gf_mul(m[r * 2 + 1], inv[2 + c]),
+                u8::from(r == c)
+            );
+        }
+    }
+    assert_eq!(select_and_invert_rows(&[], 0), Some((vec![], vec![])));
+    assert_eq!(select_and_invert_rows(&[vec![1]], 2), None);
+    assert_eq!(select_and_invert_rows(&[vec![1], vec![1, 2]], 2), None);
+    let rows = vec![vec![0, 2], vec![0, 4], vec![3, 5], vec![1, 1]];
+    assert_eq!(select_and_invert_rows(&rows, 2), Some((vec![0, 2], inv)));
+}
