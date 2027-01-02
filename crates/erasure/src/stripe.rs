@@ -570,9 +570,31 @@ mod tests {
             check_rebuild(&rs, &rs.plan_reconstruct(&present).unwrap(), missing);
         }
         let lrc = LocalReconstructionCode::new(6, 2, 2).unwrap();
-        for missing in [&[9][..], &[6, 7, 8, 9], &[0, 3, 4, 9], &[0, 1, 7, 9]] {
+        let cases: &[(&[usize], &[usize], &[usize])] = &[
+            (&[1], &[0, 2, 6], &[1]),
+            (&[0, 1], &[2, 3, 4, 5, 6, 8], &[0, 1]),
+            (&[0, 1, 6], &[2, 3, 4, 5, 8, 9], &[0, 1, 6]),
+            (&[9], &[0, 1, 2, 3, 4, 5], &[9]),
+            (&[6, 7, 8, 9], &[0, 1, 2, 3, 4, 5], &[6, 7, 8, 9]),
+            (&[0, 3, 4, 9], &[1, 2, 5, 6, 7, 8], &[0, 3, 4, 9]),
+            (&[0, 1, 7, 9], &[2, 3, 4, 5, 6, 8], &[0, 1, 7, 9]),
+        ];
+        for &(missing, want_reads, want_writes) in cases {
             let present: Vec<_> = (0..10).map(|i| !missing.contains(&i)).collect();
-            check_rebuild(&lrc, &lrc.plan_reconstruct(&present).unwrap(), missing);
+            let plan = lrc.plan_reconstruct(&present).unwrap();
+            assert_eq!(
+                LocalReconstructionCode::parallel_indices(&plan),
+                (want_reads, want_writes),
+                "missing={missing:?}"
+            );
+            check_rebuild(&lrc, &plan, missing);
+        }
+        for missing in [&[0, 1, 2, 6][..], &[0, 1, 3, 4, 8]] {
+            let present: Vec<_> = (0..10).map(|i| !missing.contains(&i)).collect();
+            assert!(matches!(
+                lrc.plan_reconstruct(&present),
+                Err(Error::Corruption(_))
+            ));
         }
     }
 
