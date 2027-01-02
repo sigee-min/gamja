@@ -5,10 +5,6 @@ use crate::common;
 #[path = "h2c_and_sse/sse.rs"]
 mod sse;
 
-use std::convert::Infallible;
-use std::net::SocketAddr;
-use std::sync::Arc;
-
 use bytes::Bytes;
 use gamja_edge::config::{DownstreamTlsMode, EdgeConfig, UpstreamEndpoints, UpstreamTarget};
 use gamja_edge::probes::EdgeMetrics;
@@ -16,14 +12,8 @@ use gamja_edge::router::{EdgeRole, RouterConfig};
 use gamja_edge::tls::install_rustls_ring_provider;
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Empty, Full};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
-use tokio::net::TcpListener;
-use tokio::sync::Notify;
 
-use common::{RunningEdge, free_loopback_addr, send_h1_request};
+use common::{RunningEdge, Upstream, free_loopback_addr, send_h1_request};
 
 /// `(method, uri, authorization, expected status, expected upstream tag)`.
 type RouteCase<U> = (
@@ -34,73 +24,47 @@ type RouteCase<U> = (
     Option<&'static str>,
 );
 
-async fn spawn_tagged_backend(
-    tag: &'static str,
-    shutdown: Arc<Notify>,
-) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind backend");
-    let addr = listener.local_addr().expect("addr");
-    let handle = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown.notified() => break,
-                (tcp, _) = streaming::net::accept_resilient(&listener) => {
-                    tokio::spawn(async move {
-                        let io = TokioIo::new(tcp);
-                        let svc = service_fn(move |req: Request<Incoming>| async move {
-                            let uri = req.uri().to_string();
-                            let resp = Response::builder()
-                                .status(StatusCode::OK)
-                                .header("x-upstream-tag", tag)
-                                .header("x-received-uri", uri)
-                                .body(Full::new(Bytes::from_static(tag.as_bytes())))
-                                .expect("resp");
-                            Ok::<_, Infallible>(resp)
-                        });
-                        let _ = AutoHttpBuilder::new(TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await;
-                    });
-                }
-            }
-        }
-    });
-    (addr, handle)
+async fn spawn_tagged_backend(tag: &'static str) -> Upstream {
+    Upstream::start(None, move |_, req| async move {
+        Response::builder()
+            .header("x-upstream-tag", tag)
+            .header("x-received-uri", req.uri().to_string())
+            .body(Full::new(Bytes::from_static(tag.as_bytes())))
+            .expect("resp")
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loopback_dispatch_covers_all_data_and_control_upstreams() {
     install_rustls_ring_provider();
-    let shutdown = Arc::new(Notify::new());
 
-    let (admin_a, h1) = spawn_tagged_backend("console-admin", Arc::clone(&shutdown)).await;
-    let (user_a, h2) = spawn_tagged_backend("console-user", Arc::clone(&shutdown)).await;
-    let (id_a, h3) = spawn_tagged_backend("id-vault", Arc::clone(&shutdown)).await;
-    let (s3_a, h4) = spawn_tagged_backend("gw-s3", Arc::clone(&shutdown)).await;
-    let (reg_a, h5) = spawn_tagged_backend("gw-registry", Arc::clone(&shutdown)).await;
-    let (dav_a, h6) = spawn_tagged_backend("gw-webdav", Arc::clone(&shutdown)).await;
-    let (tbl_a, h7) = spawn_tagged_backend("gw-table", Arc::clone(&shutdown)).await;
-    let (sqs_a, h8) = spawn_tagged_backend("gw-sqs", Arc::clone(&shutdown)).await;
-    let (fn_a, h9) = spawn_tagged_backend("gw-function", Arc::clone(&shutdown)).await;
-    let (rdb_a, h10) = spawn_tagged_backend("gw-rdb", Arc::clone(&shutdown)).await;
-    let (kv_a, h11) = spawn_tagged_backend("gw-kvstore", Arc::clone(&shutdown)).await;
-    let (rdbm_a, h12) = spawn_tagged_backend("gw-rdb-mgmt", Arc::clone(&shutdown)).await;
+    let admin = spawn_tagged_backend("console-admin").await;
+    let user = spawn_tagged_backend("console-user").await;
+    let id = spawn_tagged_backend("id-vault").await;
+    let s3 = spawn_tagged_backend("gw-s3").await;
+    let reg = spawn_tagged_backend("gw-registry").await;
+    let dav = spawn_tagged_backend("gw-webdav").await;
+    let tbl = spawn_tagged_backend("gw-table").await;
+    let sqs = spawn_tagged_backend("gw-sqs").await;
+    let function = spawn_tagged_backend("gw-function").await;
+    let rdb = spawn_tagged_backend("gw-rdb").await;
+    let kv = spawn_tagged_backend("gw-kvstore").await;
+    let rdbm = spawn_tagged_backend("gw-rdb-mgmt").await;
 
     let upstreams = UpstreamEndpoints {
-        admin_console: UpstreamTarget::new(admin_a.to_string(), "localhost"),
-        user_console: UpstreamTarget::new(user_a.to_string(), "localhost"),
-        id_vault: UpstreamTarget::new(id_a.to_string(), "localhost"),
-        gw_s3: UpstreamTarget::new(s3_a.to_string(), "localhost"),
-        gw_registry: UpstreamTarget::new(reg_a.to_string(), "localhost"),
-        gw_webdav: UpstreamTarget::new(dav_a.to_string(), "localhost"),
-        gw_table: UpstreamTarget::new(tbl_a.to_string(), "localhost"),
-        gw_sqs: UpstreamTarget::new(sqs_a.to_string(), "localhost"),
-        gw_function: UpstreamTarget::new(fn_a.to_string(), "localhost"),
-        gw_rdb: UpstreamTarget::new(rdb_a.to_string(), "localhost"),
-        gw_kvstore: Some(UpstreamTarget::new(kv_a.to_string(), "localhost")),
-        gw_rdb_mgmt: Some(UpstreamTarget::new(rdbm_a.to_string(), "localhost")),
+        admin_console: UpstreamTarget::new(admin.addr.to_string(), "localhost"),
+        user_console: UpstreamTarget::new(user.addr.to_string(), "localhost"),
+        id_vault: UpstreamTarget::new(id.addr.to_string(), "localhost"),
+        gw_s3: UpstreamTarget::new(s3.addr.to_string(), "localhost"),
+        gw_registry: UpstreamTarget::new(reg.addr.to_string(), "localhost"),
+        gw_webdav: UpstreamTarget::new(dav.addr.to_string(), "localhost"),
+        gw_table: UpstreamTarget::new(tbl.addr.to_string(), "localhost"),
+        gw_sqs: UpstreamTarget::new(sqs.addr.to_string(), "localhost"),
+        gw_function: UpstreamTarget::new(function.addr.to_string(), "localhost"),
+        gw_rdb: UpstreamTarget::new(rdb.addr.to_string(), "localhost"),
+        gw_kvstore: Some(UpstreamTarget::new(kv.addr.to_string(), "localhost")),
+        gw_rdb_mgmt: Some(UpstreamTarget::new(rdbm.addr.to_string(), "localhost")),
     };
 
     // Data role edge
@@ -397,8 +361,4 @@ async fn loopback_dispatch_covers_all_data_and_control_upstreams() {
     data_edge.stop();
     ctrl_edge.stop();
     public_edge.stop();
-    shutdown.notify_waiters();
-    for h in [h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12] {
-        let _ = h.await;
-    }
 }

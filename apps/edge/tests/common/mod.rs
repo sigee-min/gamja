@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
 
+use std::convert::Infallible;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,12 +15,16 @@ use gamja_edge::{build_proxy_server, serve_with_shutdown_on_bound};
 use gateway_kit::http::ClusterTlsSlot;
 use http::{Request, Response, StatusCode};
 use http_body_util::Empty;
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
+use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use pingora_core::server::{RunArgs, ShutdownSignal, ShutdownSignalWatch};
 use pki::{CaAuthority, PeerRole};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+use tokio_rustls::TlsAcceptor;
 
 pub struct NotifyShutdown(pub Arc<Notify>);
 
@@ -151,6 +157,78 @@ pub async fn send_h2c_request(addr: SocketAddr, req: Request<Empty<Bytes>>) -> R
         let _ = conn.await;
     });
     sender.send_request(req).await.expect("send h2c request")
+}
+
+/// What an [`Upstream`] handler sees of the connection that carried its request.
+#[derive(Clone)]
+pub struct UpstreamConn {
+    /// Accept order, from 1.
+    pub id: u64,
+    /// Verified client leaf (DER) of a TLS connection.
+    pub leaf: Option<Vec<u8>>,
+}
+
+/// Loopback HTTP/1.1 + HTTP/2 upstream answering every request with `handler`, over mTLS when
+/// `tls` is set. Dropping it closes the listener.
+pub struct Upstream {
+    pub addr: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Upstream {
+    pub async fn start<F, Fut, B>(tls: Option<TlsAcceptor>, handler: F) -> Self
+    where
+        F: Fn(UpstreamConn, Request<Incoming>) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Response<B>> + Send + 'static,
+        B: Body + Send + 'static,
+        B::Data: Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            for id in 1..=u64::MAX {
+                let (tcp, _) = streaming::net::accept_resilient(&listener).await;
+                let (tls, handler) = (tls.clone(), handler.clone());
+                tokio::spawn(async move {
+                    let Some(tls) = tls else {
+                        return serve_upstream(tcp, UpstreamConn { id, leaf: None }, handler).await;
+                    };
+                    let Ok(stream) = tls.accept(tcp).await else {
+                        return;
+                    };
+                    let certs = stream.get_ref().1.peer_certificates();
+                    let leaf = certs.and_then(|c| c.first()).map(|c| c.to_vec());
+                    serve_upstream(stream, UpstreamConn { id, leaf }, handler).await;
+                });
+            }
+        });
+        Self { addr, task }
+    }
+}
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve_upstream<S, F, Fut, B>(stream: S, conn: UpstreamConn, handler: F)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn(UpstreamConn, Request<Incoming>) -> Fut,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let svc = service_fn(move |req| {
+        let response = handler(conn.clone(), req);
+        async move { Ok::<_, Infallible>(response.await) }
+    });
+    let _ = AutoHttpBuilder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(stream), svc)
+        .await;
 }
 
 pub struct RunningEdge {

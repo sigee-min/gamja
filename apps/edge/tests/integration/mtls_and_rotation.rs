@@ -3,10 +3,8 @@
 
 use crate::common;
 
-use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use gamja_edge::config::{DownstreamTlsMode, EdgeConfig, UpstreamTarget};
@@ -17,15 +15,9 @@ use gateway_kit::http::{
 };
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version, header};
 use http_body_util::{BodyExt, Empty, Full};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use pki::{CaAuthority, PeerRole};
-use tokio::net::TcpListener;
-use tokio::sync::Notify;
 
-use common::{H1Client, RunningDaemon, issue_cert, send_h1_request};
+use common::{H1Client, RunningDaemon, Upstream, issue_cert, send_h1_request};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
@@ -66,95 +58,41 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
         ca.cert_pem().as_bytes(),
     )
     .expect("server_http_mtls");
-    let upstream_listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind upstream");
-    let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
-    let conn_counter = Arc::new(AtomicU64::new(0));
-    let upstream_shutdown = Arc::new(Notify::new());
-    let upstream_shutdown_rx = Arc::clone(&upstream_shutdown);
-    let conn_counter_clone = Arc::clone(&conn_counter);
-
-    let upstream_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = upstream_shutdown_rx.notified() => break,
-                (tcp, _) = streaming::net::accept_resilient(&upstream_listener) => {
-                    let acceptor = acceptor.clone();
-                    let conn_id = conn_counter_clone.fetch_add(1, Ordering::AcqRel) + 1;
-                    tokio::spawn(async move {
-                        let Ok(tls_stream) = acceptor.accept(tcp).await else { return; };
-                        let client_fp = tls_stream
-                            .get_ref()
-                            .1
-                            .peer_certificates()
-                            .and_then(|certs| certs.first())
-                            .map(|c| {
-                                let p = pki::extract_peer_principal(c.as_ref()).expect("principal");
-                                assert_eq!(p.role, PeerRole::Edge);
-                                model::hex::encode(&p.fingerprint)
-                            })
-                            .unwrap_or_default();
-
-                        let io = TokioIo::new(tls_stream);
-                        let svc = service_fn(move |req: Request<Incoming>| {
-                            let fp = client_fp.clone();
-                            async move {
-                                let ver = match req.version() {
-                                    Version::HTTP_2 => "HTTP/2.0",
-                                    Version::HTTP_11 => "HTTP/1.1",
-                                    _ => "OTHER",
-                                };
-                                let host = req
-                                    .headers()
-                                    .get(header::HOST)
-                                    .and_then(|v| v.to_str().ok())
-                                    .or_else(|| req.uri().authority().map(http::uri::Authority::as_str))
-                                    .unwrap_or("")
-                                    .to_string();
-                                let xff = req
-                                    .headers()
-                                    .get("x-forwarded-for")
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let xfp = req
-                                    .headers()
-                                    .get("x-forwarded-proto")
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let xfh = req
-                                    .headers()
-                                    .get("x-forwarded-host")
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let fwd = req.headers().get("forwarded").is_some();
-
-                                let resp = Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("x-http-version", ver)
-                                    .header("x-conn-id", conn_id.to_string())
-                                    .header("x-client-fp", fp)
-                                    .header("x-received-host", host)
-                                    .header("x-received-xff", xff)
-                                    .header("x-received-xfp", xfp)
-                                    .header("x-received-xfh", xfh)
-                                    .header("x-had-forwarded", fwd.to_string())
-                                    .body(Full::new(Bytes::from_static(b"ok")))
-                                    .expect("build resp");
-                                Ok::<_, Infallible>(resp)
-                            }
-                        });
-                        let _ = AutoHttpBuilder::new(TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await;
-                    });
-                }
-            }
-        }
-    });
+    let upstream = Upstream::start(Some(acceptor), |conn, req| async move {
+        let fp = conn.leaf.map(|leaf| {
+            let p = pki::extract_peer_principal(&leaf).expect("principal");
+            assert_eq!(p.role, PeerRole::Edge);
+            model::hex::encode(&p.fingerprint)
+        });
+        let ver = match req.version() {
+            Version::HTTP_2 => "HTTP/2.0",
+            Version::HTTP_11 => "HTTP/1.1",
+            _ => "OTHER",
+        };
+        let received = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+        let authority = req.uri().authority().map(http::uri::Authority::as_str);
+        Response::builder()
+            .header("x-http-version", ver)
+            .header("x-conn-id", conn.id.to_string())
+            .header("x-client-fp", fp.unwrap_or_default())
+            .header(
+                "x-received-host",
+                received("host").or(authority).unwrap_or(""),
+            )
+            .header("x-received-xff", received("x-forwarded-for").unwrap_or(""))
+            .header(
+                "x-received-xfp",
+                received("x-forwarded-proto").unwrap_or(""),
+            )
+            .header("x-received-xfh", received("x-forwarded-host").unwrap_or(""))
+            .header(
+                "x-had-forwarded",
+                req.headers().contains_key("forwarded").to_string(),
+            )
+            .body(Full::new(Bytes::from_static(b"ok")))
+            .expect("build resp")
+    })
+    .await;
 
     let mut cfg = EdgeConfig::for_role(EdgeRole::Data);
     cfg.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -166,7 +104,7 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
         s3_host: Some("s3.gamja.local".into()),
         ..RouterConfig::unified_default()
     };
-    cfg.upstreams.gw_s3 = UpstreamTarget::new(upstream_addr.to_string(), "localhost");
+    cfg.upstreams.gw_s3 = UpstreamTarget::new(upstream.addr.to_string(), "localhost");
     // Unresolvable DNS name on gw_registry to verify fallible async DNS resolution (502, no panic).
     cfg.upstreams.gw_registry =
         UpstreamTarget::new("nonexistent.invalid:5000", "gamja-gw-registry");
@@ -233,7 +171,7 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     let _ = r2.into_body().collect().await;
 
     // 2b. ClusterHttpClient on the same slot presents the same enrolled leaf.
-    let (peer_fp_1, peer_conn_1) = cluster_client_identity(&upstream_tls, upstream_addr).await;
+    let (peer_fp_1, peer_conn_1) = cluster_client_identity(&upstream_tls, upstream.addr).await;
     assert_eq!(peer_fp_1, model::hex::encode(&edge_fp_1));
     let gen_1 = upstream_tls.load().generation;
 
@@ -310,7 +248,7 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
         "{metrics_text}"
     );
     // The rotated slot generation also drives ClusterHttpClient's new connections.
-    let (peer_fp_2, peer_conn_2) = cluster_client_identity(&upstream_tls, upstream_addr).await;
+    let (peer_fp_2, peer_conn_2) = cluster_client_identity(&upstream_tls, upstream.addr).await;
     assert_eq!(peer_fp_2, expected_fp_2);
     assert_ne!(peer_conn_2, peer_conn_1);
 
@@ -342,8 +280,6 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     );
 
     daemon.stop().expect("daemon stop");
-    upstream_shutdown.notify_one();
-    let _ = upstream_task.await;
 }
 
 async fn scrape(probe_addr: SocketAddr) -> String {
