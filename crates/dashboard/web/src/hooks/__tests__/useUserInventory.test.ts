@@ -37,6 +37,7 @@ import {
   useUserInventory,
 } from '@/hooks/useUserInventory';
 import { UserVolumesView } from '@/views/user/UserVolumesView';
+import { createDeferred } from '@/__tests__/deferred';
 
 const TEST_SESSION: Session = {
   principal: 'alice',
@@ -54,17 +55,6 @@ function makeAbortError(): Error {
   err.name = 'AbortError';
   return err;
 }
-
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
 
 describe('useUserInventory Quick Open preload error observability', () => {
   afterEach(() => {

@@ -9,6 +9,7 @@ import {
   CONFIGURED_AUTOPILOT_STATUS,
   FULL_CLUSTER_SNAPSHOT,
   FULL_TELEMETRY,
+  LOCAL_AUTH_STATUS,
 } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -44,19 +45,7 @@ describe('Hash routing (#/user/*, #/credentials) & User/Admin app isolation', ()
     document.head.querySelectorAll('style').forEach((el) => el.remove());
 
     vi.mocked(api.getSession).mockResolvedValue(ADMIN_SESSION);
-    vi.mocked(api.getAuthStatus).mockResolvedValue({
-      rbac_configured: true,
-      rbac_scopes: ['admin'],
-      rbac_revision: 'r1',
-      oidc_configured: false,
-      oidc_issuer: null,
-      saml_configured: false,
-      saml_label: null,
-      saml_entity_id: null,
-      scim_configured: false,
-      local_admin_initialized: true,
-      local_admin_disabled: false,
-    });
+    vi.mocked(api.getAuthStatus).mockResolvedValue(LOCAL_AUTH_STATUS);
     vi.mocked(api.getClusterSnapshot).mockResolvedValue(FULL_CLUSTER_SNAPSHOT);
     vi.mocked(api.getOpsTelemetry).mockResolvedValue(FULL_TELEMETRY);
     vi.mocked(api.getAutopilotStatus).mockResolvedValue(CONFIGURED_AUTOPILOT_STATUS);

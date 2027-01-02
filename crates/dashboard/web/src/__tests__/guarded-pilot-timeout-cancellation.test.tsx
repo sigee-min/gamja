@@ -31,6 +31,7 @@ import {
   FULL_CLUSTER_SNAPSHOT,
   FULL_TELEMETRY,
   LIVE_SYNC,
+  LOCAL_AUTH_STATUS,
   SAMPLE_PRESCRIPTIONS,
 } from './fixtures';
 
@@ -111,19 +112,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     vi.clearAllMocks();
     window.location.hash = '#/admin/overview';
     vi.mocked(api.getSession).mockResolvedValue(ADMIN_SESSION);
-    vi.mocked(api.getAuthStatus).mockResolvedValue({
-      rbac_configured: true,
-      rbac_scopes: ['admin'],
-      rbac_revision: 'r1',
-      oidc_configured: false,
-      oidc_issuer: null,
-      saml_configured: false,
-      saml_label: null,
-      saml_entity_id: null,
-      scim_configured: false,
-      local_admin_initialized: true,
-      local_admin_disabled: false,
-    });
+    vi.mocked(api.getAuthStatus).mockResolvedValue(LOCAL_AUTH_STATUS);
     vi.mocked(api.getClusterSnapshot).mockResolvedValue(FULL_CLUSTER_SNAPSHOT);
     vi.mocked(api.getOpsTelemetry).mockResolvedValue(FULL_TELEMETRY);
     vi.mocked(api.getAutopilotStatus).mockResolvedValue(CONFIGURED_AUTOPILOT_STATUS);

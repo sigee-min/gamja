@@ -1,6 +1,7 @@
 import type { SyncState } from '@/hooks/useConsolePolling';
 import type {
   AgentCardView,
+  AuthStatus,
   AutopilotStatus,
   ClusterSnapshot,
   ClusterTelemetrySummary,
@@ -31,6 +32,21 @@ export const ADMIN_SESSION: Session = {
     },
     rules: [],
   },
+};
+
+/** Sign-in state of a console with only the local administrator set up. */
+export const LOCAL_AUTH_STATUS: AuthStatus = {
+  rbac_configured: true,
+  rbac_scopes: ['admin'],
+  rbac_revision: 'r1',
+  oidc_configured: false,
+  oidc_issuer: null,
+  saml_configured: false,
+  saml_label: null,
+  saml_entity_id: null,
+  scim_configured: false,
+  local_admin_initialized: true,
+  local_admin_disabled: false,
 };
 
 export const USER_SESSION: Session = {

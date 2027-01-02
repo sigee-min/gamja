@@ -9,6 +9,7 @@ import {
   MAX_STREAMED_EVENTS,
   mergeOutboxEvents,
 } from '@/views/admin/AutomationView';
+import { createDeferred } from './deferred';
 import { FULL_CLUSTER_SNAPSHOT, LIVE_SYNC } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -29,16 +30,6 @@ vi.mock('@/components/admin/adminApi', async (importOriginal) => {
     loadBackupSchedules: vi.fn().mockResolvedValue([]),
   };
 });
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 function makeEvent(seq: number, summary = `event-${seq}`): OutboxEventRecord {
   return {
@@ -94,7 +85,7 @@ describe('AutomationView outbox reload reconciliation', () => {
       return { close: closeSpy } as unknown as EventSource;
     });
 
-    const reloadDeferred = deferred<{ events: OutboxEventRecord[] }>();
+    const reloadDeferred = createDeferred<{ events: OutboxEventRecord[] }>();
     vi.mocked(api.getOutboxEvents)
       .mockResolvedValueOnce({ events: [makeEvent(1), makeEvent(2)] })
       .mockReturnValueOnce(reloadDeferred.promise);

@@ -14,6 +14,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { setLocale } from '@/lib/i18n';
 import type { HybridScoredItem, HybridSearchResponse, TableOverviewView } from '@/lib/types';
+import { createDeferred } from './deferred';
 import { SAMPLE_TABLE } from './fixtures';
 import wire from './rust_wire_contracts.json';
 
@@ -99,16 +100,6 @@ function trackRecord(record: Record<string, unknown>) {
     },
   });
   return { value, enumerated, read };
-}
-
-function deferredSearch() {
-  let resolve!: (response: HybridSearchResponse) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<HybridSearchResponse>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
 }
 
 const PAYLOAD_INDEXES = [
@@ -773,8 +764,8 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     'cancels a submitted ordinary query when the %s changes and ignores its late result',
     async (selection) => {
       const user = userEvent.setup();
-      const first = deferredSearch();
-      const second = deferredSearch();
+      const first = createDeferred<HybridSearchResponse>();
+      const second = createDeferred<HybridSearchResponse>();
       const otherTable: TableOverviewView = { ...SAMPLE_TABLE, table_id: 2, name: 'other_rag' };
       const hybridSearch = vi.mocked(api.hybridSearchTable);
       const multiVecSearch = vi.mocked(api.multiVecSearchTable);
@@ -836,7 +827,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
 
   it('invalidates a pending multi-vector query on an invalid edit even without a replacement request', async () => {
     const user = userEvent.setup();
-    const pending = deferredSearch();
+    const pending = createDeferred<HybridSearchResponse>();
     const multiVecSearch = vi.mocked(api.multiVecSearchTable);
     multiVecSearch.mockReturnValueOnce(pending.promise);
     wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
@@ -875,7 +866,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
 
   it('hides successful hits and plans on edits, edit-and-revert, and a failed replacement', async () => {
     const user = userEvent.setup();
-    const failed = deferredSearch();
+    const failed = createDeferred<HybridSearchResponse>();
     vi.mocked(api.hybridSearchTable)
       .mockResolvedValueOnce({
         table: SAMPLE_TABLE.name,
@@ -910,8 +901,8 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
 
   it('clears results for a same-query resubmission, and ignores an aborted error after an edit', async () => {
     const user = userEvent.setup();
-    const failed = deferredSearch();
-    const stale = deferredSearch();
+    const failed = createDeferred<HybridSearchResponse>();
+    const stale = createDeferred<HybridSearchResponse>();
     vi.mocked(api.hybridSearchTable)
       .mockResolvedValueOnce({
         table: SAMPLE_TABLE.name,
@@ -967,7 +958,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
 
   it('invalidates a pending no-filter query on an explicit payload attribute edit', async () => {
     const user = userEvent.setup();
-    const pending = deferredSearch();
+    const pending = createDeferred<HybridSearchResponse>();
     const search = vi.mocked(api.hybridSearchTable);
     search.mockReturnValueOnce(pending.promise);
     wrap(<VectorWorkbench tables={[tableWithPayloads]} csrfToken="csrf-admin" />);
@@ -1038,7 +1029,7 @@ describe('admin workbench metadata defaults', () => {
     ['payload_indexes', 'completed'],
   ] as const)('preserves a %s initialization during a %s dense query', async (indexes, stage) => {
     const user = userEvent.setup();
-    const pending = deferredSearch();
+    const pending = createDeferred<HybridSearchResponse>();
     search.mockReturnValueOnce(pending.promise);
 
     const table = { ...SAMPLE_TABLE, [indexes]: [] };
