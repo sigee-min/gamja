@@ -43,7 +43,19 @@ unsafe fn hsum_epi32(v: __m256i) -> i32 {
 }
 
 #[target_feature(enable = "avx2,fma")]
-pub(super) unsafe fn l2_squared_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+#[inline]
+fn fma_step<const SQUARED_DIFF: bool>(a: __m256, b: __m256, acc: __m256) -> __m256 {
+    if SQUARED_DIFF {
+        let d = _mm256_sub_ps(a, b);
+        _mm256_fmadd_ps(d, d, acc)
+    } else {
+        _mm256_fmadd_ps(a, b, acc)
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn reduce_f32_avx2<const SQUARED_DIFF: bool>(a: &[f32], b: &[f32]) -> f32 {
     let len = a.len();
     let ap = a.as_ptr();
     let bp = b.as_ptr();
@@ -61,10 +73,8 @@ pub(super) unsafe fn l2_squared_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
                 _mm256_loadu_ps(bp.add(offset + 8)),
             )
         };
-        let d0 = _mm256_sub_ps(a0, b0);
-        let d1 = _mm256_sub_ps(a1, b1);
-        acc0 = _mm256_fmadd_ps(d0, d0, acc0);
-        acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+        acc0 = fma_step::<SQUARED_DIFF>(a0, b0, acc0);
+        acc1 = fma_step::<SQUARED_DIFF>(a1, b1, acc1);
         offset += 16;
     }
     while offset + 8 <= len {
@@ -75,58 +85,31 @@ pub(super) unsafe fn l2_squared_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
                 _mm256_loadu_ps(bp.add(offset)),
             )
         };
-        let d0 = _mm256_sub_ps(a0, b0);
-        acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+        acc0 = fma_step::<SQUARED_DIFF>(a0, b0, acc0);
         offset += 8;
     }
     // SAFETY: AVX2 is active in this `target_feature` function.
     let mut sum = unsafe { hsum_ps(_mm256_add_ps(acc0, acc1)) };
     if offset < len {
-        sum += l2_squared_f32_scalar(&a[offset..], &b[offset..]);
+        sum += if SQUARED_DIFF {
+            l2_squared_f32_scalar(&a[offset..], &b[offset..])
+        } else {
+            dot_f32_scalar(&a[offset..], &b[offset..])
+        };
     }
     sum
 }
 
 #[target_feature(enable = "avx2,fma")]
-pub(super) unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
-    let len = a.len();
-    let ap = a.as_ptr();
-    let bp = b.as_ptr();
-    let mut offset = 0usize;
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
+pub(super) unsafe fn l2_squared_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees AVX2, FMA, and equal slice lengths.
+    unsafe { reduce_f32_avx2::<true>(a, b) }
+}
 
-    while offset + 16 <= len {
-        // SAFETY: `offset + 16 <= len` keeps all 8-lane unaligned loads in bounds.
-        let (a0, a1, b0, b1) = unsafe {
-            (
-                _mm256_loadu_ps(ap.add(offset)),
-                _mm256_loadu_ps(ap.add(offset + 8)),
-                _mm256_loadu_ps(bp.add(offset)),
-                _mm256_loadu_ps(bp.add(offset + 8)),
-            )
-        };
-        acc0 = _mm256_fmadd_ps(a0, b0, acc0);
-        acc1 = _mm256_fmadd_ps(a1, b1, acc1);
-        offset += 16;
-    }
-    while offset + 8 <= len {
-        // SAFETY: `offset + 8 <= len` keeps the 8-lane unaligned loads in bounds.
-        let (a0, b0) = unsafe {
-            (
-                _mm256_loadu_ps(ap.add(offset)),
-                _mm256_loadu_ps(bp.add(offset)),
-            )
-        };
-        acc0 = _mm256_fmadd_ps(a0, b0, acc0);
-        offset += 8;
-    }
-    // SAFETY: AVX2 is active in this `target_feature` function.
-    let mut sum = unsafe { hsum_ps(_mm256_add_ps(acc0, acc1)) };
-    if offset < len {
-        sum += dot_f32_scalar(&a[offset..], &b[offset..]);
-    }
-    sum
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees AVX2, FMA, and equal slice lengths.
+    unsafe { reduce_f32_avx2::<false>(a, b) }
 }
 
 #[target_feature(enable = "avx2,fma")]
@@ -303,6 +286,28 @@ pub(super) unsafe fn fastscan_lut_blocks<const B: usize>(
         for (i, sums) in acc32.into_iter().enumerate() {
             // SAFETY: `i < 4` and `out` has 32 `u32` elements.
             unsafe { _mm256_storeu_si256(out_ptr.add(8 * i).cast::<__m256i>(), sums) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avx2_dot_and_l2_match_scalar() {
+        assert!(std::arch::is_x86_feature_detected!("avx2"));
+        assert!(std::arch::is_x86_feature_detected!("fma"));
+        let f = |n| f32::from(u8::try_from(n).unwrap_or(0)) * 0.25;
+        let a: [f32; 67] = std::array::from_fn(|i| f((i * 17) % 23) - 2.75);
+        let b: [f32; 67] = std::array::from_fn(|i| f((i * 13) % 19) - 2.25);
+        for (o, n) in (0..4).flat_map(|o| [0, 1, 7, 8, 9, 15, 16, 17, 31, 33, 63].map(|n| (o, n))) {
+            let (sa, sb) = (&a[o..o + n], &b[o..o + n]);
+            // SAFETY: AVX2 and FMA were asserted above and slice lengths match.
+            let (d, l) = unsafe { (dot_f32_avx2(sa, sb), l2_squared_f32_avx2(sa, sb)) };
+            let (dr, lr) = (dot_f32_scalar(sa, sb), l2_squared_f32_scalar(sa, sb));
+            assert!((d - dr).abs() <= 1e-5 * (1.0 + dr.abs()));
+            assert!((l - lr).abs() <= 1e-5 * (1.0 + lr.abs()));
         }
     }
 }
