@@ -217,17 +217,6 @@ impl Quantizer for RaBitQ4Quantizer {
         self.encode_with_scratch(vec, norm_sq, code_out, meta_out, &mut scratch)
     }
 
-    fn encode_with_vec_norm(
-        &self,
-        target: &[f32],
-        vec_norm_sq: f32,
-        code_out: &mut [u8],
-        meta_out: &mut [u8],
-    ) -> Result<()> {
-        let mut scratch = Vec::with_capacity(self.rotator.padded_dim());
-        self.encode_with_scratch(target, vec_norm_sq, code_out, meta_out, &mut scratch)
-    }
-
     fn decode(&self, code: &[u8], meta: &[u8], out: &mut [f32]) -> Result<()> {
         validate_decode_args(
             self.dim,

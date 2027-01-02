@@ -44,17 +44,6 @@ pub trait Quantizer: Send + Sync {
     /// Encodes `vec` into `code_out` and `meta_out`.
     fn encode(&self, vec: &[f32], code_out: &mut [u8], meta_out: &mut [u8]) -> Result<()>;
 
-    /// Encodes `target` (which may be a cluster residual) while preserving original `vec_norm_sq`.
-    fn encode_with_vec_norm(
-        &self,
-        target: &[f32],
-        _vec_norm_sq: f32,
-        code_out: &mut [u8],
-        meta_out: &mut [u8],
-    ) -> Result<()> {
-        self.encode(target, code_out, meta_out)
-    }
-
     /// Reconstructs an approximate `f32` vector from `(code, meta)`.
     fn decode(&self, code: &[u8], meta: &[u8], out: &mut [f32]) -> Result<()>;
 
