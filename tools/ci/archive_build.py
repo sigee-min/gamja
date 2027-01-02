@@ -81,6 +81,7 @@ def partition_archive(source, workspace, archives, specs, plan, staged, spawned)
         non_test = data["rust-build-meta"]["non-test-binaries"]
         executables = {"target/" + b["path"]: pkg for pkg, bins in non_test.items() for b in bins}
         outputs = {}
+        threads = max(1, min(4, runner_cpus() // max(1, len(plan["active_jobs"]))))
         for job in plan["active_jobs"]:
             i = job - 1
             keys = {unit.split(":")[0] for unit in plan["assignments"][i]}
@@ -92,7 +93,7 @@ def partition_archive(source, workspace, archives, specs, plan, staged, spawned)
                 pkg: bins for pkg, bins in non_test.items() if pkg in packages}}
             payload = json.dumps({"rust-build-meta": meta, "rust-binaries": binaries}).encode()
             writer = stack.enter_context(subprocess.Popen(
-                ["zstd", "-q", "--long", "-o", archives[i]], stdin=subprocess.PIPE))
+                ["zstd", "-q", "--long", f"-T{threads}", "-o", archives[i]], stdin=subprocess.PIPE))
             writers.append(writer)
             # Match tar copy and stream blocks so each write flushes without rebuilding a MiB buffer.
             out = stack.enter_context(tarfile.open(fileobj=writer.stdin, mode="w|", bufsize=65536, copybufsize=65536))
