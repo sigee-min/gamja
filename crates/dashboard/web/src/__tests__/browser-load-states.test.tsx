@@ -6,6 +6,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import type { FileListResponse } from '@/lib/types';
 import { FilesView } from '@/views/user/FilesView';
+import { createDeferred } from './deferred';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -26,16 +27,6 @@ function Providers({ children }: PropsWithChildren) {
       <NotificationProvider>{children}</NotificationProvider>
     </TooltipProvider>
   );
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
 }
 
 describe('Browser load, error, stale, and empty states (#1351)', () => {
@@ -116,7 +107,7 @@ describe('Browser load, error, stale, and empty states (#1351)', () => {
     });
 
     it('drops stale directory failure responses after navigating to another path', async () => {
-      const slowRoot = deferred<FileListResponse>();
+      const slowRoot = createDeferred<FileListResponse>();
       vi.mocked(api.listFiles).mockImplementation(async (params) => {
         if (!params.path) return slowRoot.promise;
         return {

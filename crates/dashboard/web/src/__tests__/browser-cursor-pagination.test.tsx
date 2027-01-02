@@ -17,6 +17,7 @@ import { t } from '@/lib/i18n';
 import { FilesView } from '@/views/user/FilesView';
 import { RegistryView } from '@/views/user/RegistryView';
 import { useCursorPage } from '@/hooks/useCursorPage';
+import { createDeferred } from './deferred';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -38,16 +39,6 @@ function Providers({ children }: PropsWithChildren) {
       <NotificationProvider>{children}</NotificationProvider>
     </TooltipProvider>
   );
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
 }
 
 const OPAQUE_CURSOR = 'opaque/+?=next';
@@ -89,7 +80,7 @@ describe('Server cursor pagination (#1343)', () => {
   });
 
   it('retains only the current page, retires stale cursor responses and obtains a fresh continuation after going back', async () => {
-    const late = deferred<{ next_cursor: string; rows: string[] }>();
+    const late = createDeferred<{ next_cursor: string; rows: string[] }>();
     let firstLoads = 0;
     const load = vi.fn(async (key: string, cursor: string | null) => {
       if (key === 'A' && cursor === OPAQUE_CURSOR) return late.promise;
@@ -233,7 +224,7 @@ describe('Server cursor pagination (#1343)', () => {
 
   it.each(['en', 'ko'] as const)('locks only Next in %s while a repository page refreshes or fails', async (locale) => {
     const names = locale === 'en' ? ['First page', 'Previous page', 'Next page'] : ['첫 페이지', '이전 페이지', '다음 페이지'];
-    const refresh = deferred<never>();
+    const refresh = createDeferred<never>();
     vi.mocked(api.getRegistry).mockImplementation(async (params) => ({ configured: true, items: [], next_cursor: `${params?.after ?? ''}>` }));
     render(<RegistryView csrfToken="csrf" locale={locale} selectedRepo={null} onSelectRepo={vi.fn()} />, { wrapper: Providers });
     const nav = await screen.findByRole('navigation', { name: t('registry.repos_pagination', undefined, locale) });

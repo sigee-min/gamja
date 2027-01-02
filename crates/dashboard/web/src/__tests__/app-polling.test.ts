@@ -5,11 +5,13 @@ import { AdminApp } from '@/apps/AdminApp';
 import { useConsolePolling } from '@/hooks/useConsolePolling';
 import { createPollingController } from '@/lib/polling';
 import * as api from '@/lib/api';
+import { createDeferred } from './deferred';
 import {
   ADMIN_SESSION,
   CONFIGURED_AUTOPILOT_STATUS,
   FULL_CLUSTER_SNAPSHOT,
   FULL_TELEMETRY,
+  LOCAL_AUTH_STATUS,
 } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -31,19 +33,9 @@ vi.mock('@/lib/api', async (importOriginal) => {
   };
 });
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
 describe('createPollingController race & abort guards', () => {
   it('skips overlapping single-flight runs while an in-flight request is pending', async () => {
-    const req1 = deferred<string>();
+    const req1 = createDeferred<string>();
     const fetcher = vi.fn().mockReturnValueOnce(req1.promise);
     const onSuccess = vi.fn();
 
@@ -64,8 +56,8 @@ describe('createPollingController race & abort guards', () => {
   });
 
   it('aborts superseded request and ignores stale out-of-order resolution', async () => {
-    const req1 = deferred<string>();
-    const req2 = deferred<string>();
+    const req1 = createDeferred<string>();
+    const req2 = createDeferred<string>();
     const signals: AbortSignal[] = [];
 
     const fetcher = vi.fn((signal: AbortSignal) => {
@@ -99,7 +91,7 @@ describe('createPollingController race & abort guards', () => {
   });
 
   it('ignores late rejections from aborted or disposed requests', async () => {
-    const req1 = deferred<string>();
+    const req1 = createDeferred<string>();
     let capturedSignal: AbortSignal | undefined;
 
     const controller = createPollingController({
@@ -137,19 +129,7 @@ describe('App polling & preload AbortController integration', () => {
     vi.clearAllMocks();
     window.location.hash = '#/admin/overview';
     vi.mocked(api.getSession).mockResolvedValue(ADMIN_SESSION);
-    vi.mocked(api.getAuthStatus).mockResolvedValue({
-      rbac_configured: true,
-      rbac_scopes: ['admin'],
-      rbac_revision: 'r1',
-      oidc_configured: false,
-      oidc_issuer: null,
-      saml_configured: false,
-      saml_label: null,
-      saml_entity_id: null,
-      scim_configured: false,
-      local_admin_initialized: true,
-      local_admin_disabled: false,
-    });
+    vi.mocked(api.getAuthStatus).mockResolvedValue(LOCAL_AUTH_STATUS);
     vi.mocked(api.getOpsTelemetry).mockResolvedValue(FULL_TELEMETRY);
     vi.mocked(api.getAutopilotStatus).mockResolvedValue(CONFIGURED_AUTOPILOT_STATUS);
     vi.mocked(api.getCatalog).mockResolvedValue({ buckets: ['b1'], prefixes: [], objects: [] });
@@ -167,7 +147,7 @@ describe('App polling & preload AbortController integration', () => {
   });
 
   it('passes AbortSignal to admin pollers and aborts in-flight requests on unmount', async () => {
-    const slowSnapshot = deferred<typeof FULL_CLUSTER_SNAPSHOT>();
+    const slowSnapshot = createDeferred<typeof FULL_CLUSTER_SNAPSHOT>();
     const signals: AbortSignal[] = [];
 
     vi.mocked(api.getClusterSnapshot).mockImplementation((opts) => {
@@ -194,8 +174,8 @@ describe('App polling & preload AbortController integration', () => {
   });
 
   it('ignores stale initial admin snapshot when superseded by a newer refresh', async () => {
-    const slowFirst = deferred<typeof FULL_CLUSTER_SNAPSHOT>();
-    const fastSecond = deferred<typeof FULL_CLUSTER_SNAPSHOT>();
+    const slowFirst = createDeferred<typeof FULL_CLUSTER_SNAPSHOT>();
+    const fastSecond = createDeferred<typeof FULL_CLUSTER_SNAPSHOT>();
     const signals: AbortSignal[] = [];
 
     vi.mocked(api.getClusterSnapshot)
@@ -264,7 +244,7 @@ describe('App polling & preload AbortController integration', () => {
     expect(screen.getByText('Devices shown: 64')).toBeInTheDocument();
   });
   it('shows a retryable error instead of an endless loader when the first snapshot fails', async () => {
-    const retry = deferred<typeof FULL_CLUSTER_SNAPSHOT>();
+    const retry = createDeferred<typeof FULL_CLUSTER_SNAPSHOT>();
     vi.mocked(api.getClusterSnapshot)
       .mockRejectedValueOnce(new api.ApiError(503))
       .mockReturnValueOnce(retry.promise)
@@ -338,7 +318,7 @@ describe('App polling & preload AbortController integration', () => {
     expect(screen.getByText('Devices shown: 64')).toBeInTheDocument();
 
     const retry = within(screen.getByRole('banner')).getByRole('button', { name: 'Try again' });
-    const pending = deferred<typeof FULL_CLUSTER_SNAPSHOT>();
+    const pending = createDeferred<typeof FULL_CLUSTER_SNAPSHOT>();
     snapshot.mockReturnValueOnce(pending.promise);
     await act(async () => retry.click());
     expect(snapshot).toHaveBeenCalledTimes(4);
@@ -357,8 +337,8 @@ describe('App polling & preload AbortController integration', () => {
 
   it('takes the mode only from a report that has just come, and keeps telemetry with its controller', async () => {
     vi.useFakeTimers();
-    const asked: ReturnType<typeof deferred<typeof FULL_TELEMETRY>>[] = [];
-    vi.mocked(api.getOpsTelemetry).mockImplementation(() => (asked.push(deferred()), asked.at(-1)!.promise));
+    const asked: ReturnType<typeof createDeferred<typeof FULL_TELEMETRY>>[] = [];
+    vi.mocked(api.getOpsTelemetry).mockImplementation(() => (asked.push(createDeferred()), asked.at(-1)!.promise));
     const onSessionExpired = vi.fn();
     vi.mocked(api.getClusterSnapshot).mockRejectedValue(DOWN);
     const { result } = renderHook(() =>

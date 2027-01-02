@@ -25,6 +25,7 @@ import {
   VolumeK8sYamlCards,
 } from '@/views/user/volumes/VolumeK8sYamlCards';
 import { UserWebhooksView } from '@/views/user/UserWebhooksView';
+import { createDeferred } from './deferred';
 import { USER_SESSION } from './fixtures';
 import { storageListWireResponse } from './storageListWireFixture';
 
@@ -68,16 +69,6 @@ beforeEach(() => {
 });
 
 const commands = () => [...document.querySelectorAll('pre')].map((block) => block.textContent);
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 const provide = (ui: React.ReactNode) => (
   <TooltipProvider>
@@ -299,7 +290,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
       ['userView.docker_no_address', { endpoint: null, can_pull: true, can_push: true, items }, []],
       ['empty.registry_unconfigured', { configured: false }, []],
     ])('follow the answer for this repository: %s', async (reason, answer, expected) => {
-      const pending = deferred<RegistryQueryResponse>();
+      const pending = createDeferred<RegistryQueryResponse>();
       const other = { ...ANSWER, endpoint: 'https://other.test', can_pull: true, can_push: true, items };
       vi.mocked(api.getRegistry).mockImplementation(async (params) =>
         params?.repository === 'ml/inference' ? pending.promise : other,
@@ -1115,10 +1106,10 @@ describe('FilesView directory identity', () => {
     setLocale(locale);
     const { shares } = await api.getShares();
     const dav = { shares, webdav_endpoint: 'https://files.example.test/dav/', webdav_shares: ['team-files'] };
-    let answer = deferred<SharesResponse>();
-    vi.mocked(api.getShares).mockImplementation(() => (answer = deferred<SharesResponse>()).promise);
+    let answer = createDeferred<SharesResponse>();
+    vi.mocked(api.getShares).mockImplementation(() => (answer = createDeferred<SharesResponse>()).promise);
     vi.mocked(api.listFiles).mockResolvedValue(listing('root.txt'));
-    const late = deferred<Awaited<ReturnType<typeof api.createDavCredentials>>>();
+    const late = createDeferred<Awaited<ReturnType<typeof api.createDavCredentials>>>();
     vi.mocked(api.createDavCredentials)
       .mockResolvedValueOnce({ username: 'oidc', password: 'one-time' })
       .mockReturnValueOnce(late.promise);
@@ -1159,10 +1150,10 @@ describe('FilesView directory identity', () => {
   });
 
   it('clears rows and permissions immediately and ignores out-of-order directory responses', async () => {
-    const alpha = deferred<FileListResponse>();
-    const beta = deferred<FileListResponse>();
-    const staleRefresh = deferred<FileListResponse>();
-    const refresh = deferred<FileListResponse>();
+    const alpha = createDeferred<FileListResponse>();
+    const beta = createDeferred<FileListResponse>();
+    const staleRefresh = createDeferred<FileListResponse>();
+    const refresh = createDeferred<FileListResponse>();
     vi.mocked(api.listFiles)
       .mockResolvedValueOnce(listing('root.txt'))
       .mockReturnValueOnce(alpha.promise)
@@ -1215,8 +1206,8 @@ describe('FilesView directory identity', () => {
   });
 
   it('resets nested path, open dialog and picker across share changes and deselection', async () => {
-    const other = deferred<FileListResponse>();
-    const root = deferred<FileListResponse>();
+    const other = createDeferred<FileListResponse>();
+    const root = createDeferred<FileListResponse>();
     vi.mocked(api.listFiles)
       .mockResolvedValueOnce(listing('root.txt'))
       .mockResolvedValueOnce(listing('same.txt', 'v-team'))
@@ -1265,7 +1256,7 @@ describe('FilesView directory identity', () => {
   });
 
   it('keeps the active access-denied result and ignores a late failure from the previous share', async () => {
-    const stale = deferred<FileListResponse>();
+    const stale = createDeferred<FileListResponse>();
     vi.mocked(api.listFiles)
       .mockResolvedValueOnce(listing('root.txt'))
       .mockReturnValueOnce(stale.promise)
@@ -1293,10 +1284,10 @@ describe('FilesView directory identity', () => {
   });
 
   it('ignores an old picker and delayed upload even after returning to the same directory', async () => {
-    const oldUpload = deferred<unknown>();
-    const newUpload = deferred<unknown>();
-    const revisit = deferred<FileListResponse>();
-    const refreshed = deferred<FileListResponse>();
+    const oldUpload = createDeferred<unknown>();
+    const newUpload = createDeferred<unknown>();
+    const revisit = createDeferred<FileListResponse>();
+    const refreshed = createDeferred<FileListResponse>();
     vi.mocked(api.listFiles)
       .mockResolvedValueOnce(listing('first-root.txt'))
       .mockResolvedValueOnce(listing('nested.txt'))
@@ -1353,7 +1344,7 @@ describe('FilesView directory identity', () => {
 
   it.each(['team-files', null])('asks in the language of its view before it deletes (in %s)', async (share) => {
     const [first, next] = share ? ['first', 'x'.repeat(200)] : ['team-files', 'other-files'];
-    const removal = deferred<unknown>();
+    const removal = createDeferred<unknown>();
     const containers = [first, next].map((name) => ({ kind: 'share', name, can_delete: true }));
     const command = share ? vi.mocked(api.storageCommand) : vi.mocked(api.containerCommand);
     vi.mocked(api.containerCommand).mockResolvedValueOnce({ containers });
@@ -1377,9 +1368,9 @@ describe('FilesView directory identity', () => {
   it.each(['mkdir', 'rename', 'delete'] as const)(
     'ignores a delayed %s completion without closing the next directory dialog',
     async (operation) => {
-      const mutation = deferred<unknown>();
-      const currentMutation = deferred<unknown>();
-      const refresh = deferred<FileListResponse>();
+      const mutation = createDeferred<unknown>();
+      const currentMutation = createDeferred<unknown>();
+      const refresh = createDeferred<FileListResponse>();
       const request =
         operation === 'mkdir'
           ? api.mkdir

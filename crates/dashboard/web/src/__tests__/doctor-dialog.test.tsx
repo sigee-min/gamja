@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DoctorDialog } from '@/components/modals/diagnostics/DoctorDialog';
 import { ApiError, getOpsDoctor, getOpsPreflight } from '@/lib/api';
 import type { DoctorReport } from '@/lib/types';
+import { createDeferred } from './deferred';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -32,14 +33,6 @@ const report: DoctorReport = {
   ],
 };
 
-function deferredReport() {
-  let resolve!: (value: DoctorReport) => void;
-  const promise = new Promise<DoctorReport>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
-
 describe('DoctorDialog', () => {
   beforeEach(() => {
     vi.mocked(getOpsDoctor).mockReset();
@@ -47,8 +40,8 @@ describe('DoctorDialog', () => {
   });
 
   it('renders Doctor results on open and rerun without waiting for preflight', async () => {
-    const initial = deferredReport();
-    const rerun = deferredReport();
+    const initial = createDeferred<DoctorReport>();
+    const rerun = createDeferred<DoctorReport>();
     vi.mocked(getOpsDoctor).mockReturnValueOnce(initial.promise).mockReturnValueOnce(rerun.promise);
     vi.mocked(getOpsPreflight).mockReturnValue(new Promise(() => {}));
 
@@ -165,7 +158,7 @@ describe('DoctorDialog', () => {
   });
 
   it('aborts on close and ignores a late response after reopening', async () => {
-    const initial = deferredReport();
+    const initial = createDeferred<DoctorReport>();
     vi.mocked(getOpsDoctor)
       .mockReturnValueOnce(initial.promise)
       .mockResolvedValueOnce({ ...report, overall: 'pass', warned: 0, checks: [] });

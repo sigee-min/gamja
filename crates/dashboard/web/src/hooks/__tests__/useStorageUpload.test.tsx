@@ -7,6 +7,7 @@ import * as api from '@/lib/api';
 import type { UploadSession } from '@/lib/types';
 import { resumableUpload } from '@/lib/upload';
 import { FilesView } from '@/views/user/FilesView';
+import { createDeferred } from '@/__tests__/deferred';
 
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
@@ -44,16 +45,6 @@ function mockFile(size: number) {
   // Exercise boundary sizes without allocating large test blobs.
   Object.defineProperty(file, 'size', { value: size });
   return file;
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
 }
 
 function expectIdle(uploads: ReturnType<typeof useStorageUpload>) {
@@ -109,9 +100,9 @@ describe.each(['objects', 'files'] as const)('storage upload lifecycle (%s)', (k
   });
 
   it.each([false, true])('keeps single-flight ownership until cancellation settles (resumable=%s)', async (resumable) => {
-    const first = deferred<UploadSession>();
-    const second = deferred<UploadSession>();
-    const reload = deferred<void>();
+    const first = createDeferred<UploadSession>();
+    const second = createDeferred<UploadSession>();
+    const reload = createDeferred<void>();
     const onReload = vi.fn().mockReturnValue(reload.promise);
     if (resumable) {
       vi.mocked(resumableUpload).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
@@ -215,7 +206,7 @@ it('dispatches FilesView uploads to the current directory and keeps cancel wired
   vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
   vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
   vi.mocked(api.listFiles).mockResolvedValue({ entries: [], can_upload: true, resumable: true });
-  const transfer = deferred<UploadSession>();
+  const transfer = createDeferred<UploadSession>();
   vi.mocked(resumableUpload).mockReturnValueOnce(transfer.promise);
   const { container } = render(
     <TooltipProvider>
