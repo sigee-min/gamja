@@ -87,7 +87,7 @@ impl DirStreamState {
                 .0
                 .allowed(&kind.resource_path(&child), kind.read_action())
             {
-                return Some(Box::new(Entry(node, self.fs.0.binding.id.clone())));
+                return Some(Box::new(Entry::from_node(node, self.fs.0.binding_id())));
             }
         }
         None
@@ -260,7 +260,7 @@ impl Files {
         if !permitted {
             return Err(FsError::Forbidden);
         }
-        Ok(Box::new(Metadata(node, self.0.binding.id.clone())))
+        Ok(Box::new(Metadata::from_node(&node, self.0.binding_id())))
     }
 
     async fn open_dir_stream(&self, p: String) -> FsResult<FsStream<Box<dyn DavDirEntry>>> {

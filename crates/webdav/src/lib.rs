@@ -31,15 +31,6 @@ impl FileKind {
         node.map(Self::of)
     }
 
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Directory => "directory",
-            Self::Symlink => "symlink",
-            Self::Other => "other",
-        }
-    }
-
     pub(crate) const fn is_dir(self) -> bool {
         matches!(self, Self::Directory)
     }
