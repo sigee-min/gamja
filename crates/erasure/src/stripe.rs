@@ -497,7 +497,9 @@ mod tests {
                         s.spawn(|| {
                             let (mut r, mut sl, mut fl) =
                                 (rs_orig.clone(), lrc_orig.clone(), lrc_orig.clone());
-                            (r[0].fill(0xA5), r[4].fill(0xA5), sl[1].fill(0xC3));
+                            r[0].fill(0xA5);
+                            r[4].fill(0xA5);
+                            sl[1].fill(0xC3);
                             for &i in &[0, 3, 6, 8] {
                                 fl[i].fill(0x3C);
                             }
