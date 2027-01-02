@@ -1,5 +1,5 @@
 use super::filter::SubtreeMeta;
-use crate::policy::{compute_label_bloom, tier_bit, MediaClass, TierRole};
+use crate::policy::{MediaClass, TierRole, compute_label_bloom, tier_bit};
 use crate::rank::{build_ring, hash64_bytes};
 use crate::replication::ReplicaTarget;
 use contracts::replication::ReplicaId;
