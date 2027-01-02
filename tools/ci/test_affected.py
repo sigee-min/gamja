@@ -20,6 +20,7 @@ import layout
 import execution
 import planning
 import targets
+import tiers
 import lint
 import argparse
 import io
@@ -149,7 +150,7 @@ def _metadata() -> dict:
             "targets": [{"kind": ["lib"], "name": name, "test": True},
                         *({"kind": ["test"], "name": key, "test": True,
                            "src_path": f"{ROOT}/{path}/tests/{key}.rs"}
-                          for key in ("only", "other", "architecture"))],
+                          for key in ("only", "other", "architecture", "integration"))],
             "manifest_path": f"{ROOT}/{path}/Cargo.toml",
             "dependencies": [{"name": dep, "kind": "dev"} for dep in deps],
         }
@@ -169,6 +170,7 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(scope["clippy_packages"], ["core"])
         self.assertEqual(scope["targets"]["mid"], ["lib"])
         self.assertEqual(set(scope["targets"]), {"core", "mid"})
+        self.assertEqual(scope["durability"], {})
         both = self.scope("crates/core/src/lib.rs", "crates/mid/src/lib.rs")
         self.assertEqual(both["consumers"], ["leaf"])
         self.assertIn("test:other", both["targets"]["mid"])
@@ -418,11 +420,35 @@ class RealWorkspaceScopeTest(unittest.TestCase):
                          direct - targets.UI_PACKAGES - {"bench", "volume"})
         self.assertEqual(scope["build_only"], ["workspace-hack"])
         self.assertEqual(scope["clippy_packages"], ["volume", "workspace-hack"])
-        self.assertEqual(set(plan["budgets"]), {"fast"})
+        self.assertEqual(set(plan["budgets"]), {"fast", "durability"})
         self.assertFalse(any(scope[k] for k in ("web", "build_ui", "lint_ui", "console", "smoke",
                                                 "fixed_units", "deploy_checks", "metrics_hotpath")))
         self.assertEqual(targets.cargo_flags(scope)[-2:], ["--lib", "--tests"])
         self.assertEqual(list(lint.commands(scope)), ["clippy"])
+
+    def test_durability_follows_every_dependent(self):
+        main = affected.ci_scope([], self.metadata, full=True)["durability"]
+        self.assertEqual(main, {pkg: sorted(keys) for pkg, keys in tiers.durable_targets().items()})
+        pr = {pkg: keys for pkg, keys in main.items() if pkg not in ("gamja", "gateway-e2e")}
+        for path, expected in (
+            ("crates/pool/src/lib.rs", {"pool", "registry", "transport", "nfs", "sqs",
+                                        "gamja-agent", "gamja-controller"}),
+            ("crates/rdb/src/lib.rs", {"rdb", "gamja-agent"}),
+            ("crates/sqs/tests/integration.rs", {"sqs"}),
+            ("docs/guide.md", set()),
+            *((path, pr.keys()) for path in ("Cargo.lock", "rust-toolchain.toml", "tools/ci/planning.py", "unknown/new")),
+        ):
+            with self.subTest(path=path):
+                scope = affected.ci_scope([path], self.metadata)
+                self.assertEqual(scope["durability"], {pkg: main[pkg] for pkg in expected})
+                plan = planning.create_plan(scope)
+                units = [unit for job in plan["assignments"] for unit in job]
+                self.assertEqual(len(units), len(set(units)))
+                self.assertLessEqual(expected, {unit.split(":")[0] for unit in units})
+                for lost in expected:
+                    short = {pkg: keys for pkg, keys in scope["durability"].items() if pkg != lost}
+                    with self.assertRaises(SystemExit):
+                        planning.create_plan(scope | {"durability": short})
 
     def test_dag_and_sweep_follow_dependency_inputs(self):
         for path in ("Cargo.toml", "Cargo.lock", "apps/agent/Cargo.toml", "crates/workspace-hack/src/lib.rs",

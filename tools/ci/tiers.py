@@ -37,6 +37,15 @@ def modules(profile):
     return result
 
 
+def durable_targets():
+    """Cargo targets that own durability cases, read from the profile filter itself."""
+    terms = tomllib.loads(CONFIG.read_text())["profile"]["durability"]["default-filter"]
+    owners = re.findall(r"package\(([\w-]+)\) & (?:binary\(([\w-]+)\)|kind\(lib\))", terms)
+    if len(owners) != terms.count("package("):
+        raise ValueError("durability filter names a package without one Cargo target")
+    return {pkg: {f"test:{name}" if name else "lib" for key, name in owners if key == pkg} for pkg, _ in owners}
+
+
 def cases(data):
     for binary, suite in data["rust-suites"].items():
         for name, case in suite["testcases"].items():

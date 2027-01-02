@@ -1,6 +1,7 @@
 """Cargo targets owned by the PR fast tier. Main discovers the entire workspace."""
 from pathlib import Path
 import re
+import tiers
 
 # These tests link dashboard UI features even for --lib.
 CONSOLE_PACKAGE = "gamja-console"
@@ -121,6 +122,20 @@ def fast_targets(packages, direct, consumers, fixtures, runtime, broad, sandbox,
     return dict(sorted(targets.items()))
 
 
+def durable_targets(names, full):
+    """Targets of these packages that own durability cases. Main-only targets need a full run."""
+    owners = tiers.durable_targets()
+    chosen = {name: sorted(owners[name] - (set() if full else MAIN_ONLY.get(name, set())))
+              for name in sorted(owners.keys() & names)}
+    return {name: keys for name, keys in chosen.items() if keys}
+
+
+def selected_targets(scope):
+    """Every target a run archives: the fast selection joined with the durability selection."""
+    fast, durable = scope["targets"], scope["durability"]
+    return {pkg: sorted({*fast.get(pkg, ()), *durable.get(pkg, ())}) for pkg in sorted(fast.keys() | durable.keys())}
+
+
 def binary_ids(targets):
     return {pkg if key == "lib" else f"{pkg}::{key.removeprefix('test:').replace('bin:', 'bin/')}"
             for pkg, keys in targets.items() for key in keys}
@@ -140,7 +155,7 @@ def cargo_flags(scope, *, lint=False):
         for owner in scope["fixture_features"]:
             flags.extend(["--features", f"{owner}/test-support"])
     for (pkg, key), feature in TARGET_FEATURES.items():
-        if pkg in packages and key in scope["targets"][pkg]:
+        if pkg in packages and key in scope["targets"].get(pkg, ()):
             flags.extend(["--features", feature])
     return flags
 

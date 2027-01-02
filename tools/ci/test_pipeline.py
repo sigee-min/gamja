@@ -1733,6 +1733,7 @@ class ExecutionTests(unittest.TestCase):
         scope["test_packages"] = [] if fixed_only else ["pool", "big"]
         scope["build_only"] = sorted(set(scope["build_packages"]) - set(scope["test_packages"]))
         scope["targets"] = dict.fromkeys(scope["test_packages"], ["lib"])
+        scope["durability"] = {} if fixed_only else {"pool": ["lib", "test:integration"]}
         sample = timing.scoped_timings(timing.load_timings(), scope)
         plan = dict(job=1, scope=scope, **costs.placement([units, ["big:2/2"] if not fixed_only else []], sample))
         plan.update(planning.expected(scope, plan))
@@ -1999,9 +2000,6 @@ class ExecutionTests(unittest.TestCase):
         plan = planning.create_plan(scope)
         rc, _, report, root, _ = self._build_archive(plan)
         self.assertEqual(rc, 0, report)
-        job = next(i for i, units in enumerate(plan["assignments"], 1) if "volume" in units)
-        overlay = root / ci_policy.shard_stage_dir(job)
-        args = argparse.Namespace(job=job, workspace=overlay, temp_dir=root / "tmp", report_out=root / "report")
         output = root / "output"
         calls = []
 
@@ -2015,7 +2013,8 @@ class ExecutionTests(unittest.TestCase):
                     (meta / (file + ".json")).write_text("{}")
                 return 0
             self.assertEqual(cmd[:2], ["cargo-nextest", "nextest"])
-            self.assertEqual(cmd[cmd.index("--profile") + 1], "fast")
+            profile = cmd[cmd.index("--profile") + 1]
+            self.assertIn(profile, name)
             self.assertNotIn("ci_metrics", " ".join(cmd))
             self.assertTrue(pathlib.Path(cmd[cmd.index("--binaries-metadata") + 1]).is_file())
             expr = cmd[cmd.index("-E") + 1]
@@ -2039,7 +2038,7 @@ class ExecutionTests(unittest.TestCase):
             skipped = {evidence} if omit == "filtered" else set()
             if stdout_path:
                 if omit == "missing" and name.startswith("inventory"):
-                    ids.remove(evidence)
+                    ids.discard(evidence)
                 case = {"ignored": False, "filter-match": {"status": "matches"}}
                 suites = {key: {"status": "listed", "testcases": dict.fromkeys(
                     names[key], {**case, "filter-match": {"status": "mismatch"}} if key in skipped else case)}
@@ -2049,21 +2048,26 @@ class ExecutionTests(unittest.TestCase):
                         if binary in suites:
                             suites[binary]["testcases"][prefix + "::soak"] = dict(case, ignored=True)
                 pathlib.Path(stdout_path).write_text(json.dumps({"rust-suites": suites}))
-            elif omit != "junit":
-                self.assertEqual(env["GAMJA_TEST_FAST_SYNC"], "1")
-                path = overlay / "target/nextest/fast/junit.xml"
+            elif omit != profile:
+                self.assertEqual(env["GAMJA_TEST_FAST_SYNC"], "1" if profile == "fast" else "0")
+                path = overlay / "target/nextest" / profile / "junit.xml"
                 path.parent.mkdir(exist_ok=True)
                 rows = "".join(f'<testcase classname="{key}" name="{name}" time="0.1"/>'
                                for key in ids - skipped for name in names[key])
                 path.write_text(f"<testsuite>{rows}</testsuite>")
             return 0
 
-        evidence = "contracts::decision_evidence"
         own, other = "list fast gamja-agent:1/2", "proof fast gamja-agent:1/2 2/2"
         partitions = {(own, ()): "in no partition", (own, ("foreign",)): "not in the unpartitioned list",
                       (other, ("ordinary::fast_case",)): "listed in partitions 1 and 2"}
-        for omit, rc in (("missing", 1), ("empty", 1), ("junit", 1), *((fault, 1) for fault in partitions),
-                         ("filtered", 0), ("bare lib", 0), (None, 0)):
+        fast, durable = "contracts::decision_evidence", "transport::integration"
+        for evidence, omit, rc in (
+                (fast, "missing", 1), (fast, "empty", 1), (durable, "missing", 1), (durable, "empty", 1),
+                (fast, "fast", 1), (durable, "durability", 1), *(("gamja-agent:1/2", fault, 1) for fault in partitions),
+                (fast, "filtered", 0), ("volume", "bare lib", 0), (fast, None, 0), (durable, None, 0)):
+            job = next(i for i, units in enumerate(plan["assignments"], 1) if evidence.split("::")[0] in units)
+            overlay = root / ci_policy.shard_stage_dir(job)
+            args = argparse.Namespace(job=job, workspace=overlay, temp_dir=root / "tmp", report_out=root / "report")
             output.unlink(missing_ok=True)
             with mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output), CI_PLAN_DIGEST=planning.digest(plan)), \
                     mock.patch.object(runner.JobRunner, "phase", side_effect=phase), \
