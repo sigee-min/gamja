@@ -43,11 +43,17 @@ impl FileKind {
         matches!(self, Self::Symlink)
     }
 
-    pub(crate) fn resource_path(self, path: &str) -> String {
-        match self {
-            Self::Directory if !path.is_empty() => format!("{path}/"),
-            _ => path.to_owned(),
+    pub(crate) fn push_resource_path(self, buf: &mut String, segment: &str) {
+        buf.push_str(segment);
+        if self.is_dir() && !buf.is_empty() {
+            buf.push('/');
         }
+    }
+
+    pub(crate) fn resource_path(self, path: &str) -> String {
+        let mut out = String::with_capacity(path.len() + usize::from(self.is_dir()));
+        self.push_resource_path(&mut out, path);
+        out
     }
 
     pub(crate) const fn read_action(self) -> &'static str {
