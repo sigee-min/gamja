@@ -30,7 +30,7 @@ pub(crate) trait StripeCodec: Clone + Send + Sync + 'static {
     fn shape(&self) -> (usize, usize);
     fn validate_plan(&self, plan: &Self::Plan) -> Result<()>;
     fn is_noop(plan: &Self::Plan) -> bool;
-    fn parallel_indices(plan: &Self::Plan) -> (&[usize], Vec<usize>);
+    fn parallel_indices(plan: &Self::Plan) -> (&[usize], &[usize]);
     fn encode_range<D: AsRef<[u8]>, P: AsMut<[u8]>>(
         &self,
         data: &[D],
@@ -159,7 +159,7 @@ pub(crate) trait StripeCodec: Clone + Send + Sync + 'static {
                           part_shards: &Vec<Vec<u8>>,
                           range: Range<usize>| {
                     let len = range.len();
-                    for &dst_idx in &write_indices {
+                    for &dst_idx in write_indices {
                         shards[dst_idx].as_mut()[range.clone()]
                             .copy_from_slice(&part_shards[dst_idx][..len]);
                     }
@@ -490,6 +490,29 @@ mod tests {
                 lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut full, workers)
                     .unwrap();
                 assert_eq!(full, lrc_orig, "lrc full len={len} workers={workers}");
+            }
+            if len == 6 * c + 13 {
+                std::thread::scope(|s| {
+                    for w in &[2, 3, 4, 4] {
+                        s.spawn(|| {
+                            let (mut r, mut sl, mut fl) =
+                                (rs_orig.clone(), lrc_orig.clone(), lrc_orig.clone());
+                            r[0].fill(0xA5);
+                            r[4].fill(0xA5);
+                            sl[1].fill(0xC3);
+                            for &i in &[0, 3, 6, 8] {
+                                fl[i].fill(0x3C);
+                            }
+                            rs.reconstruct_with_plan_workers(&rs_plan, &mut r, *w)
+                                .unwrap();
+                            lrc.reconstruct_with_plan_workers(&lrc_local_plan, &mut sl, *w)
+                                .unwrap();
+                            lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut fl, *w)
+                                .unwrap();
+                            assert_eq!((&r, &sl, &fl), (&rs_orig, &lrc_orig, &lrc_orig));
+                        });
+                    }
+                });
             }
         }
 

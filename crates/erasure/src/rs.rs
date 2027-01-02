@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use model::{Error, Result};
 
@@ -22,41 +22,45 @@ pub struct ReedSolomon {
     data_shards: usize,
     parity_shards: usize,
     /// Row-major `parity_shards x data_shards` parity matrix. Row 0 is all `1`s.
-    parity_matrix: Vec<u8>,
+    parity_matrix: Arc<[u8]>,
 }
 
-/// Reusable, zero-allocation-per-stripe decoding plan for [`ReedSolomon`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RsDecodePlan {
+#[derive(Debug, PartialEq, Eq)]
+struct RsDecodePlanData {
     data_shards: usize,
     parity_shards: usize,
-    missing_data: Vec<usize>,
-    missing_parity: Vec<usize>,
+    missing_data_len: usize,
+    /// Ordered write targets: `missing_data` followed by `data_shards + missing_parity`.
+    shards_written: Vec<usize>,
     source_shards: Vec<usize>,
-    /// Row-major `missing_data.len() x source_shards.len()` decode coefficients.
+    /// Row-major `missing_data_len x source_shards.len()` decode coefficients.
     decode_matrix: Vec<u8>,
     /// Sorted surviving shard indices read when executing this plan.
     shards_read: Vec<usize>,
 }
 
+/// Reusable, zero-allocation-per-stripe decoding plan for [`ReedSolomon`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RsDecodePlan(Arc<RsDecodePlanData>);
+
 impl RsDecodePlan {
     /// Returns the sorted surviving shard indices read by this plan.
     pub(crate) fn shards_read(&self) -> &[usize] {
-        &self.shards_read
+        &self.0.shards_read
+    }
+
+    fn shards_written(&self) -> &[usize] {
+        &self.0.shards_written
     }
 
     /// Returns true if all data/parity reconstruction steps use only XOR/copy
     /// coefficients (`0` or `1`, no general GF multiplication).
     #[cfg(test)]
     pub(crate) fn is_pure_xor(&self) -> bool {
-        self.decode_matrix.iter().all(|&c| c <= 1) && self.missing_parity.iter().all(|&p| p == 0)
-    }
-
-    fn write_indices(&self) -> Vec<usize> {
-        let mut out = Vec::with_capacity(self.missing_data.len() + self.missing_parity.len());
-        out.extend_from_slice(&self.missing_data);
-        out.extend(self.missing_parity.iter().map(|&p| self.data_shards + p));
-        out
+        self.0.decode_matrix.iter().all(|&c| c <= 1)
+            && self.0.shards_written[self.0.missing_data_len..]
+                .iter()
+                .all(|&dst| dst == self.0.data_shards)
     }
 }
 
@@ -85,19 +89,15 @@ impl ReedSolomon {
 
         // Standard Cauchy matrix C[i, j] = 1 / (x_i ^ y_j) with x_i = i (0..m)
         // and y_j = m + j (m..m+k), then column-scaled by C[0, j]^(-1) = (m + j).
-        let mut parity_matrix = vec![0u8; parity_shards * data_shards];
-        for i in 0..parity_shards {
-            let x_i = i as u8;
-            for j in 0..data_shards {
-                let y_j = (parity_shards + j) as u8;
-                let c_ij = GF_INV[(x_i ^ y_j) as usize];
-                let scaled = gf_mul(c_ij, y_j);
-                if i == 0 {
-                    debug_assert_eq!(scaled, 1);
-                }
-                parity_matrix[i * data_shards + j] = scaled;
-            }
-        }
+        let parity_matrix: Arc<[u8]> = (0..parity_shards * data_shards)
+            .map(|idx| {
+                let x_i = (idx / data_shards) as u8;
+                let y_j = (parity_shards + (idx % data_shards)) as u8;
+                let scaled = gf_mul(GF_INV[(x_i ^ y_j) as usize], y_j);
+                debug_assert!(x_i != 0 || scaled == 1);
+                scaled
+            })
+            .collect();
 
         Ok(Self {
             data_shards,
@@ -158,39 +158,27 @@ impl ReedSolomon {
             ));
         }
 
-        let mut missing_data = Vec::new();
+        let mut shards_written = Vec::new();
         let mut present_data = Vec::new();
         for (j, &is_present) in present[..self.data_shards].iter().enumerate() {
             if is_present {
                 present_data.push(j);
             } else {
-                missing_data.push(j);
+                shards_written.push(j);
             }
         }
+        let missing_data_len = shards_written.len();
 
-        let mut missing_parity = Vec::new();
         let mut present_parity = Vec::new();
         for (p, &is_present) in present[self.data_shards..].iter().enumerate() {
             if is_present {
                 present_parity.push(p);
             } else {
-                missing_parity.push(p);
+                shards_written.push(self.data_shards + p);
             }
         }
 
-        if missing_data.is_empty() && missing_parity.is_empty() {
-            return Ok(RsDecodePlan {
-                data_shards: self.data_shards,
-                parity_shards: self.parity_shards,
-                missing_data,
-                missing_parity,
-                source_shards: Vec::new(),
-                decode_matrix: Vec::new(),
-                shards_read: Vec::new(),
-            });
-        }
-
-        let t = missing_data.len();
+        let t = missing_data_len;
         if t > present_parity.len() {
             return Err(Error::Corruption(
                 format!(
@@ -204,86 +192,81 @@ impl ReedSolomon {
             ));
         }
 
-        if t == 0 {
-            return Ok(RsDecodePlan {
-                data_shards: self.data_shards,
-                parity_shards: self.parity_shards,
-                missing_data,
-                missing_parity,
-                source_shards: Vec::new(),
-                decode_matrix: Vec::new(),
-                shards_read: (0..self.data_shards).collect(),
-            });
-        }
-
-        // Prefer lower-indexed parities first so parity 0 (all 1s) is always picked
-        // for single-data-shard losses -> pure XOR fast path.
-        let chosen_parities = &present_parity[..t];
-        let mut sub = vec![0u8; t * t];
-        for (a, &p) in chosen_parities.iter().enumerate() {
-            let row = self.parity_row(p);
-            for (b, &m_j) in missing_data.iter().enumerate() {
-                sub[a * t + b] = row[m_j];
+        let (source_shards, decode_matrix, shards_read) = if shards_written.is_empty() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else if t == 0 {
+            (Vec::new(), Vec::new(), (0..self.data_shards).collect())
+        } else {
+            // Prefer lower-indexed parities first so parity 0 (all 1s) is always picked
+            // for single-data-shard losses -> pure XOR fast path.
+            let chosen_parities = &present_parity[..t];
+            let mut sub = vec![0u8; t * t];
+            for (a, &p) in chosen_parities.iter().enumerate() {
+                let row = self.parity_row(p);
+                for (b, &m_j) in shards_written[..t].iter().enumerate() {
+                    sub[a * t + b] = row[m_j];
+                }
             }
-        }
 
-        let inv = invert_square(&sub, t).ok_or_else(|| {
-            Error::Corruption(
-                format!(
-                    "singular RS({}, {}) decode submatrix",
-                    self.data_shards, self.parity_shards
+            let inv = invert_square(&sub, t).ok_or_else(|| {
+                Error::Corruption(
+                    format!(
+                        "singular RS({}, {}) decode submatrix",
+                        self.data_shards, self.parity_shards
+                    )
+                    .into(),
                 )
-                .into(),
-            )
-        })?;
+            })?;
 
-        let mut source_shards = Vec::with_capacity(self.data_shards);
-        for &p in chosen_parities {
-            source_shards.push(self.data_shards + p);
-        }
-        source_shards.extend_from_slice(&present_data);
+            let mut source_shards = Vec::with_capacity(self.data_shards);
+            for &p in chosen_parities {
+                source_shards.push(self.data_shards + p);
+            }
+            source_shards.extend_from_slice(&present_data);
 
-        let src_count = source_shards.len();
-        let mut decode_matrix = vec![0u8; t * src_count];
-        let mut read_mask = vec![false; total];
+            let src_count = source_shards.len();
+            let mut decode_matrix = vec![0u8; t * src_count];
+            let mut read_mask = vec![false; total];
 
-        for a in 0..t {
-            for b in 0..t {
-                let coeff = inv[a * t + b];
-                decode_matrix[a * src_count + b] = coeff;
-                if coeff != 0 {
-                    read_mask[source_shards[b]] = true;
+            for a in 0..t {
+                for b in 0..t {
+                    let coeff = inv[a * t + b];
+                    decode_matrix[a * src_count + b] = coeff;
+                    if coeff != 0 {
+                        read_mask[source_shards[b]] = true;
+                    }
+                }
+                for (idx, &d_j) in present_data.iter().enumerate() {
+                    let mut acc = 0u8;
+                    for (b, &p) in chosen_parities.iter().enumerate() {
+                        acc ^= gf_mul(inv[a * t + b], self.parity_row(p)[d_j]);
+                    }
+                    decode_matrix[a * src_count + t + idx] = acc;
+                    if acc != 0 {
+                        read_mask[d_j] = true;
+                    }
                 }
             }
-            for (idx, &d_j) in present_data.iter().enumerate() {
-                let mut acc = 0u8;
-                for (b, &p) in chosen_parities.iter().enumerate() {
-                    acc ^= gf_mul(inv[a * t + b], self.parity_row(p)[d_j]);
-                }
-                decode_matrix[a * src_count + t + idx] = acc;
-                if acc != 0 {
+
+            if shards_written.len() > t {
+                for &d_j in &present_data {
                     read_mask[d_j] = true;
                 }
             }
-        }
 
-        if !missing_parity.is_empty() {
-            for &d_j in &present_data {
-                read_mask[d_j] = true;
-            }
-        }
+            let shards_read = (0..total).filter(|&i| read_mask[i]).collect();
+            (source_shards, decode_matrix, shards_read)
+        };
 
-        let shards_read = (0..total).filter(|&i| read_mask[i]).collect();
-
-        Ok(RsDecodePlan {
+        Ok(RsDecodePlan(Arc::new(RsDecodePlanData {
             data_shards: self.data_shards,
             parity_shards: self.parity_shards,
-            missing_data,
-            missing_parity,
+            missing_data_len,
+            shards_written,
             source_shards,
             decode_matrix,
             shards_read,
-        })
+        })))
     }
 
     /// Executes a precomputed [`RsDecodePlan`] in place with zero heap allocations.
@@ -314,7 +297,7 @@ impl StripeCodec for ReedSolomon {
     }
 
     fn validate_plan(&self, plan: &Self::Plan) -> Result<()> {
-        if plan.data_shards != self.data_shards || plan.parity_shards != self.parity_shards {
+        if plan.0.data_shards != self.data_shards || plan.0.parity_shards != self.parity_shards {
             return Err(Error::InvalidArgument(
                 "RS decode plan does not match codec parameters".into(),
             ));
@@ -322,11 +305,11 @@ impl StripeCodec for ReedSolomon {
         Ok(())
     }
     fn is_noop(plan: &Self::Plan) -> bool {
-        plan.missing_data.is_empty() && plan.missing_parity.is_empty()
+        plan.0.shards_written.is_empty()
     }
 
-    fn parallel_indices(plan: &Self::Plan) -> (&[usize], Vec<usize>) {
-        (plan.shards_read(), plan.write_indices())
+    fn parallel_indices(plan: &Self::Plan) -> (&[usize], &[usize]) {
+        (plan.shards_read(), plan.shards_written())
     }
 
     fn encode_range<D: AsRef<[u8]>, P: AsMut<[u8]>>(
@@ -354,17 +337,19 @@ impl StripeCodec for ReedSolomon {
         shards: &mut [S],
         range: Range<usize>,
     ) {
+        let plan = &*plan.0;
+        let missing_data = &plan.shards_written[..plan.missing_data_len];
+        let missing_parity = &plan.shards_written[plan.missing_data_len..];
         let src_count = plan.source_shards.len();
         for (offset, end) in stripe_chunks(range) {
-            for (a, &dst_idx) in plan.missing_data.iter().enumerate() {
+            for (a, &dst_idx) in missing_data.iter().enumerate() {
                 let row = &plan.decode_matrix[a * src_count..(a + 1) * src_count];
                 let sources = plan.source_shards.iter().copied();
                 gf_mul_acc_indexed(shards, dst_idx, sources, row, offset, end);
             }
 
-            for &p_idx in &plan.missing_parity {
-                let dst_idx = self.data_shards + p_idx;
-                let row = self.parity_row(p_idx);
+            for &dst_idx in missing_parity {
+                let row = self.parity_row(dst_idx - self.data_shards);
                 gf_mul_acc_indexed(shards, dst_idx, 0..self.data_shards, row, offset, end);
             }
         }

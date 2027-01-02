@@ -2,18 +2,20 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use model::{Error, Result};
 
 use super::LocalReconstructionCode;
 use crate::galois::{gf_mul, select_and_invert_rows};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct LocalXorStep {
     pub(super) target: usize,
     pub(super) sources: Vec<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct MatrixStep {
     pub(super) targets: Vec<usize>,
     pub(super) sources: Vec<usize>,
@@ -21,9 +23,8 @@ pub(super) struct MatrixStep {
     pub(super) coeffs: Vec<u8>,
 }
 
-/// Reusable, zero-allocation-per-stripe decoding plan for [`LocalReconstructionCode`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LrcDecodePlan {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LrcDecodePlanData {
     data_shards: usize,
     local_parities: usize,
     global_parities: usize,
@@ -33,12 +34,26 @@ pub struct LrcDecodePlan {
     pub(super) missing_global: Vec<usize>,
     /// Sorted surviving shard indices read when executing this plan.
     shards_read: Vec<usize>,
+    /// Ordered shard indices written when executing this plan.
+    shards_written: Vec<usize>,
 }
+
+/// Reusable, zero-allocation-per-stripe decoding plan for [`LocalReconstructionCode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LrcDecodePlan(Arc<LrcDecodePlanData>);
 
 impl LrcDecodePlan {
     /// Returns the sorted surviving shard indices read by this plan.
     pub(crate) fn shards_read(&self) -> &[usize] {
-        &self.shards_read
+        &self.0.shards_read
+    }
+
+    pub(super) fn shards_written(&self) -> &[usize] {
+        &self.0.shards_written
+    }
+
+    pub(super) fn data(&self) -> &LrcDecodePlanData {
+        &self.0
     }
 
     pub(super) fn matches_codec(
@@ -47,34 +62,13 @@ impl LrcDecodePlan {
         local_parities: usize,
         global_parities: usize,
     ) -> bool {
-        self.data_shards == data_shards
-            && self.local_parities == local_parities
-            && self.global_parities == global_parities
+        self.0.data_shards == data_shards
+            && self.0.local_parities == local_parities
+            && self.0.global_parities == global_parities
     }
 
     pub(super) fn is_noop(&self) -> bool {
-        self.local_data_steps.is_empty()
-            && self.matrix_step.is_none()
-            && self.missing_local_steps.is_empty()
-            && self.missing_global.is_empty()
-    }
-
-    pub(super) fn write_indices(&self) -> Vec<usize> {
-        let matrix_len = self.matrix_step.as_ref().map_or(0, |s| s.targets.len());
-        let mut out = Vec::with_capacity(
-            self.local_data_steps.len()
-                + matrix_len
-                + self.missing_local_steps.len()
-                + self.missing_global.len(),
-        );
-        out.extend(self.local_data_steps.iter().map(|s| s.target));
-        if let Some(step) = &self.matrix_step {
-            out.extend_from_slice(&step.targets);
-        }
-        out.extend(self.missing_local_steps.iter().map(|s| s.target));
-        let global_base = self.data_shards + self.local_parities;
-        out.extend(self.missing_global.iter().map(|&g| global_base + g));
-        out
+        self.0.shards_written.is_empty()
     }
 }
 
@@ -108,8 +102,19 @@ impl LocalReconstructionCode {
         let (missing_local_steps, missing_global) =
             self.plan_parity_reencode(present, &mut read_mask);
         let shards_read = (0..total).filter(|&i| read_mask[i]).collect();
+        let matrix_len = matrix_step.as_ref().map_or(0, |s| s.targets.len());
+        let mut shards_written = Vec::with_capacity(
+            local_data_steps.len() + matrix_len + missing_local_steps.len() + missing_global.len(),
+        );
+        shards_written.extend(local_data_steps.iter().map(|s| s.target));
+        if let Some(step) = &matrix_step {
+            shards_written.extend_from_slice(&step.targets);
+        }
+        shards_written.extend(missing_local_steps.iter().map(|s| s.target));
+        let global_base = self.data_shards + self.local_parities;
+        shards_written.extend(missing_global.iter().map(|&g| global_base + g));
 
-        Ok(LrcDecodePlan {
+        Ok(LrcDecodePlan(Arc::new(LrcDecodePlanData {
             data_shards: self.data_shards,
             local_parities: self.local_parities,
             global_parities: self.global_parities,
@@ -118,7 +123,8 @@ impl LocalReconstructionCode {
             missing_local_steps,
             missing_global,
             shards_read,
-        })
+            shards_written,
+        })))
     }
 
     /// Pass 1: Local-peel XOR for any group with exactly 1 missing data shard
