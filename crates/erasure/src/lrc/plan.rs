@@ -72,12 +72,6 @@ impl LrcDecodePlan {
     }
 }
 
-struct ParityCandidates {
-    shard_ids: Vec<usize>,
-    full_rows: Vec<Vec<u8>>,
-    proj_rows: Vec<Vec<u8>>,
-}
-
 impl LocalReconstructionCode {
     /// Computes a reusable decode plan for `present` (`k + l + r` entries).
     ///
@@ -184,19 +178,19 @@ impl LocalReconstructionCode {
         let known_data: Vec<usize> = (0..k).filter(|&j| known[j]).collect();
         let t = missing_data.len();
 
-        let candidates = self.collect_parity_candidates(present, &missing_data);
-        let (selected, inv) =
-            select_and_invert_rows(&candidates.proj_rows, t).ok_or_else(|| {
-                Error::Corruption(
-                    format!("unrecoverable erasure pattern for LRC({k}, {l}, {r})").into(),
-                )
-            })?;
+        let (candidate_shards, proj_rows) = self.collect_parity_candidates(present, &missing_data);
+        let (selected, inv) = select_and_invert_rows(&proj_rows, t).ok_or_else(|| {
+            Error::Corruption(
+                format!("unrecoverable erasure pattern for LRC({k}, {l}, {r})").into(),
+            )
+        })?;
+        let mut raw_sources = Vec::with_capacity(t + known_data.len());
+        raw_sources.extend(selected.iter().map(|&sel| candidate_shards[sel]));
+        raw_sources.extend_from_slice(&known_data);
 
-        Ok(Some(build_pruned_matrix_step(
+        Ok(Some(self.build_pruned_matrix_step(
             missing_data,
-            &known_data,
-            &candidates,
-            &selected,
+            raw_sources,
             &inv,
             present,
             read_mask,
@@ -207,13 +201,14 @@ impl LocalReconstructionCode {
         &self,
         present: &[bool],
         missing_data: &[usize],
-    ) -> ParityCandidates {
-        let k = self.data_shards;
-        let l = self.local_parities;
-        let r = self.global_parities;
-        let g = self.group_size;
+    ) -> (Vec<usize>, Vec<Vec<u8>>) {
+        let (k, l, r, g) = (
+            self.data_shards,
+            self.local_parities,
+            self.global_parities,
+            self.group_size,
+        );
         let mut shard_ids = Vec::with_capacity(l + r);
-        let mut full_rows: Vec<Vec<u8>> = Vec::with_capacity(l + r);
         let mut proj_rows: Vec<Vec<u8>> = Vec::with_capacity(l + r);
 
         // Prefer surviving local parities whose group touches missing_data.
@@ -222,17 +217,17 @@ impl LocalReconstructionCode {
             if !present[local_idx] {
                 continue;
             }
-            let start = grp * g;
-            let end = start + g;
-            if !missing_data.iter().any(|&m| m >= start && m < end) {
+            let group = grp * g..(grp + 1) * g;
+            if !missing_data.iter().any(|m| group.contains(m)) {
                 continue;
             }
-            let mut full_row = vec![0u8; k];
-            full_row[start..end].fill(1);
-            let proj_row = missing_data.iter().map(|&m| full_row[m]).collect();
             shard_ids.push(local_idx);
-            full_rows.push(full_row);
-            proj_rows.push(proj_row);
+            proj_rows.push(
+                missing_data
+                    .iter()
+                    .map(|m| u8::from(group.contains(m)))
+                    .collect(),
+            );
         }
 
         // Follow with surviving global parities.
@@ -242,17 +237,11 @@ impl LocalReconstructionCode {
                 continue;
             }
             let row = self.global_row(i);
-            let proj_row = missing_data.iter().map(|&m| row[m]).collect();
             shard_ids.push(global_idx);
-            full_rows.push(row.to_vec());
-            proj_rows.push(proj_row);
+            proj_rows.push(missing_data.iter().map(|&m| row[m]).collect());
         }
 
-        ParityCandidates {
-            shard_ids,
-            full_rows,
-            proj_rows,
-        }
+        (shard_ids, proj_rows)
     }
 
     /// Pass 3: Re-encode any missing local or global parities from the k data shards.
@@ -297,64 +286,69 @@ impl LocalReconstructionCode {
         }
         (missing_local_steps, missing_global)
     }
-}
+    /// Build decode coefficients over `[chosen_parities..., known_data...]` and prune
+    /// columns that are identically zero across all `t` target rows.
+    fn build_pruned_matrix_step(
+        &self,
+        missing_data: Vec<usize>,
+        raw_sources: Vec<usize>,
+        inv: &[u8],
+        present: &[bool],
+        read_mask: &mut [bool],
+    ) -> MatrixStep {
+        let t = missing_data.len();
+        let raw_src_count = raw_sources.len();
+        let global_base = self.data_shards + self.local_parities;
 
-/// Build decode coefficients over `[chosen_parities..., known_data...]` and prune
-/// columns that are identically zero across all `t` target rows.
-fn build_pruned_matrix_step(
-    missing_data: Vec<usize>,
-    known_data: &[usize],
-    candidates: &ParityCandidates,
-    selected: &[usize],
-    inv: &[u8],
-    present: &[bool],
-    read_mask: &mut [bool],
-) -> MatrixStep {
-    let t = missing_data.len();
-    let raw_src_count = t + known_data.len();
-    let mut raw_sources = Vec::with_capacity(raw_src_count);
-    for &sel in selected {
-        raw_sources.push(candidates.shard_ids[sel]);
-    }
-    raw_sources.extend_from_slice(known_data);
-
-    let mut raw_coeffs = vec![0u8; t * raw_src_count];
-    for a in 0..t {
-        for b in 0..t {
-            raw_coeffs[a * raw_src_count + b] = inv[a * t + b];
-        }
-        for (idx, &d_j) in known_data.iter().enumerate() {
-            let mut acc = 0u8;
-            for (b, &sel) in selected.iter().enumerate() {
-                acc ^= gf_mul(inv[a * t + b], candidates.full_rows[sel][d_j]);
+        let mut raw_coeffs = vec![0u8; t * raw_src_count];
+        for (a, dst) in raw_coeffs.chunks_exact_mut(raw_src_count).enumerate() {
+            let inv_row = &inv[a * t..(a + 1) * t];
+            dst[..t].copy_from_slice(inv_row);
+            for (&shard_id, &weight) in raw_sources[..t].iter().zip(inv_row) {
+                if weight == 0 {
+                    continue;
+                }
+                if shard_id < global_base {
+                    let start = (shard_id - self.data_shards) * self.group_size;
+                    let group = start..start + self.group_size;
+                    for (slot, &d_j) in dst[t..].iter_mut().zip(&raw_sources[t..]) {
+                        if group.contains(&d_j) {
+                            *slot ^= weight;
+                        }
+                    }
+                } else {
+                    let row = self.global_row(shard_id - global_base);
+                    for (slot, &d_j) in dst[t..].iter_mut().zip(&raw_sources[t..]) {
+                        *slot ^= gf_mul(weight, row[d_j]);
+                    }
+                }
             }
-            raw_coeffs[a * raw_src_count + t + idx] = acc;
         }
-    }
 
-    let active_cols: Vec<usize> = (0..raw_src_count)
-        .filter(|&col| (0..t).any(|a| raw_coeffs[a * raw_src_count + col] != 0))
-        .collect();
-    let active_count = active_cols.len();
-    let mut sources = Vec::with_capacity(active_count);
-    for &col in &active_cols {
-        let src = raw_sources[col];
-        sources.push(src);
-        if present[src] {
-            read_mask[src] = true;
+        let active_cols: Vec<usize> = (0..raw_src_count)
+            .filter(|&col| (0..t).any(|a| raw_coeffs[a * raw_src_count + col] != 0))
+            .collect();
+        let active_count = active_cols.len();
+        let mut sources = Vec::with_capacity(active_count);
+        for &col in &active_cols {
+            let src = raw_sources[col];
+            sources.push(src);
+            if present[src] {
+                read_mask[src] = true;
+            }
         }
-    }
 
-    let mut coeffs = vec![0u8; t * active_count];
-    for a in 0..t {
-        for (new_col, &old_col) in active_cols.iter().enumerate() {
-            coeffs[a * active_count + new_col] = raw_coeffs[a * raw_src_count + old_col];
+        let mut coeffs = vec![0u8; t * active_count];
+        for a in 0..t {
+            for (new_col, &old_col) in active_cols.iter().enumerate() {
+                coeffs[a * active_count + new_col] = raw_coeffs[a * raw_src_count + old_col];
+            }
         }
-    }
 
-    MatrixStep {
-        targets: missing_data,
-        sources,
-        coeffs,
+        MatrixStep {
+            targets: missing_data,
+            sources,
+            coeffs,
+        }
     }
 }
