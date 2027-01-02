@@ -159,6 +159,8 @@ fn measure_rs_pair(shard_len: usize) -> Result<(AllocStats, AllocStats)> {
     present[3] = false;
     present[6] = false;
     let plan = rs.plan_reconstruct(&present)?;
+    let (_, c) = measure_alloc(|| std::hint::black_box((rs.clone(), plan.clone())));
+    assert_eq!(c.allocated_bytes, 0);
 
     let mut shards = data.clone();
     shards.extend(parity.clone());
@@ -219,6 +221,8 @@ fn measure_lrc_triple(shard_len: usize) -> Result<(AllocStats, AllocStats, Alloc
     present[6] = false;
     present[8] = false;
     let plan = lrc.plan_reconstruct(&present)?;
+    let (_, c) = measure_alloc(|| std::hint::black_box((lrc.clone(), plan.clone())));
+    assert_eq!(c.allocated_bytes, 0);
 
     let mut shards = all_shards.clone();
     for &idx in &[0usize, 3, 6, 8] {

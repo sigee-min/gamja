@@ -18,7 +18,7 @@ mod plan;
 
 pub use plan::LrcDecodePlan;
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use crate::{
     galois::{GF_EXP, gf_pow},
@@ -40,7 +40,7 @@ pub struct LocalReconstructionCode {
     group_size: usize,
     /// Row-major `global_parities x data_shards` Vandermonde parity matrix
     /// (`alpha_j^(i + 1)` where `alpha_j = GF_EXP[j]`).
-    global_matrix: Vec<u8>,
+    global_matrix: Arc<[u8]>,
 }
 
 impl LocalReconstructionCode {
@@ -80,14 +80,9 @@ impl LocalReconstructionCode {
         }
 
         let group_size = data_shards / local_parities;
-        let mut global_matrix = vec![0u8; global_parities * data_shards];
-        for i in 0..global_parities {
-            let power = i + 1;
-            for j in 0..data_shards {
-                let alpha_j = GF_EXP[j];
-                global_matrix[i * data_shards + j] = gf_pow(alpha_j, power);
-            }
-        }
+        let global_matrix: Arc<[u8]> = (0..global_parities * data_shards)
+            .map(|idx| gf_pow(GF_EXP[idx % data_shards], (idx / data_shards) + 1))
+            .collect();
 
         Ok(Self {
             data_shards,
@@ -282,8 +277,8 @@ impl StripeCodec for LocalReconstructionCode {
         plan.is_noop()
     }
 
-    fn parallel_indices(plan: &Self::Plan) -> (&[usize], Vec<usize>) {
-        (plan.shards_read(), plan.write_indices())
+    fn parallel_indices(plan: &Self::Plan) -> (&[usize], &[usize]) {
+        (plan.shards_read(), plan.shards_written())
     }
 
     fn encode_range<D: AsRef<[u8]>, P: AsMut<[u8]>>(
@@ -320,6 +315,7 @@ impl StripeCodec for LocalReconstructionCode {
         shards: &mut [S],
         range: Range<usize>,
     ) {
+        let plan = plan.data();
         for (offset, end) in stripe_chunks(range) {
             // Pass 1: Local-peel XOR data shards.
             for step in &plan.local_data_steps {
