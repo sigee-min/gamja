@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Compose deploy smoke for #646/#647/#648: every gateway and both consoles are reached only via
-# gamja-edge-data (:443, public rustls TLS) and gamja-edge-control (:8445, public rustls TLS) over
-# HTTP/2 cluster mTLS as PeerRole::Edge.
+# gamja-edge-data (public rustls TLS) and gamja-edge-control (public rustls TLS) over HTTP/2 cluster
+# mTLS as PeerRole::Edge. This stack listens on ports and subnets of its own (data :14443, control
+# :18445); the `gamja up` stack of step 5 runs beside it on the production defaults (:443, :8445).
 #
 #   1. Compile all images' binaries (incl. the `gamja` CLI behind init-storage) ONCE inside the
 #      edge Dockerfile's `toolchain` stage (pinned bookworm Rust image + cmake; the runner's glibc
@@ -10,7 +11,7 @@
 #      The production compose files are used unchanged: the io_uring data-plane services run
 #      under tools/deploy/seccomp/gamja-io_uring.json exactly as in a real Docker >= 25 deployment.
 #   2. init-storage / init-controller, issue one join token per service, `up --wait`.
-#   3. Assert directly against gamja-edge-data (:443) and gamja-edge-control (:8445): one non-5xx
+#   3. Assert directly against gamja-edge-data and gamja-edge-control: one non-5xx
 #      request per API route (DynamoDB ListTables, SQS ListQueues, Lambda ListFunctions, rds-data
 #      ExecuteStatement, OIDC discovery); S3 PUT+GET, a /v2/ manifest read and a WebDAV PROPFIND
 #      answered by their gateways (protocol-shaped bodies/statuses, never the Edge's 404 deny);
@@ -24,6 +25,8 @@
 #      to every Edge-fronted listener is rejected.
 #   4. Exercise the website guides with real sessions, Shield readback, signed S3,
 #      DynamoDB and vector requests, User Portal projections and an OCI range read.
+#   5. Run the whole `gamja up`/`status`/`down` lifecycle while the one-minute Function schedule of
+#      step 4 is due, then prove that the schedule fired and remove it.
 #
 # Env: GAMJA_SMOKE_TARGET_DIR (cargo target dir for the containerized `ci-smoke` build),
 #      GAMJA_SMOKE_CARGO_HOME (isolated CARGO_HOME for the container; must not point inside
@@ -38,10 +41,15 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/gamja-smoke.XXXXXX")"
 CARGO_HOME_DIR="${GAMJA_SMOKE_CARGO_HOME:-${WORK}/cargo-home}"
 SCCACHE_FOLDER="${RUNNER_TEMP:-${WORK}}/smoke-sccache"
 PROJECT="gamja-smoke"
-HTTPS_PORT="${GAMJA_SMOKE_HTTPS_PORT:-443}"
-ADMIN_HTTPS_PORT="${GAMJA_SMOKE_ADMIN_HTTPS_PORT:-8445}"
+HTTPS_PORT="${GAMJA_SMOKE_HTTPS_PORT:-14443}"
+ADMIN_HTTPS_PORT="${GAMJA_SMOKE_ADMIN_HTTPS_PORT:-18445}"
 PGWIRE_PORT="${GAMJA_SMOKE_PGWIRE_PORT:-15432}"
 KVSTORE_PORT="${GAMJA_SMOKE_KVSTORE_PORT:-16379}"
+FUNCTION_SSE_PID=""
+FUNCTION_SCHEDULE_UUID=""
+FUNCTION_SCHEDULE_MAPPINGS=""
+FUNCTION_SCHEDULE_SIGNED=()
+FUNCTION_SCHEDULE_SESSION=()
 # component dir : cargo package : binary : image (matching compose.yaml's `*_IMAGE` defaults).
 # Non-gateway components build together; gateway roles build individually with isolated features.
 COMPONENTS=(cli:gamja:gamja:gamja-cli:local controller:gamja-controller:gamja-controller:gamja-controller:local
@@ -62,9 +70,18 @@ compose() {
     --profile kvstore --profile id-vault "$@"
 }
 
+stop_function_sse() {
+  if [[ -n "${FUNCTION_SSE_PID:-}" ]]; then
+    kill "${FUNCTION_SSE_PID}" 2>/dev/null || true
+    wait "${FUNCTION_SSE_PID}" 2>/dev/null || true
+    FUNCTION_SSE_PID=""
+  fi
+}
+
 cleanup() {
   local code=$?
   trap - EXIT
+  stop_function_sse
   # Compose was never touched if the failure happened before write_env (e.g. the image build).
   if [[ -f "${WORK}/.env" ]]; then
     [[ ${code} -eq 0 ]] || dump_diagnostics
@@ -225,6 +242,43 @@ write_env() {
   set_env GAMJA_EDGE_CONTROL_HTTPS_PORT "${ADMIN_HTTPS_PORT}"
   set_env GAMJA_ID_VAULT_UNSEAL_KEY "$(openssl rand -base64 32)"
   set_env GAMJA_ADMIN_ORIGIN "${ADMIN_ORIGIN}"
+  # Keep gamja-smoke on non-default Docker subnets/IPs so gamja-up-smoke can run concurrently
+  # on untouched production defaults (172.30.94.0/24, 172.30.95.0/24, :443, :8445).
+  set_env GAMJA_PUBLIC_SUBNET 172.30.96.0/24
+  set_env GAMJA_PUBLIC_GATEWAY 172.30.96.1
+  set_env GAMJA_NFS_ALLOWED_PEERS 172.30.96.1/32
+  set_env GAMJA_INTERNAL_SUBNET 172.30.97.0/24
+  set_env GAMJA_INTERNAL_GATEWAY 172.30.97.1
+  set_env GAMJA_CONTROLLER_IP 172.30.97.2
+  set_env GAMJA_AGENT_IP 172.30.97.10
+  set_env GAMJA_CONSOLE_USER_PUBLIC_IP 172.30.96.10
+  set_env GAMJA_CONSOLE_USER_INTERNAL_IP 172.30.97.40
+  set_env GAMJA_GW_S3_PUBLIC_IP 172.30.96.11
+  set_env GAMJA_GW_S3_INTERNAL_IP 172.30.97.41
+  set_env GAMJA_GW_NFS_PUBLIC_IP 172.30.96.12
+  set_env GAMJA_GW_NFS_INTERNAL_IP 172.30.97.42
+  set_env GAMJA_GW_REGISTRY_PUBLIC_IP 172.30.96.13
+  set_env GAMJA_GW_REGISTRY_INTERNAL_IP 172.30.97.43
+  set_env GAMJA_GW_WEBDAV_PUBLIC_IP 172.30.96.14
+  set_env GAMJA_GW_WEBDAV_INTERNAL_IP 172.30.97.44
+  set_env GAMJA_GW_TABLE_PUBLIC_IP 172.30.96.15
+  set_env GAMJA_GW_TABLE_INTERNAL_IP 172.30.97.45
+  set_env GAMJA_GW_SQS_PUBLIC_IP 172.30.96.16
+  set_env GAMJA_GW_SQS_INTERNAL_IP 172.30.97.46
+  set_env GAMJA_ID_VAULT_PUBLIC_IP 172.30.96.17
+  set_env GAMJA_ID_VAULT_INTERNAL_IP 172.30.97.47
+  set_env GAMJA_GW_RDB_PUBLIC_IP 172.30.96.18
+  set_env GAMJA_GW_RDB_INTERNAL_IP 172.30.97.48
+  set_env GAMJA_GW_FUNCTION_PUBLIC_IP 172.30.96.19
+  set_env GAMJA_GW_FUNCTION_INTERNAL_IP 172.30.97.49
+  set_env GAMJA_EDGE_DATA_PUBLIC_IP 172.30.96.20
+  set_env GAMJA_EDGE_DATA_INTERNAL_IP 172.30.97.50
+  set_env GAMJA_CONSOLE_ADMIN_PUBLIC_IP 172.30.96.21
+  set_env GAMJA_CONSOLE_ADMIN_INTERNAL_IP 172.30.97.51
+  set_env GAMJA_EDGE_CONTROL_PUBLIC_IP 172.30.96.22
+  set_env GAMJA_EDGE_CONTROL_INTERNAL_IP 172.30.97.52
+  set_env GAMJA_GW_KVSTORE_PUBLIC_IP 172.30.96.23
+  set_env GAMJA_GW_KVSTORE_INTERNAL_IP 172.30.97.53
 }
 
 # Compose silently falls back to a pull, then a full in-Dockerfile build, for a missing
@@ -394,9 +448,9 @@ PYTHON
 # answer proves the request crossed the Edge mTLS hop to the intended upstream).
 route() {
   local name="$1" code_re="$2" body_re="$3"; shift 3
-  local code bundle="${WORK}/data-ca.crt"
+  local code bundle="${DATA_CA:-${WORK}/data-ca.crt}"
   if [[ "${!#}" == "https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}/"* || "${!#}" == "${ADMIN_ORIGIN}/"* ]]; then
-    bundle="${WORK}/control-ca.crt"
+    bundle="${CONTROL_CA:-${WORK}/control-ca.crt}"
   fi
   code="$(curl -sS --noproxy '*' --cacert "${bundle}" "${RESOLVE[@]}" -D "${WORK}/${name}.headers" -o "${WORK}/${name}.body" -w '%{http_code}' --max-time 20 "$@")" || code=000
   log "${name}: HTTP ${code}"
@@ -462,7 +516,7 @@ assert_admin_login_and_mutation() {
   local admin="https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}" jar="${WORK}/admin.cookies" pw csrf login
   pw="$(cat "${WORK}/secrets/admin-password")"
   login="$(jq -cn --arg pw "${pw}" '{username: "admin", password: $pw}')"
-  route admin-login-data-origin '401|403' '' -H "Origin: https://localhost" \
+  route admin-login-data-origin '401|403' '' -H "Origin: ${DATA_ORIGIN}" \
     -H 'Content-Type: application/json' --data "${login}" "${admin}/auth/local/login"
   route admin-login 200 'csrf_token' -c "${jar}" -H "Origin: ${ADMIN_ORIGIN}" \
     -H 'Content-Type: application/json' --data "${login}" "${admin}/auth/local/login"
@@ -574,7 +628,7 @@ create_smoke_bucket() {
   local s3_endpoint="$1" bucket="$2" step="$3"
   local attempt ok=0 last_code=000
   for attempt in 1 2 3 4 5 6; do
-    last_code="$(curl -sS --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
+    last_code="$(curl -sS --noproxy '*' --cacert "${DATA_CA:-${WORK}/data-ca.crt}" "${RESOLVE[@]}" \
       -o "${WORK}/${step}.body" -w '%{http_code}' --max-time 20 \
       --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
       -X PUT "${s3_endpoint}/${bucket}")" || last_code=000
@@ -762,11 +816,10 @@ assert_schedule_fired() {
   fail "no schedule-fired trace for console-scheduled mapping ${uuid}"
 }
 
-assert_function_pipeline() (
-  set -euo pipefail
+start_function_schedule() {
   local role=arn:gamja:iam::root:role/lambda-exec
-  local base="${DATA_ORIGIN}/2015-03-31/functions" key policy code uuid
-  local session=(-b "${user_jar}" -H "Origin: ${DATA_ORIGIN}" -H "X-CSRF-Token: ${user_csrf}" -H 'Content-Type: application/json')
+  local base="${DATA_ORIGIN}/2015-03-31/functions" key policy code
+  FUNCTION_SCHEDULE_SESSION=(-b "${user_jar}" -H "Origin: ${DATA_ORIGIN}" -H "X-CSRF-Token: ${user_csrf}" -H 'Content-Type: application/json')
   route function-namespace 200 '' -b "${admin_jar}" -X PUT -H "Origin: ${ADMIN_ORIGIN}" \
     -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
     --data '{"display_name":"Function Smoke"}' "${ADMIN_ORIGIN}/auth/v1/authz/namespaces/root"
@@ -778,16 +831,16 @@ assert_function_pipeline() (
     {Effect:"Allow",Action:"lambda:*",Resource:"*"},
     {Effect:"Allow",Action:"iam:PassRole",Resource:$role,Condition:{StringEquals:{"iam:PassedToService":"lambda.amazonaws.com"}}}
   ]}')"
-  route function-key 201 secret_access_key "${session[@]}" \
+  route function-key 201 secret_access_key "${FUNCTION_SCHEDULE_SESSION[@]}" \
     --data "$(jq -cn --arg policy "${policy}" '{name:"function-smoke",policy_json:$policy}')" \
     "${DATA_ORIGIN}/auth/v1/static-keys"
   key="$(jq -er '.access_key + ":" + .secret_access_key' "${WORK}/function-key.body")"
-  local signed=(--user "${key}" --aws-sigv4 aws:amz:us-east-1:lambda -H 'Content-Type: application/json')
+  FUNCTION_SCHEDULE_SIGNED=(--user "${key}" --aws-sigv4 aws:amz:us-east-1:lambda -H 'Content-Type: application/json')
   # Wait for the new key to propagate before the first non-idempotent request.
   local status
   for _ in {1..6}; do
     status="$(curl -sS --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
-      --max-time 20 -o /dev/null -w '%{http_code}' "${signed[@]}" "${base}")" || status=000
+      --max-time 20 -o /dev/null -w '%{http_code}' "${FUNCTION_SCHEDULE_SIGNED[@]}" "${base}")" || status=000
     if [[ "${status}" == 200 ]]; then break; fi
     sleep 2
   done
@@ -800,26 +853,29 @@ with zipfile.ZipFile(archive, 'w') as bundle:
 print(base64.b64encode(archive.getvalue()).decode())
 ZIP
 )"
-  route create-console-scheduled 201 FunctionArn "${signed[@]}" \
+  route create-console-scheduled 201 FunctionArn "${FUNCTION_SCHEDULE_SIGNED[@]}" \
     --data "$(jq -cn --arg role "${role}" --arg code "${code}" \
       '{FunctionName:"console-scheduled",Role:$role,Runtime:"nodejs22.x",Handler:"index.handler",Timeout:5,Code:{ZipFile:$code}}')" "${base}"
   curl -fsSN --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
     -b "${user_jar}" "${DATA_ORIGIN}/console/api/user/events/stream" >"${WORK}/functions.sse" &
-  local stream=$!
-  trap "kill ${stream} 2>/dev/null || true; wait ${stream} 2>/dev/null || true" EXIT
-  local mappings="${DATA_ORIGIN}/2015-03-31/event-source-mappings"
+  FUNCTION_SSE_PID=$!
+  FUNCTION_SCHEDULE_MAPPINGS="${DATA_ORIGIN}/2015-03-31/event-source-mappings"
   local schedule='{"FunctionName":"console-scheduled","EventSourceArn":"arn:gamja:scheduler:us-east-1:root:schedule/console","ScheduleExpression":"rate(1 minute)"}'
   # Even with valid CSRF, local admin must not acquire a Function role via the proxy.
-  route schedule-local 401 'request denied' "${session[@]}" --data "${schedule}" \
+  route schedule-local 401 'request denied' "${FUNCTION_SCHEDULE_SESSION[@]}" --data "${schedule}" \
     "${DATA_ORIGIN}/console/api/user/functions/triggers/create"
-  route schedule 202 UUID "${signed[@]}" --data "${schedule}" "${mappings}"
-  uuid="$(jq -er '.UUID' "${WORK}/schedule.body")"
-  assert_schedule_fired "${uuid}"
-  route unschedule 202 UUID "${signed[@]}" -X DELETE "${mappings}/${uuid}"
-  route permission 200 '' "${session[@]}" --data '{}' \
+  route schedule 202 UUID "${FUNCTION_SCHEDULE_SIGNED[@]}" --data "${schedule}" "${FUNCTION_SCHEDULE_MAPPINGS}"
+  FUNCTION_SCHEDULE_UUID="$(jq -er '.UUID' "${WORK}/schedule.body")"
+}
+
+finish_function_schedule() {
+  assert_schedule_fired "${FUNCTION_SCHEDULE_UUID}"
+  route unschedule 202 UUID "${FUNCTION_SCHEDULE_SIGNED[@]}" -X DELETE "${FUNCTION_SCHEDULE_MAPPINGS}/${FUNCTION_SCHEDULE_UUID}"
+  route permission 200 '' "${FUNCTION_SCHEDULE_SESSION[@]}" --data '{}' \
     "${DATA_ORIGIN}/console/api/user/functions/dead-letters/permission"
   jq -e '.allowed == true and .resource == "arn:gamja:function:us-east-1:root:function:*"' "${WORK}/permission.body" >/dev/null
-)
+  stop_function_sse
+}
 
 assert_website_guides() {
   # The all-profile route checks are complete. Release their persistent RPC
@@ -831,7 +887,10 @@ assert_website_guides() {
   provision_portals "${ADMIN_ORIGIN}" "${DATA_ORIGIN}" "$(cat "${WORK}/secrets/admin-password")" \
     '["s3:*","dynamodb:CreateTable","dynamodb:PutItem","gamjavector:HybridSearch","ecr:GetAuthorizationToken","registry:Push","registry:Pull"]' \
     '[{"Effect":"Allow","Action":"branch:CreateBranch","Resource":"arn:gamja:branch:us-east-1:up-smoke:stack/runbook-snapshot"}]'
-  assert_function_pipeline
+  start_function_schedule
+  # Run the isolated `gamja up` lifecycle stack while the real 1-minute schedule ticks.
+  assert_gamja_up_lifecycle
+  finish_function_schedule
   compose stop gamja-gw-function gamja-gw-sqs gamja-id
   create_smoke_bucket "${DATA_ORIGIN}" datasets guide-create-bucket
   local s3=(--user "${ak}:${sk}" --aws-sigv4 aws:amz:us-east-1:s3)
@@ -858,10 +917,10 @@ assert_website_guides() {
   assert_guide_shield
 }
 
-assert_gamja_up_lifecycle() {
-  # Free host ports from the edge smoke project before bringing up the default `gamja up` stack.
-  compose --profile init down -v --remove-orphans >/dev/null 2>&1 || true
-
+assert_gamja_up_lifecycle() (
+  set -euo pipefail
+  # Runs on untouched production defaults (:443, :8445, 172.30.94.0/24, 172.30.95.0/24) while
+  # gamja-smoke stays up on isolated ports and subnets.
   local up_dir="${WORK}/up-e2e" up_proj="gamja-up-smoke"
   local up_out="${WORK}/up-1.out" up_err="${WORK}/up-1.err"
   "${gamja_bin}" --output json up --dir "${up_dir}" --project "${up_proj}" --compose-dir "${DOCKER_DIR}" \
@@ -890,13 +949,13 @@ assert_gamja_up_lifecycle() {
   fi
   admin_origin="${admin_console_url%/console/}"
 
-  # Export Edge CA bundles into the canonical paths used by `route()`, scoped to the default
-  # `gamja up` listener ports (:443 data, :8445 control).
+  # Export Edge CA bundles into up-e2e paths so gamja-smoke's CA files stay untouched.
+  local DATA_CA="${up_dir}/data-ca.crt" CONTROL_CA="${up_dir}/control-ca.crt"
   docker compose -p "${up_proj}" --env-file "${up_dir}/.env" -f "${DOCKER_DIR}/compose.yaml" \
-    cp gamja-edge-data:/run/gamja/pki/edge-tls/edge.crt "${WORK}/data-ca.crt"
+    cp gamja-edge-data:/run/gamja/pki/edge-tls/edge.crt "${DATA_CA}"
   docker compose -p "${up_proj}" --env-file "${up_dir}/.env" -f "${DOCKER_DIR}/compose.yaml" \
-    cp gamja-edge-control:/run/gamja/pki/edge-tls/edge.crt "${WORK}/control-ca.crt"
-  local HTTPS_PORT=443 ADMIN_HTTPS_PORT=8445
+    cp gamja-edge-control:/run/gamja/pki/edge-tls/edge.crt "${CONTROL_CA}"
+  local HTTPS_PORT=443 ADMIN_HTTPS_PORT=8445 ADMIN_ORIGIN="${admin_origin}"
   local RESOLVE=(--resolve "localhost:443:127.0.0.1" --resolve "admin.localhost:8445:127.0.0.1")
 
   # Verify the printed User Portal and Admin Console routes via the canonical `route()` helper.
@@ -970,7 +1029,7 @@ assert_gamja_up_lifecycle() {
     || fail "gamja down --volumes --purge failed"
   [[ ! -e "${up_dir}/.env" ]] || fail "gamja down --purge must remove .env"
   log "PASS: gamja up/status/down lifecycle, S3 round trip, idempotency, token secrecy, and --volumes/--purge verified"
-}
+)
 
 main() {
   command -v docker >/dev/null || fail "docker is required"
@@ -998,7 +1057,6 @@ main() {
   [[ -n "${gamja_bin}" && -x "${gamja_bin}" ]] || fail "gamja CLI binary not found"
 
   assert_website_guides
-  assert_gamja_up_lifecycle
   log "PASS: verified public TLS hostname, pgwire TLS, kvstore RESP/TLS & control API, API, S3 (incl. control-path keys), registry, WebDAV, both console routes, admin login + mutation, SCIM via gamja-edge-{data,control} rustls TLS -> mTLS; data/control isolation enforced; id-vault management rejected; metric > 0; plaintext rejected; gamja up/down lifecycle"
 }
 
