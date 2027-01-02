@@ -4,11 +4,11 @@ use contracts::files::FileKind;
 use nfs::{
     Config,
     filesystem::*,
-    wire::{self, Encoder},
+    wire::{self, ATTRNOTSUPP, Encoder, INVAL, NOT_SAME},
 };
 use nfs_v4::{
-    ArgOp, AttrRequest, CompoundArgs, CompoundRes, CreateMode4, CreateType4, Fattr4, LockType4,
-    OpenClaim4, OpenDelegationType4, OpenFlag4, OpenOwner4, ResOpData, Stateid4,
+    ArgOp, AttrRequest, CompoundArgs, CompoundRes, CreateMode4, CreateType4, DirEntry4, Fattr4,
+    LockType4, OpenClaim4, OpenDelegationType4, OpenFlag4, OpenOwner4, ResOpData, Stateid4,
 };
 use onc_xdr::{Pack, Unpack};
 use std::{
@@ -18,6 +18,23 @@ use std::{
     time::Duration,
 };
 
+fn rdir(c: &mut Client, fh: &[u8], ck: u64, cv: u64, max: u32) -> ([u8; 8], Vec<DirEntry4>, bool) {
+    let op = ArgOp::Readdir {
+        cookie: ck,
+        cookieverf: cv,
+        dircount: 4096,
+        maxcount: max,
+        attr_request: AttrRequest { words: vec![16] },
+    };
+    match c.fh(fh, op).results.pop().unwrap().data {
+        ResOpData::Readdir {
+            cookieverf: v,
+            entries: e,
+            eof,
+        } => (v, e, eof),
+        _ => panic!(),
+    }
+}
 fn open_op(cid: u64, owner: &[u8], seqid: u32, openhow: OpenFlag4, claim: OpenClaim4) -> ArgOp {
     ArgOp::Open {
         seqid,
@@ -81,20 +98,8 @@ fn independent_client_opens_confirms_writes_renames_reads_and_closes() {
         rd.status == 0
             && matches!(&rd.results[1].data, ResOpData::Read { data, eof: true } if data == b"filesystem")
     );
-    let list = c.fh(
-        &root,
-        ArgOp::Readdir {
-            cookie: 0,
-            cookieverf: 0,
-            dircount: 4096,
-            maxcount: 8192,
-            attr_request: AttrRequest::empty(),
-        },
-    );
-    assert!(
-        list.status == 0
-            && matches!(&list.results[1].data, ResOpData::Readdir { entries, eof: true, .. } if entries.len() == 1 && entries[0].name == "renamed")
-    );
+    let (_, entries, eof) = rdir(&mut c, &root, 0, 0, 8192);
+    assert!(eof && entries.len() == 1 && entries[0].name == "renamed");
     let (b0, b1) = (vec![b'a'; 4096], vec![b'b'; 4096]);
     let raw_w0 = packed(vec![ArgOp::Putfh(file.clone()), op_write(sid, 0, 0, &b0)]);
     let r0 = c.raw(&raw_w0, Some(901));
@@ -327,16 +332,41 @@ fn directory_symlink_hardlink_setattr_unlink_while_open_and_share_replay() {
     let mut vals = Encoder::default();
     vals.u64(5);
     vals.u32(0o640);
-    let set = |stateid, words, attrvals| ArgOp::Setattr {
-        stateid,
-        obj_attributes: Fattr4 {
-            bitmap: AttrRequest { words },
-            attrvals,
-        },
+    let f4 = |w, v| Fattr4 {
+        bitmap: AttrRequest { words: w },
+        attrvals: v,
     };
+    let set = |stateid, w, v| ArgOp::Setattr {
+        stateid,
+        obj_attributes: f4(w, v),
+    };
+    let mut vfy = |w, n: Option<u64>| {
+        let obj_attributes = f4(vec![w], n.map_or(vec![], |x| x.to_be_bytes().into()));
+        c.fh(&file, ArgOp::Verify { obj_attributes }).status
+    };
+    assert!([vfy(16, Some(10)), vfy(16, Some(9)), vfy(4096, None)] == [0, NOT_SAME, ATTRNOTSUPP]);
+    let (cv, al, f) = rdir(&mut c, &root, 0, 0, 4096);
+    let fit = 88 + ((al[0].name.len() + 3) & !3) as u32 + ((al[1].name.len() + 3) & !3) as u32;
+    let (_, p, e1) = rdir(&mut c, &root, 0, 0, fit);
+    let (_, q, k) = rdir(&mut c, &root, al[1].cookie, u64::from_be_bytes(cv), 4096);
+    let (_, s, e3) = rdir(&mut c, &root, 0, 0, fit - 1);
+    assert!(f && !e1 && k && !e3 && p.len() == 2 && s.len() == 1 && q[0].name == al[2].name);
     assert_eq!(c.fh(&file, set(sid, vec![1 << 4, 2], vals.bytes)).status, 0);
-    let a = fs.getattr(inode).unwrap();
+    let mut a = fs.getattr(inode).unwrap();
     assert_eq!((a.size, a.mode), (5, 0o640));
+    (a.change, a.atime.seconds, a.atime.nanos) = (3, 1, 2);
+    (a.mtime, a.ctime) = (a.atime, a.atime);
+    let e = |m, a: &_| wire::attributes::encode(m, a, &[0xab], [0x11; 16], 90, 4096);
+    let h = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let d = "00000002fc1f8fff00b8a03e000000ec00000002fc1f8fff00f9a03e00000001000000000000000000000003000000000000000500000001000000010000000011111111111111111111111111111111000000010000005a000000000000000100000000000000010000000100000001ab0000000000000000000002000000017fffffffffffffffffffffff000000ff00000000000010000000000000001000000001a000000001000000020000000431303030000000043130303000000000000000050000000000000001000000020000000000000000000000010000000000000001000000020000000000000001000000020000000000000002";
+    assert!(e(0, &a).unwrap().bytes == [0; 8] && h(&e(0xb8a03efc1f8fff, &a).unwrap().bytes) == d);
+    assert!(h(&e(4114, &a).unwrap().bytes) == "00000001000000120000000c000000010000000000000005");
+    assert!([1 << 48, 1 << 54, 1 << 48 | 4096].map(|m| e(m, &a).unwrap_err().0) == [INVAL; 3]);
+    let p = "0000000200080000000000100000001000000001ab0000000000000";
+    for (i, s) in ["137", "23432", "3313233", "431303030"].iter().enumerate() {
+        a.uid = [7, 42, 123, 1000][i];
+        assert!(h(&e((1 << 19) | (1 << 36), &a).unwrap().bytes) == format!("{p}{s:0<9}"));
+    }
     assert_eq!(c.fh(&file, op_write(sid, 8, 2, b"Z")).status, 0);
     assert_eq!(
         c.call(vec![
