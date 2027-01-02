@@ -168,6 +168,9 @@ fn locks_conflict_split_unlock_and_restart_reclaim_eligibility() {
     let ResOpData::Stateid(lock) = unl.results[1].data else {
         panic!()
     };
+    let (_, bo) = open_existing(&mut b, &root, bid, "file", b"b-open");
+    let refused = b.fh(&file, op_lock_new(bid, b"b-lock", 2, bo, 70, 20));
+    assert!(refused.status == wire::DENIED && b.fh(&file, op_close(3, bo)).status == 0);
     assert_eq!(
         b.fh(&file, op_lockt(bid, b"b-lock", LockType4::WriteLt, 30, 10))
             .status,

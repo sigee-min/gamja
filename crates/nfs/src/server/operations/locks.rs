@@ -365,16 +365,41 @@ fn replace_ranges(previous: &[LockRange], added: &LockRange) -> Vec<LockRange> {
     added.kind = if state::write_lock(added.kind) { 2 } else { 1 };
     ranges.push(added);
     ranges.sort_by_key(|r| r.offset);
-    let mut result: Vec<LockRange> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        if let Some(last) = result.last_mut()
-            && last.end == range.offset
-            && last.kind == range.kind
-        {
-            last.end = range.end;
+    ranges.dedup_by(|next, prev| {
+        if prev.end == next.offset && prev.kind == next.kind {
+            prev.end = next.end;
+            true
         } else {
-            result.push(range);
+            false
+        }
+    });
+    ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replace_ranges_matches_expected_sequences() {
+        const M: u64 = u64::MAX;
+        let (a, b) = (M - 9, M - 5);
+        let r = |(offset, end, kind)| LockRange { offset, end, kind };
+        let u = |x: LockRange| (x.offset, x.end, x.kind);
+        type Row = (u64, u64, u32);
+        let rows: [(&[Row], Row, &[Row]); 8] = [
+            (&[(0, 2, 1)], (4, 6, 3), &[(0, 2, 1), (4, 6, 1)]),
+            (&[(0, 9, 2)], (2, 5, 4), &[(0, 9, 2)]),
+            (&[(0, 9, 2)], (2, 5, 3), &[(0, 2, 2), (2, 5, 1), (5, 9, 2)]),
+            (&[(0, 2, 1)], (2, 4, 3), &[(0, 4, 1)]),
+            (&[(0, 2, 1)], (2, 4, 2), &[(0, 2, 1), (2, 4, 2)]),
+            (&[(0, 2, 2), (4, 6, 2), (8, 9, 2)], (2, 8, 4), &[(0, 9, 2)]),
+            (&[(0, 2, 1), (M - 2, M, 1)], (2, M - 2, 3), &[(0, M, 1)]),
+            (&[(a, M, 2)], (b, M, 1), &[(a, b, 2), (b, M, 1)]),
+        ];
+        for (prev, add, want) in rows {
+            let p: Vec<_> = prev.iter().copied().map(r).collect();
+            let got: Vec<_> = replace_ranges(&p, &r(add)).into_iter().map(u).collect();
+            assert_eq!(got, want);
         }
     }
-    result
 }
