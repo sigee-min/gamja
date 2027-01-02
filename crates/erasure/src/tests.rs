@@ -3,7 +3,7 @@
 use crate::{ErasureCodec, ReedSolomon};
 use model::{Error, STRIPE_CHUNK_BYTES};
 
-fn det_bytes(seed: u64, len: usize) -> Vec<u8> {
+pub(crate) fn det_bytes(seed: u64, len: usize) -> Vec<u8> {
     let mut s = (seed ^ 0x9E37_79B9_7F4A_7C15).max(1);
     let mut out = vec![0u8; len];
     for c in out.chunks_mut(8) {
