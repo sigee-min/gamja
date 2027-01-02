@@ -113,52 +113,58 @@ pub fn encode(
         return Err(NfsError(INVAL));
     }
     let bits = requested & SUPPORTED;
-    let mut values = Encoder::default();
-    for bit in 0..64 {
-        if bits & (1u64 << bit) == 0 {
-            continue;
-        }
+    let (mut out, mut rem) = (Encoder::default(), bits);
+    out.bytes
+        .reserve(24 + handle.len() + bits.count_ones() as usize * 8);
+    out.bitmap(bits);
+    out.u32(0);
+    let start = out.bytes.len();
+    while rem != 0 {
+        let bit = rem.trailing_zeros();
+        rem &= rem - 1;
         match bit {
-            0 => values.bitmap(SUPPORTED),
-            1 => values.u32(match attrs.kind {
+            0 => out.bitmap(SUPPORTED),
+            1 => out.u32(match attrs.kind {
                 FileKind::File => 1,
                 FileKind::Directory => 2,
                 FileKind::Symlink => 5,
             }),
-            2 => values.u32(0),
-            3 => values.u64(attrs.change),
-            4 => values.u64(attrs.size),
-            5 | 6 | 9 | 15 | 17 | 18 | 26 | 34 => values.bool(true),
-            7 | 16 => values.bool(false),
-            8 => values.fixed(&export),
-            10 => values.u32(lease),
-            11 => values.u32(OK),
-            19 => values.opaque(handle),
-            20 | 55 => values.u64(attrs.inode),
-            27 => values.u64(i64::MAX as u64),
-            28 => values.u32(u32::MAX),
-            29 => values.u32(255),
-            30 | 31 => values.u64(max_io as u64),
-            33 => values.u32(attrs.mode & 0o7777),
-            35 => values.u32(attrs.nlink),
-            36 => values.string(&attrs.uid.to_string()),
-            37 => values.string(&attrs.gid.to_string()),
-            45 => values.u64(attrs.size),
-            47 => time(&mut values, attrs.atime),
+            2 => out.u32(0),
+            3 => out.u64(attrs.change),
+            4 => out.u64(attrs.size),
+            5 | 6 | 9 | 15 | 17 | 18 | 26 | 34 => out.bool(true),
+            7 | 16 => out.bool(false),
+            8 => out.fixed(&export),
+            10 => out.u32(lease),
+            11 => out.u32(OK),
+            19 => out.opaque(handle),
+            20 | 55 => out.u64(attrs.inode),
+            27 => out.u64(i64::MAX as u64),
+            28 => out.u32(u32::MAX),
+            29 => out.u32(255),
+            30 | 31 => out.u64(max_io as u64),
+            33 => out.u32(attrs.mode & 0o7777),
+            35 => out.u32(attrs.nlink),
+            36 => out.string(&attrs.uid.to_string()),
+            37 => out.string(&attrs.gid.to_string()),
+            45 => out.u64(attrs.size),
+            47 => time(&mut out, attrs.atime),
             51 => time(
-                &mut values,
+                &mut out,
                 FileTime {
                     seconds: 0,
                     nanos: 1,
                 },
             ),
-            52 => time(&mut values, attrs.ctime),
-            53 => time(&mut values, attrs.mtime),
+            52 => time(&mut out, attrs.ctime),
+            53 => time(&mut out, attrs.mtime),
             _ => return Err(NfsError(ATTRNOTSUPP)),
         }
     }
-    let mut out = Encoder::default();
-    out.bitmap(bits);
-    out.opaque(&values.bytes);
+    // The length goes into its place in front of the values, as an XDR opaque would write it.
+    let len = out.bytes.len() - start;
+    let wire_len = u32::try_from(len).map_err(|_| NfsError(SERVERFAULT))?;
+    out.bytes[start - 4..start].copy_from_slice(&wire_len.to_be_bytes());
+    out.bytes.resize(out.bytes.len() + (4 - len % 4) % 4, 0);
     Ok(out)
 }
