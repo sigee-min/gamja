@@ -1,5 +1,5 @@
 use super::filter::SubtreeMeta;
-use crate::policy::{MediaClass, TierRole, compute_label_bloom, tier_bit};
+use crate::policy::{compute_label_bloom, tier_bit, MediaClass, TierRole};
 use crate::rank::{build_ring, hash64_bytes};
 use crate::replication::ReplicaTarget;
 use contracts::replication::ReplicaId;
@@ -73,22 +73,16 @@ type RackMap<'a> = BTreeMap<&'a str, BucketMap<'a>>;
 type GroupedTargets<'a> = BTreeMap<&'a str, RackMap<'a>>;
 
 struct DomainTables<'a> {
-    zone_to_id: BTreeMap<&'a str, u32>,
     explicit_zones: BTreeSet<&'a str>,
-    rack_to_id: BTreeMap<(&'a str, &'a str), u32>,
     node_to_id: BTreeMap<String, u32>,
     dev_to_id: BTreeMap<&'a str, u32>,
-    total_zones: usize,
-    total_racks: usize,
     grouped: GroupedTargets<'a>,
 }
 
 fn group_targets(targets: &[ReplicaTarget]) -> DomainTables<'_> {
-    let mut zone_names = BTreeSet::<&str>::new();
     let mut explicit_zones = BTreeSet::<&str>::new();
-    let mut rack_keys = BTreeSet::<(&str, &str)>::new();
-    let mut node_names = BTreeSet::<&str>::new();
-    let mut device_names = BTreeSet::<&str>::new();
+    let mut node_to_id = BTreeMap::<String, u32>::new();
+    let mut dev_to_id = BTreeMap::<&str, u32>::new();
     let mut grouped: GroupedTargets<'_> = BTreeMap::new();
 
     for (idx, t) in targets.iter().enumerate() {
@@ -97,11 +91,11 @@ fn group_targets(targets: &[ReplicaTarget]) -> DomainTables<'_> {
         }
         let z = t.zone.as_deref().unwrap_or(DEFAULT_DOMAIN);
         let r = t.rack.as_deref().unwrap_or(DEFAULT_DOMAIN);
-        zone_names.insert(z);
-        rack_keys.insert((z, r));
-        node_names.insert(t.node.as_str());
+        if !node_to_id.contains_key(t.node.as_str()) {
+            node_to_id.insert(t.node.clone(), 0);
+        }
         for dev in &t.backing_devices {
-            device_names.insert(dev.as_str());
+            dev_to_id.entry(dev.as_str()).or_insert(0);
         }
         grouped
             .entry(z)
@@ -115,44 +109,24 @@ fn group_targets(targets: &[ReplicaTarget]) -> DomainTables<'_> {
             .push((t.replica, idx as u32));
     }
 
-    let zone_to_id = zone_names
-        .iter()
-        .enumerate()
-        .map(|(i, &n)| (n, i as u32))
-        .collect();
-    let rack_to_id = rack_keys
-        .iter()
-        .enumerate()
-        .map(|(i, &k)| (k, i as u32))
-        .collect();
-    let node_to_id = node_names
-        .iter()
-        .enumerate()
-        .map(|(i, &n)| (n.to_owned(), i as u32))
-        .collect();
-    let dev_to_id = device_names
-        .iter()
-        .enumerate()
-        .map(|(i, &n)| (n, i as u32))
-        .collect();
+    for (i, id) in node_to_id.values_mut().enumerate() {
+        *id = i as u32;
+    }
+    for (i, id) in dev_to_id.values_mut().enumerate() {
+        *id = i as u32;
+    }
 
     DomainTables {
-        zone_to_id,
         explicit_zones,
-        rack_to_id,
         node_to_id,
         dev_to_id,
-        total_zones: zone_names.len(),
-        total_racks: rack_keys.len(),
         grouped,
     }
 }
 
 struct TreeBuilder<'a> {
     targets: &'a [ReplicaTarget],
-    zone_to_id: BTreeMap<&'a str, u32>,
     explicit_zones: BTreeSet<&'a str>,
-    rack_to_id: BTreeMap<(&'a str, &'a str), u32>,
     node_to_id: BTreeMap<String, u32>,
     dev_to_id: BTreeMap<&'a str, u32>,
     zones: Vec<DomainNode>,
@@ -178,35 +152,14 @@ struct BucketCtx {
 }
 
 impl<'a> TreeBuilder<'a> {
-    fn new(targets: &'a [ReplicaTarget], tables: &DomainTables<'a>) -> Self {
-        Self {
-            targets,
-            zone_to_id: tables.zone_to_id.clone(),
-            explicit_zones: tables.explicit_zones.clone(),
-            rack_to_id: tables.rack_to_id.clone(),
-            node_to_id: tables.node_to_id.clone(),
-            dev_to_id: tables.dev_to_id.clone(),
-            zones: Vec::with_capacity(tables.total_zones),
-            zone_name_to_idx: BTreeMap::new(),
-            racks: Vec::with_capacity(tables.total_racks),
-            buckets: Vec::new(),
-            nodes: Vec::new(),
-            leaves: Vec::with_capacity(targets.len()),
-            leaf_devices: Vec::new(),
-            ring_entries: Vec::new(),
-            replica_to_leaf: Vec::with_capacity(targets.len()),
-            root_meta: SubtreeMeta::empty(0),
-        }
-    }
-
     fn push_zone(&mut self, zone_name: &str, rack_map: RackMap<'a>) {
-        let zone_id = self.zone_to_id[zone_name];
+        let zone_id = Self::idx_u32(self.zones.len());
         let zone_hash = hash64_bytes(0x5a4f_4e45, zone_name.as_bytes());
         let rack_start = Self::idx_u32(self.racks.len());
         let mut zone_meta = SubtreeMeta::empty(zone_hash);
 
         for (rack_name, bucket_map) in rack_map {
-            let rack_meta = self.push_rack(zone_name, zone_id, zone_hash, rack_name, bucket_map);
+            let rack_meta = self.push_rack(zone_id, zone_hash, rack_name, bucket_map);
             zone_meta.absorb(&rack_meta);
         }
 
@@ -233,13 +186,12 @@ impl<'a> TreeBuilder<'a> {
 
     fn push_rack(
         &mut self,
-        zone_name: &str,
         zone_id: u32,
         zone_hash: u64,
         rack_name: &str,
         bucket_map: BucketMap<'a>,
     ) -> SubtreeMeta {
-        let rack_id = self.rack_to_id[&(zone_name, rack_name)];
+        let rack_id = Self::idx_u32(self.racks.len());
         let rack_hash = hash64_bytes(zone_hash ^ 0x5241_434b, rack_name.as_bytes());
         let bucket_start = Self::idx_u32(self.buckets.len());
         let mut rack_meta = SubtreeMeta::empty(rack_hash);
@@ -420,7 +372,7 @@ impl<'a> TreeBuilder<'a> {
         u32::try_from(len).unwrap_or(u32::MAX)
     }
 
-    fn finish(mut self, total_zones: usize, total_racks: usize) -> HierarchicalTree {
+    fn finish(mut self) -> HierarchicalTree {
         let zone_ring = build_domain_ring(
             &mut self.ring_entries,
             &self.zones,
@@ -430,6 +382,8 @@ impl<'a> TreeBuilder<'a> {
             MAX_SUBTREE_VNODES,
         );
         self.replica_to_leaf.sort_unstable_by_key(|(rep, _)| *rep);
+        let total_zones = self.zones.len();
+        let total_racks = self.racks.len();
         HierarchicalTree {
             zones: self.zones,
             racks: self.racks,
@@ -451,13 +405,29 @@ impl<'a> TreeBuilder<'a> {
 
 impl HierarchicalTree {
     pub(super) fn build(targets: &[ReplicaTarget]) -> Self {
-        let mut tables = group_targets(targets);
-        let grouped = std::mem::take(&mut tables.grouped);
-        let mut builder = TreeBuilder::new(targets, &tables);
-        for (zone_name, rack_map) in grouped {
+        let tables = group_targets(targets);
+        let total_zones = tables.grouped.len();
+        let total_racks = tables.grouped.values().map(BTreeMap::len).sum();
+        let mut builder = TreeBuilder {
+            targets,
+            explicit_zones: tables.explicit_zones,
+            node_to_id: tables.node_to_id,
+            dev_to_id: tables.dev_to_id,
+            zones: Vec::with_capacity(total_zones),
+            zone_name_to_idx: BTreeMap::new(),
+            racks: Vec::with_capacity(total_racks),
+            buckets: Vec::new(),
+            nodes: Vec::new(),
+            leaves: Vec::with_capacity(targets.len()),
+            leaf_devices: Vec::new(),
+            ring_entries: Vec::new(),
+            replica_to_leaf: Vec::with_capacity(targets.len()),
+            root_meta: SubtreeMeta::empty(0),
+        };
+        for (zone_name, rack_map) in tables.grouped {
             builder.push_zone(zone_name, rack_map);
         }
-        builder.finish(tables.total_zones, tables.total_racks)
+        builder.finish()
     }
 
     #[inline]
@@ -496,4 +466,35 @@ fn build_domain_ring(
             ((m.total_weight as usize) * scale).clamp(16, max_v),
         )
     })
+}
+
+#[cfg(test)]
+#[test]
+fn owned_tree_preserves_order_domains_and_errors() {
+    let mut ts = [
+        (2u8, "n1", None, None, "d1"),
+        (3, "n2", Some("za"), Some("r1"), "s"),
+        (4, "n3", Some("zb"), Some("r1"), "d3"),
+        (6, "n4", Some("zb"), Some("r2"), "s"),
+    ]
+    .map(|(id, n, z, r, d)| {
+        let mut x = ReplicaTarget::local(ReplicaId([id; 16]), &[id; 16], 10_000);
+        (x.node, x.zone, x.rack) = (n.into(), z.map(Into::into), r.map(Into::into));
+        x.backing_devices = vec![d.into()];
+        x
+    });
+    let (e, k) = (BTreeSet::new(), model::ChunkId([0; 32]));
+    for t in [ts.to_vec(), ts.iter().rev().cloned().collect()] {
+        let m = super::ClusterMap::build(1, t, BTreeMap::new()).unwrap();
+        let mut p = crate::PlacementPolicy::default();
+        let got = m.select_target_indices(k, 3, 1, &p, &e).unwrap();
+        let r: Vec<_> = got.iter().map(|&i| m.targets()[i].replica.0[0]).collect();
+        assert_eq!(r, [2, 4, 3]);
+        for (z, ok) in [("default", false), ("zb", true)] {
+            p.required_zone = Some(z.into());
+            assert_eq!(m.select_target_indices(k, 2, 1, &p, &e).is_ok(), ok);
+        }
+    }
+    (ts[1].replica, ts[1].node) = (ts[0].replica, String::new());
+    assert!(super::ClusterMap::build(1, ts.to_vec(), BTreeMap::new()).is_err());
 }
