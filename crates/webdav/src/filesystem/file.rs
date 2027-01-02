@@ -42,7 +42,7 @@ impl Read for Input {
 pub(super) struct File {
     scope: Arc<Scope>,
     path: String,
-    node: Node,
+    metadata: Metadata,
     offset: u64,
     reader: Option<Arc<dyn auth::user::storage::Reader>>,
     permit: Option<Arc<OwnedSemaphorePermit>>,
@@ -80,16 +80,16 @@ const READ_PREFETCH_BYTES: usize = 512 * 1024;
 const TRANSFER_RESERVE_BYTES: usize = READ_PREFETCH_BYTES + 8192;
 
 pub(super) async fn open(fs: &Files, path: String, o: OpenOptions) -> FsResult<Box<dyn DavFile>> {
-    let (previous, node) = validate_open_and_load_node(fs, &path, &o).await?;
+    let (previous, metadata) = validate_open_and_load_node(fs, &path, &o).await?;
     // LOCK can create an empty lock-null resource; no content stream follows it.
     if o.write && !fs.0.operation.is_put() {
-        return open_lock_null(fs, path, previous, node).await;
+        return open_lock_null(fs, path, previous, metadata).await;
     }
     let (permit, memory) = acquire_transfer_resources(fs)?;
     if o.write {
-        open_write_stream(fs, path, &o, previous, node, permit, memory)
+        open_write_stream(fs, path, &o, previous, metadata, permit, memory)
     } else {
-        open_read_handle(fs, path, node, permit, memory).await
+        open_read_handle(fs, path, previous, metadata, permit, memory).await
     }
 }
 
@@ -97,7 +97,7 @@ async fn validate_open_and_load_node(
     fs: &Files,
     path: &str,
     o: &OpenOptions,
-) -> FsResult<(Option<Node>, Node)> {
+) -> FsResult<(Option<Node>, Metadata)> {
     if o.append || o.checksum.is_some() {
         return Err(FsError::NotImplemented);
     }
@@ -119,40 +119,35 @@ async fn validate_open_and_load_node(
     if o.size.is_some_and(|s| s > fs.0.state.config.max_file_bytes) {
         return Err(FsError::TooLarge);
     }
-    let node = previous.clone().unwrap_or_else(|| Node {
-        name: path.rsplit('/').next().unwrap_or("").into(),
-        kind: FileKind::File.as_str().into(),
-        size: 0,
-        modified_unix_seconds: 0,
-        mode: 0o644,
-        uid: 0,
-        gid: 0,
-        version: String::new(),
-    });
-    Ok((previous, node))
+    let metadata = previous.as_ref().map_or_else(
+        || Metadata::empty_file(fs.0.binding_id()),
+        |node| Metadata::from_node(node, fs.0.binding_id()),
+    );
+    Ok((previous, metadata))
 }
 
 async fn open_lock_null(
     fs: &Files,
     path: String,
     previous: Option<Node>,
-    mut node: Node,
+    mut metadata: Metadata,
 ) -> FsResult<Box<dyn DavFile>> {
     if previous.is_none() {
         let p = path.clone();
-        node = fs
+        let node = fs
             .work(move |files, share| {
                 files.upload_typed(share, &p, &mut &b""[..], "application/octet-stream")
             })
             .await?;
-        if !fs.0.publish_node(node.clone()) {
+        metadata = Metadata::from_node(&node, fs.0.binding_id());
+        if !fs.0.publish_node(node) {
             return Err(FsError::GeneralFailure);
         }
     }
     Ok(Box::new(File::new(
         fs.0.clone(),
         path,
-        node,
+        metadata,
         Arc::new(Mutex::new(None)),
     )))
 }
@@ -181,7 +176,7 @@ fn open_write_stream(
     path: String,
     o: &OpenOptions,
     previous: Option<Node>,
-    node: Node,
+    metadata: Metadata,
     permit: OwnedSemaphorePermit,
     memory: Memory,
 ) -> FsResult<Box<dyn DavFile>> {
@@ -216,7 +211,7 @@ fn open_write_stream(
         };
         let _ = tx.send(outcome);
     });
-    let mut file = File::new(fs.0.clone(), path, node, memory);
+    let mut file = File::new(fs.0.clone(), path, metadata, memory);
     file.sender = Some(sender);
     file.result = Some(result);
     file.expected = o.size;
@@ -226,26 +221,27 @@ fn open_write_stream(
 async fn open_read_handle(
     fs: &Files,
     path: String,
-    node: Node,
+    previous: Option<Node>,
+    metadata: Metadata,
     permit: OwnedSemaphorePermit,
     memory: Memory,
 ) -> FsResult<Box<dyn DavFile>> {
     let p = path.clone();
-    let version = node.version.clone();
+    let version = previous.map(|node| node.version).unwrap_or_default();
     let reader = fs
         .work(move |files, share| files.open_read(share, &p, &version))
         .await?;
-    let mut file = File::new(fs.0.clone(), path, node, memory);
+    let mut file = File::new(fs.0.clone(), path, metadata, memory);
     file.reader = Some(Arc::from(reader));
     file.permit = Some(Arc::new(permit));
     Ok(Box::new(file))
 }
 impl File {
-    fn new(scope: Arc<Scope>, path: String, node: Node, memory: Memory) -> Self {
+    fn new(scope: Arc<Scope>, path: String, metadata: Metadata, memory: Memory) -> Self {
         Self {
             scope,
             path,
-            node,
+            metadata,
             offset: 0,
             reader: None,
             permit: None,
@@ -271,12 +267,7 @@ impl File {
 }
 impl DavFile for File {
     fn metadata(&mut self) -> FsFuture<'_, Box<dyn DavMetaData>> {
-        Box::pin(async move {
-            Ok(
-                Box::new(Metadata(self.node.clone(), self.scope.binding.id.clone()))
-                    as Box<dyn DavMetaData>,
-            )
-        })
+        Box::pin(async move { Ok(Box::new(self.metadata.clone()) as Box<dyn DavMetaData>) })
     }
     fn write_bytes(&mut self, bytes: Bytes) -> FsFuture<'_, ()> {
         Box::pin(async move {
@@ -317,7 +308,7 @@ impl DavFile for File {
     }
     fn read_bytes(&mut self, count: usize) -> FsFuture<'_, Bytes> {
         Box::pin(async move {
-            let remaining = self.node.size.saturating_sub(self.offset) as usize;
+            let remaining = self.metadata.len().saturating_sub(self.offset) as usize;
             let count = count.min(READ_PREFETCH_BYTES).min(remaining);
             if count == 0 {
                 return Ok(Bytes::new());
@@ -368,7 +359,7 @@ impl DavFile for File {
             }
             let next = match pos {
                 SeekFrom::Start(n) => n as i128,
-                SeekFrom::End(n) => self.node.size as i128 + n as i128,
+                SeekFrom::End(n) => self.metadata.len() as i128 + n as i128,
                 SeekFrom::Current(n) => self.offset as i128 + n as i128,
             };
             if next < 0 || next > u64::MAX as i128 {
@@ -396,7 +387,7 @@ impl DavFile for File {
                 .await
                 .map_err(|_| FsError::GeneralFailure)?
                 .map_err(|e| error(&self.scope, e))?;
-            self.node = node.clone();
+            self.metadata = Metadata::from_node(&node, self.scope.binding_id());
             if !self.scope.publish_node(node) {
                 return Err(FsError::GeneralFailure);
             }

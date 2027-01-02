@@ -208,6 +208,7 @@ pub(crate) struct Scope {
     pub(crate) auth: Arc<auth::webdav::Context>,
     pub(crate) share: String,
     pub(crate) binding: Arc<Binding>,
+    binding_id: Arc<str>,
     pub(crate) source: String,
     pub(crate) source_node: Option<Node>,
     pub(crate) operation: WebdavOperation,
@@ -228,11 +229,13 @@ impl Scope {
         operation: WebdavOperation,
         mutation: Arc<body::Mutation>,
     ) -> Self {
+        let binding_id = Arc::from(binding.id.as_str());
         Self {
             state,
             auth,
             share,
             binding,
+            binding_id,
             source,
             source_node,
             operation,
@@ -243,6 +246,10 @@ impl Scope {
             }),
             _mutation: mutation,
         }
+    }
+
+    pub(crate) fn binding_id(&self) -> Arc<str> {
+        Arc::clone(&self.binding_id)
     }
 
     pub(crate) fn cancel(&self) {
