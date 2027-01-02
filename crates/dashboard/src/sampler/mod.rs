@@ -24,13 +24,13 @@ impl Default for Settings {
 }
 struct Cache {
     bytes: Vec<u8>,
-    history: crate::history::History,
     updated_at: Instant,
 }
 pub struct Dashboard {
     provider: Arc<dyn Provider>,
     settings: Settings,
     cache: Mutex<Cache>,
+    history: Mutex<crate::history::History>,
     stop: tokio::sync::watch::Sender<bool>,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     operation: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -53,9 +53,9 @@ impl Dashboard {
             settings: settings.clone(),
             cache: Mutex::new(Cache {
                 bytes: Vec::new(),
-                history: crate::history::History::new(settings.history_samples),
                 updated_at: Instant::now(),
             }),
+            history: Mutex::new(crate::history::History::new(settings.history_samples)),
             stop,
             task: tokio::sync::Mutex::new(None),
             operation: tokio::sync::Mutex::new(None),
@@ -110,23 +110,34 @@ impl Dashboard {
         jobs.extend(snapshot.jobs);
         jobs.truncate(16);
         snapshot.jobs = jobs;
-        snapshot.validate()?;
-        let mut cache = self.cache.lock();
-        if snapshot.history.is_empty() {
-            cache.history.push(Sample {
+        snapshot.validate_fields()?;
+        let bytes = if snapshot.history.is_empty() {
+            let sample = Sample {
                 at_ms: snapshot.captured_at_ms,
                 read_iops: snapshot.performance.read_iops,
                 write_iops: snapshot.performance.write_iops,
                 p99_ms: snapshot.performance.p99_ms,
                 rss_bytes: snapshot.memory.rss_bytes,
                 accounted_bytes: snapshot.memory.accounted_bytes,
-            });
-            snapshot.history = cache.history.series(0);
-            snapshot.history_hour = cache.history.series(1);
-            snapshot.history_six_hours = cache.history.series(2);
-        }
-        snapshot.validate()?;
-        cache.bytes = serde_json::to_vec(&snapshot).map_err(Error::backend)?;
+            };
+            let mut history = self.history.lock();
+            let mut next = history.clone();
+            next.push(&sample);
+            let windows = next.windows();
+            for derived in windows.latest().into_iter().flatten() {
+                crate::model::Snapshot::validate_sample(derived)?;
+            }
+            snapshot.history = windows.recent;
+            snapshot.history_hour = windows.hour;
+            snapshot.history_six_hours = windows.six_hours;
+            let bytes = snapshot.encode_bounded()?;
+            *history = next;
+            bytes
+        } else {
+            snapshot.encode_bounded()?
+        };
+        let mut cache = self.cache.lock();
+        cache.bytes = bytes;
         cache.updated_at = Instant::now();
         Ok(())
     }
