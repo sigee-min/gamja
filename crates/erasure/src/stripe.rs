@@ -374,27 +374,14 @@ pub(crate) fn borrow_dst_src<S: AsMut<[u8]>>(
 #[cfg(test)]
 mod tests {
     use super::{StripeCodec, gf_mul_acc_indexed, stripe_worker_count};
-    use crate::{LocalReconstructionCode, ReedSolomon, galois::gf_mul};
+    use crate::{LocalReconstructionCode, ReedSolomon, galois::gf_mul, tests::det_bytes};
     use model::{Error, STRIPE_CHUNK_BYTES};
-
-    fn det_bytes(seed: u64, len: usize) -> Vec<u8> {
-        let mut s = (seed ^ 0x9E37_79B9_7F4A_7C15).max(1);
-        let mut out = vec![0u8; len];
-        for c in out.chunks_mut(8) {
-            s ^= s >> 12;
-            s ^= s << 25;
-            s ^= s >> 27;
-            let b = s.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
-            c.copy_from_slice(&b[..c.len()]);
-        }
-        out
-    }
 
     #[test]
     fn worker_count_keeps_small_stripes_serial_and_caps_forced_and_automatic_counts() {
-        let forced = [0, 1, 2, 4, 5, 64];
+        let forced = [0, 1, 2, 3, 4, 5, 8, 64];
         let automatic = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        let (small, large) = ([1; 6], [1, 1, 2, 4, 4, 4]);
+        let (small, large) = ([1; 8], [1, 1, 2, 3, 4, 4, 4, 4]);
         const KIB: usize = 1024;
         for (len, auto, want) in [
             (0, 1, small),
@@ -414,14 +401,17 @@ mod tests {
     #[test]
     fn multi_worker_boundaries_selective_reconstruct_and_errors() {
         let c = STRIPE_CHUNK_BYTES;
-        let lengths = [
-            4 * c - 1,
-            4 * c,
-            4 * c + 1,
-            5 * c,
-            5 * c + 1,
-            6 * c + 13,
-            8 * c + 137,
+        // Handwritten (len, [(requested_workers, expected_effective_workers)]) matrix:
+        // 19 unique (len, effective_workers) pairs across 7 boundary lengths;
+        // 8 on the longest multi-window stripe exercises the capped public entry point.
+        let cases: &[(usize, &[(usize, usize)])] = &[
+            (4 * c - 1, &[(2, 1)]),
+            (4 * c, &[(2, 2), (3, 3), (4, 4)]),
+            (4 * c + 1, &[(2, 2), (3, 3), (4, 4)]),
+            (5 * c, &[(2, 2), (3, 3), (4, 4)]),
+            (5 * c + 1, &[(2, 2), (3, 3), (4, 4)]),
+            (6 * c + 13, &[(2, 2), (3, 3), (4, 4)]),
+            (8 * c + 137, &[(2, 2), (3, 3), (8, 4)]),
         ];
         let rs = ReedSolomon::new(4, 2).unwrap();
         let lrc = LocalReconstructionCode::new(6, 2, 2).unwrap();
@@ -437,7 +427,7 @@ mod tests {
             ])
             .unwrap();
 
-        for &len in &lengths {
+        for &(len, plans) in cases {
             let rs_data: Vec<Vec<u8>> = (0..4).map(|i| det_bytes(100 + i, len)).collect();
             let mut rs_ref_p = vec![vec![0u8; len]; 2];
             rs.encode_with_workers(&rs_data, &mut rs_ref_p, 1).unwrap();
@@ -453,7 +443,12 @@ mod tests {
             let peers_idx = lrc.local_repair_inputs(2).unwrap();
             let peers: Vec<&[u8]> = peers_idx.iter().map(|&i| lrc_orig[i].as_slice()).collect();
 
-            for workers in [2, 3, 4, 8] {
+            for &(workers, expected_effective) in plans {
+                assert_eq!(
+                    stripe_worker_count(len, Some(workers)),
+                    expected_effective,
+                    "len={len} workers={workers}"
+                );
                 let mut rs_p = vec![vec![0u8; len]; 2];
                 rs.encode_with_workers(&rs_data, &mut rs_p, workers)
                     .unwrap();
