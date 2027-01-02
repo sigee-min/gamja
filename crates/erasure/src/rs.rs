@@ -13,7 +13,7 @@ use model::{Error, Result};
 
 use crate::{
     galois::{GF_INV, gf_mul, invert_square},
-    stripe::{StripeCodec, gf_mul_acc_indexed, gf_mul_acc_slices, stripe_chunks},
+    stripe::{ErasureCodec, gf_mul_acc_indexed, gf_mul_acc_slices, stripe_chunks},
 };
 
 /// Systematic Reed-Solomon `RS(k, m)` codec backed by a column-scaled Cauchy matrix.
@@ -106,21 +106,6 @@ impl ReedSolomon {
         })
     }
 
-    /// Number of data shards (`k`).
-    pub fn data_shards(&self) -> usize {
-        self.data_shards
-    }
-
-    /// Number of parity shards (`m`).
-    pub fn parity_shards(&self) -> usize {
-        self.parity_shards
-    }
-
-    /// Total shards per stripe (`k + m`).
-    pub fn total_shards(&self) -> usize {
-        self.data_shards + self.parity_shards
-    }
-
     /// Returns the `data_shards`-length encoding row for parity shard `parity_idx`.
     pub(crate) fn parity_row(&self, parity_idx: usize) -> &[u8] {
         let start = parity_idx * self.data_shards;
@@ -134,23 +119,24 @@ impl ReedSolomon {
         data: &[D],
         parity: &mut [P],
     ) -> Result<()> {
-        self.encode_inner(data, parity, None)
+        self.encode_with_workers(data, parity, None)
     }
+}
 
-    #[doc(hidden)]
-    pub fn encode_with_workers<D: AsRef<[u8]>, P: AsMut<[u8]>>(
-        &self,
-        data: &[D],
-        parity: &mut [P],
-        workers: usize,
-    ) -> Result<()> {
-        self.encode_inner(data, parity, Some(workers))
+impl ErasureCodec for ReedSolomon {
+    type DecodePlan = RsDecodePlan;
+    const NAME: &'static str = "RS";
+    fn data_shards(&self) -> usize {
+        self.data_shards
+    }
+    fn parity_shards(&self) -> usize {
+        self.parity_shards
     }
 
     /// Computes a reusable decode plan for the given `present` bitmap (`k + m` entries).
     ///
     /// Fails closed with [`Error::Corruption`] if fewer than `k` shards survive.
-    pub fn plan_reconstruct(&self, present: &[bool]) -> Result<RsDecodePlan> {
+    fn plan_reconstruct(&self, present: &[bool]) -> Result<RsDecodePlan> {
         let total = self.total_shards();
         if present.len() != total {
             return Err(Error::InvalidArgument(
@@ -269,34 +255,7 @@ impl ReedSolomon {
         })))
     }
 
-    /// Executes a precomputed [`RsDecodePlan`] in place with zero heap allocations.
-    pub fn reconstruct_with_plan<S: AsMut<[u8]>>(
-        &self,
-        plan: &RsDecodePlan,
-        shards: &mut [S],
-    ) -> Result<()> {
-        self.reconstruct_with_plan_inner(plan, shards, None)
-    }
-
-    #[doc(hidden)]
-    pub fn reconstruct_with_plan_workers<S: AsMut<[u8]>>(
-        &self,
-        plan: &RsDecodePlan,
-        shards: &mut [S],
-        workers: usize,
-    ) -> Result<()> {
-        self.reconstruct_with_plan_inner(plan, shards, Some(workers))
-    }
-}
-
-impl StripeCodec for ReedSolomon {
-    type Plan = RsDecodePlan;
-    const NAME: &'static str = "RS";
-    fn shape(&self) -> (usize, usize) {
-        (self.data_shards, self.parity_shards())
-    }
-
-    fn validate_plan(&self, plan: &Self::Plan) -> Result<()> {
+    fn validate_plan(&self, plan: &Self::DecodePlan) -> Result<()> {
         if plan.0.data_shards != self.data_shards || plan.0.parity_shards != self.parity_shards {
             return Err(Error::InvalidArgument(
                 "RS decode plan does not match codec parameters".into(),
@@ -304,11 +263,11 @@ impl StripeCodec for ReedSolomon {
         }
         Ok(())
     }
-    fn is_noop(plan: &Self::Plan) -> bool {
+    fn is_noop(plan: &Self::DecodePlan) -> bool {
         plan.0.shards_written.is_empty()
     }
 
-    fn parallel_indices(plan: &Self::Plan) -> (&[usize], &[usize]) {
+    fn parallel_indices(plan: &Self::DecodePlan) -> (&[usize], &[usize]) {
         (plan.shards_read(), plan.shards_written())
     }
 
