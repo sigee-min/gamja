@@ -13,9 +13,7 @@ use model::{Error, Result};
 
 use crate::{
     galois::{GF_INV, gf_mul, invert_square},
-    stripe::{
-        StripeCodec, gf_mul_acc_indexed, gf_mul_acc_parity, gf_mul_acc_slices, stripe_chunks,
-    },
+    stripe::{StripeCodec, gf_mul_acc_indexed, gf_mul_acc_slices, stripe_chunks},
 };
 
 /// Systematic Reed-Solomon `RS(k, m)` codec backed by a column-scaled Cauchy matrix.
@@ -360,12 +358,14 @@ impl StripeCodec for ReedSolomon {
         for (offset, end) in stripe_chunks(range) {
             for (a, &dst_idx) in plan.missing_data.iter().enumerate() {
                 let row = &plan.decode_matrix[a * src_count..(a + 1) * src_count];
-                gf_mul_acc_indexed(shards, dst_idx, &plan.source_shards, row, offset, end);
+                let sources = plan.source_shards.iter().copied();
+                gf_mul_acc_indexed(shards, dst_idx, sources, row, offset, end);
             }
 
             for &p_idx in &plan.missing_parity {
                 let dst_idx = self.data_shards + p_idx;
-                gf_mul_acc_parity(shards, dst_idx, self.parity_row(p_idx), offset, end);
+                let row = self.parity_row(p_idx);
+                gf_mul_acc_indexed(shards, dst_idx, 0..self.data_shards, row, offset, end);
             }
         }
     }

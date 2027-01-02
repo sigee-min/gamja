@@ -24,8 +24,8 @@ use crate::{
     galois::{GF_EXP, gf_pow},
     simd,
     stripe::{
-        StripeCodec, borrow_dst_src, gf_mul_acc_indexed, gf_mul_acc_parity, gf_mul_acc_slices,
-        run_stripe_encode, stripe_chunks, stripe_worker_count,
+        StripeCodec, borrow_dst_src, gf_mul_acc_indexed, gf_mul_acc_slices, run_stripe_encode,
+        stripe_chunks, stripe_worker_count,
     },
 };
 use model::{Error, Result};
@@ -331,7 +331,8 @@ impl StripeCodec for LocalReconstructionCode {
                 let src_count = step.sources.len();
                 for (a, &dst_idx) in step.targets.iter().enumerate() {
                     let row = &step.coeffs[a * src_count..(a + 1) * src_count];
-                    gf_mul_acc_indexed(shards, dst_idx, &step.sources, row, offset, end);
+                    let sources = step.sources.iter().copied();
+                    gf_mul_acc_indexed(shards, dst_idx, sources, row, offset, end);
                 }
             }
 
@@ -343,7 +344,8 @@ impl StripeCodec for LocalReconstructionCode {
             // Pass 3b: Re-encode missing global parities.
             for &global_idx in &plan.missing_global {
                 let dst_idx = self.data_shards + self.local_parities + global_idx;
-                gf_mul_acc_parity(shards, dst_idx, self.global_row(global_idx), offset, end);
+                let row = self.global_row(global_idx);
+                gf_mul_acc_indexed(shards, dst_idx, 0..self.data_shards, row, offset, end);
             }
         }
     }

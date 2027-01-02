@@ -342,13 +342,13 @@ pub(crate) fn gf_mul_acc_slices<D: AsRef<[u8]>>(
 pub(crate) fn gf_mul_acc_indexed<S: AsMut<[u8]>>(
     shards: &mut [S],
     dst_idx: usize,
-    source_indices: &[usize],
+    source_indices: impl IntoIterator<Item = usize>,
     coeffs: &[u8],
     offset: usize,
     end: usize,
 ) {
     let mut initialized = false;
-    for (&src_idx, &coeff) in source_indices.iter().zip(coeffs.iter()) {
+    for (src_idx, &coeff) in source_indices.into_iter().zip(coeffs) {
         if coeff == 0 {
             continue;
         }
@@ -362,21 +362,6 @@ pub(crate) fn gf_mul_acc_indexed<S: AsMut<[u8]>>(
     }
     if !initialized {
         shards[dst_idx].as_mut()[offset..end].fill(0);
-    }
-}
-
-pub(crate) fn gf_mul_acc_parity<S: AsMut<[u8]>>(
-    shards: &mut [S],
-    dst_idx: usize,
-    row: &[u8],
-    offset: usize,
-    end: usize,
-) {
-    let (dst, src) = borrow_dst_src(shards, dst_idx, 0);
-    simd::gf_mul_store::<OVERWRITE>(&mut dst[offset..end], &src[offset..end], row[0]);
-    for (j, &coeff) in row.iter().enumerate().skip(1) {
-        let (dst, src) = borrow_dst_src(shards, dst_idx, j);
-        simd::gf_mul_store::<ACCUMULATE>(&mut dst[offset..end], &src[offset..end], coeff);
     }
 }
 
@@ -397,7 +382,8 @@ pub(crate) fn borrow_dst_src<S: AsMut<[u8]>>(
 
 #[cfg(test)]
 mod tests {
-    use crate::{LocalReconstructionCode, ReedSolomon};
+    use super::{StripeCodec, gf_mul_acc_indexed};
+    use crate::{LocalReconstructionCode, ReedSolomon, galois::gf_mul};
     use model::{Error, STRIPE_CHUNK_BYTES};
 
     fn det_bytes(seed: u64, len: usize) -> Vec<u8> {
@@ -514,5 +500,59 @@ mod tests {
             other_lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut mismatch_plan_shards, 4),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    fn check_rebuild<C: StripeCodec>(codec: &C, plan: &C::Plan, missing: &[usize]) {
+        let len = 5 * STRIPE_CHUNK_BYTES + 13;
+        let (data_count, parity_count) = codec.shape();
+        let mut orig: Vec<_> = (0..data_count as u64).map(|i| det_bytes(i, len)).collect();
+        let mut parity = vec![vec![0u8; len]; parity_count];
+        codec.encode_inner(&orig, &mut parity, Some(1)).unwrap();
+        orig.append(&mut parity);
+        for workers in [1, 2, 4] {
+            let mut shards = orig.clone();
+            for &idx in missing {
+                shards[idx].fill(0xA5);
+            }
+            codec
+                .reconstruct_with_plan_inner(plan, &mut shards, Some(workers))
+                .unwrap();
+            for (idx, (got, want)) in shards.iter().zip(&orig).enumerate() {
+                let name = C::NAME;
+                assert!(got == want, "{name} {missing:?} w={workers} shard={idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn parity_only_and_mixed_loss_restore_the_original_stripes() {
+        let rs = ReedSolomon::new(4, 2).unwrap();
+        for missing in [&[4, 5][..], &[1, 5]] {
+            let present: Vec<_> = (0..6).map(|i| !missing.contains(&i)).collect();
+            check_rebuild(&rs, &rs.plan_reconstruct(&present).unwrap(), missing);
+        }
+        let lrc = LocalReconstructionCode::new(6, 2, 2).unwrap();
+        for missing in [&[9][..], &[6, 7, 8, 9], &[0, 3, 4, 9], &[0, 1, 7, 9]] {
+            let present: Vec<_> = (0..10).map(|i| !missing.contains(&i)).collect();
+            check_rebuild(&lrc, &lrc.plan_reconstruct(&present).unwrap(), missing);
+        }
+    }
+
+    #[test]
+    fn zero_coefficients_keep_source_order_and_touch_only_the_range() {
+        let orig: Vec<_> = (0..5).map(|i| det_bytes(300 + i, 80)).collect();
+        let sources = [4, 0, 3];
+        for row in [[0, 7, 9], [5, 0, 9], [5, 7, 0], [0, 0, 9], [0, 0, 0]] {
+            let (mut got, mut want) = (orig.clone(), orig.clone());
+            for (at, byte) in want[2].iter_mut().enumerate().take(70).skip(3) {
+                let products = sources
+                    .iter()
+                    .zip(row)
+                    .map(|(&s, c)| gf_mul(orig[s][at], c));
+                *byte = products.fold(0, |sum, product| sum ^ product);
+            }
+            gf_mul_acc_indexed(&mut got, 2, sources, &row, 3, 70);
+            assert_eq!(got, want, "row={row:?}");
+        }
     }
 }
