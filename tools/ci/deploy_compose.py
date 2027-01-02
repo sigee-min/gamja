@@ -112,7 +112,7 @@ def check_compose_internal_ports(label: str, services: dict):
                 )
 
 
-def check_compose_agent_gateway_parity(label: str, services: dict):
+def check_compose_agent_gateway_parity(label: str, services: dict, cluster: str = "default"):
     agents = [svc for name, svc in services.items() if name == "gamja-agent" or name.startswith("gamja-agent-")]
     if not agents:
         return
@@ -128,13 +128,17 @@ def check_compose_agent_gateway_parity(label: str, services: dict):
                 raise SystemExit(f"Compose {label}: agent missing GAMJA_SQS_ENDPOINT_BASE env var")
     if "gamja-gw-rdb" in services:
         gw_rdb_env = services["gamja-gw-rdb"].get("environment") or {}
+        if gw_rdb_env.get("GAMJA_RDB_CLUSTER") != cluster:
+            raise SystemExit(f"Compose {label}: gw-rdb GAMJA_RDB_CLUSTER must be {cluster!r}")
         for agent in agents:
             a_env = agent.get("environment") or {}
-            for key in ("GAMJA_RDB_REGION", "GAMJA_RDB_CLUSTER"):
-                if a_env.get(key) != gw_rdb_env.get(key):
-                    raise SystemExit(
-                        f"Compose {label}: agent {key}={a_env.get(key)!r} != gw-rdb {gw_rdb_env.get(key)!r}"
-                    )
+            key = "GAMJA_RDB_REGION"
+            if a_env.get(key) != gw_rdb_env.get(key):
+                raise SystemExit(
+                    f"Compose {label}: agent {key}={a_env.get(key)!r} != gw-rdb {gw_rdb_env.get(key)!r}"
+                )
+            if "GAMJA_RDB_CLUSTER" in a_env:
+                raise SystemExit(f"Compose {label}: agent must not set GAMJA_RDB_CLUSTER")
 
 
 def check_compose_host_port_overrides(compose: list[str]):
@@ -148,6 +152,7 @@ def check_compose_host_port_overrides(compose: list[str]):
         "GAMJA_EDGE_PGWIRE_PORT": "15432",
         "GAMJA_EDGE_KVSTORE_TCP_PORT": "16379",
         "GAMJA_NFS_PORT": "12049",
+        "GAMJA_RDB_CLUSTER": "analytics",
     })
     published_ports = {
         "gamja-edge-data": [("18443", 8443), ("15432", 5432), ("16379", 6379)],
@@ -171,6 +176,7 @@ def check_compose_host_port_overrides(compose: list[str]):
                             public_host="data.example.invalid", admin_host="admin.example.invalid",
                             admin_origin="https://admin.example.invalid:18445")
         check_compose_internal_ports(f"{label}-host-port-override", services)
+        check_compose_agent_gateway_parity(f"{label}-custom-cluster", services, "analytics")
     print("Compose host-port overrides: HTTPS and TCP TLS host ports, public DNS and admin origin override cleanly")
 
 
