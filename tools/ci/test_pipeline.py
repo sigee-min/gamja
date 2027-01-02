@@ -2003,6 +2003,7 @@ class ExecutionTests(unittest.TestCase):
             (root / ci_policy.CI_TARGET_DIR / "bin-a").write_bytes(b"bin-a"); (root / ci_policy.CI_TARGET_DIR / "bin-a").chmod(0o755)
             (out_dir / "gen.rs").write_text("const X: u8 = 1;", encoding="utf-8"); os.utime(out_dir / "gen.rs", (1700000003, 1700000003))
             os.symlink("gen.rs", out_dir / "gen-link.rs"); os.link(out_dir / "gen.rs", link_dir / "gen-hard.rs")
+            (link_dir / "cmake").mkdir(); (link_dir / "cmake" / "skip.cmake").write_text("skip", encoding="utf-8")
             (libdir / "libstd-1234.so").write_bytes(b"std"); (libdir / "libstd-1234.so").chmod(0o755)
             data = {
                 "rust-binaries": {
@@ -2010,6 +2011,7 @@ class ExecutionTests(unittest.TestCase):
                     "workspace-hack": {"binary-name": "workspace_hack", "package-id": "workspace-hack", "binary-path": str(deps / "a")},
                 },
                 "rust-build-meta": {
+                    "build-directory": str(root / "target"),
                     "non-test-binaries": {"a": [{"path": f"{ci_policy.CI_CARGO_PROFILE}/bin-a"}]},
                     "build-script-out-dirs": {"a": f"{ci_policy.CI_CARGO_PROFILE}/build/a/out", "filtered": f"{ci_policy.CI_CARGO_PROFILE}/build/skip/out"},
                     "linked-paths": [f"{ci_policy.CI_CARGO_PROFILE}/build/l/out"],
@@ -2034,11 +2036,13 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(s1[f"target/{ci_policy.CI_CARGO_PROFILE}/build/a/out/gen-link.rs"][1:3], (tarfile.SYMTYPE, "gen.rs"))
             self.assertEqual(s1[f"target/{ci_policy.CI_CARGO_PROFILE}/build/l/out/gen-hard.rs"][1:3], (tarfile.LNKTYPE, f"target/{ci_policy.CI_CARGO_PROFILE}/build/a/out/gen.rs"))
             self.assertEqual(s1[f"target/{ci_policy.CI_CARGO_PROFILE}/build/a/out/gen.rs"][3], 1700000003)
+            self.assertEqual(s1["target/nextest/cargo-metadata.json"][0], 0o664)
+            self.assertNotIn("build-directory", json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", root / "4-1.zst", "target/nextest/binaries-metadata.json"]))["rust-build-meta"])
             # Compare unpacked tree of direct shard output against old nextest-style tar repack of the same inputs.
             ref = root / "ref-1.zst"
             with subprocess.Popen(["zstd", "-q", "-o", ref], stdin=subprocess.PIPE) as z, tarfile.open(fileobj=z.stdin, mode="w|") as t:
-                for nm, body in (("target/nextest/binaries-metadata.json", b"{}"), ("target/nextest/cargo-metadata.json", b'{"packages":[]}')):
-                    h = tarfile.TarInfo(nm); h.size = len(body); t.addfile(h, io.BytesIO(body))
+                for nm, body, mode in (("target/nextest/binaries-metadata.json", b"{}", 0o644), ("target/nextest/cargo-metadata.json", b'{"packages":[]}', 0o664)):
+                    h = tarfile.TarInfo(nm); h.mode = mode; h.size = len(body); t.addfile(h, io.BytesIO(body))
                 t.add(root / ci_policy.CI_BINS_DIR, arcname=ci_policy.CI_BINS_DIR)
                 for p, arc in ((deps / "a", f"target/{ci_policy.CI_CARGO_PROFILE}/deps/a"), (root / ci_policy.CI_TARGET_DIR / "bin-a", f"target/{ci_policy.CI_CARGO_PROFILE}/bin-a"), (out_dir / "gen.rs", f"target/{ci_policy.CI_CARGO_PROFILE}/build/a/out/gen.rs"), (out_dir / "gen-link.rs", f"target/{ci_policy.CI_CARGO_PROFILE}/build/a/out/gen-link.rs"), (link_dir / "gen-hard.rs", f"target/{ci_policy.CI_CARGO_PROFILE}/build/l/out/gen-hard.rs"), (libdir / "libstd-1234.so", "target/nextest/libdirs/host/libstd-1234.so")):
                     t.add(p, arcname=arc, recursive=False)

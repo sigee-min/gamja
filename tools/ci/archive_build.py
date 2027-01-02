@@ -55,10 +55,16 @@ def _cargo_metadata(workspace: pathlib.Path, env: dict[str, str], host_triple: s
     return subprocess.check_output(cmd, cwd=str(workspace), env=env)
 
 
-def _iter_tree(root: pathlib.Path, prefix: str) -> list[tuple[pathlib.Path, str]]:
+def _iter_tree(root: pathlib.Path, prefix: str, *, recursive: bool = True) -> list[tuple[pathlib.Path, str]]:
     """Collect regular files and symlinks under `root` in deterministic order."""
     if not root.is_dir():
         return []
+    if not recursive:
+        return [
+            (entry, f"{prefix}/{entry.name}")
+            for entry in sorted(root.iterdir())
+            if entry.is_symlink() or entry.is_file()
+        ]
     entries: list[tuple[pathlib.Path, str]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
@@ -139,8 +145,13 @@ def write_shard_archives(data, cargo_meta, workspace, archives, specs, plan, sta
     }
     shared_entries: list[tuple[pathlib.Path, str]] = []
     seen_shared: set[str] = set()
-    for rel in sorted({*out_dirs.values(), *build_meta.get("linked-paths", ())}):
-        for entry, arcname in _iter_tree(workspace / "target" / rel, f"target/{rel}"):
+    for rel in sorted(set(out_dirs.values())):
+        for entry, arcname in _iter_tree(workspace / "target" / rel, f"target/{rel}", recursive=True):
+            if arcname not in seen_shared:
+                seen_shared.add(arcname)
+                shared_entries.append((entry, arcname))
+    for rel in sorted(set(build_meta.get("linked-paths", ()))):
+        for entry, arcname in _iter_tree(workspace / "target" / rel, f"target/{rel}", recursive=False):
             if arcname not in seen_shared:
                 seen_shared.add(arcname)
                 shared_entries.append((entry, arcname))
@@ -163,6 +174,7 @@ def write_shard_archives(data, cargo_meta, workspace, archives, specs, plan, sta
         packages = {b["package-id"] for b in binaries.values()}
         meta = {**build_meta, "non-test-binaries": {
             pkg: bins for pkg, bins in non_test.items() if pkg in packages}}
+        meta.pop("build-directory", None)
         if "build-script-out-dirs" in build_meta:
             meta["build-script-out-dirs"] = out_dirs
         payload = json.dumps({"rust-build-meta": meta, "rust-binaries": binaries}).encode()
@@ -174,11 +186,12 @@ def write_shard_archives(data, cargo_meta, workspace, archives, specs, plan, sta
                 with writers_lock:
                     writers.append(writer)
                 with tarfile.open(fileobj=writer.stdin, mode="w|", bufsize=65536, copybufsize=65536) as out:
-                    for name, content in (
-                        ("target/nextest/binaries-metadata.json", payload),
-                        ("target/nextest/cargo-metadata.json", cargo_meta),
+                    for name, content, mode in (
+                        ("target/nextest/binaries-metadata.json", payload, 0o644),
+                        ("target/nextest/cargo-metadata.json", cargo_meta, 0o664),
                     ):
                         header = tarfile.TarInfo(name)
+                        header.mode = mode
                         header.size = len(content)
                         out.addfile(header, io.BytesIO(content))
                         seen.add(name)
