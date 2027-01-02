@@ -14,6 +14,52 @@ pub use exec::{SpfreshSearchCtx, search_planned, search_spfresh};
 pub(crate) use scratch::bounded_candidate_cap;
 pub use scratch::{SearchHit, SearchParams, SearchScratch};
 
+const SMALL_FILTER_LIMIT: usize = 4;
+
+enum CandidateFilter {
+    Small([PostingListId; SMALL_FILTER_LIMIT], usize),
+    Large(model::IntHashSet<PostingListId>),
+}
+
+impl CandidateFilter {
+    fn from_slice(ids: &[PostingListId]) -> Self {
+        if ids.len() > SMALL_FILTER_LIMIT {
+            return Self::Large(ids.iter().copied().collect());
+        }
+        let mut buf = [0; SMALL_FILTER_LIMIT];
+        let mut len = 0;
+        for &id in ids {
+            if !buf[..len].contains(&id) {
+                buf[len] = id;
+                len += 1;
+            }
+        }
+        Self::Small(buf, len)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(_, len) => *len,
+            Self::Large(ids) => ids.len(),
+        }
+    }
+
+    fn remove(&mut self, id: PostingListId) -> bool {
+        match self {
+            Self::Small(_, 0) => false,
+            Self::Small(ids, len) => {
+                let Some(pos) = ids[..*len].iter().position(|&x| x == id) else {
+                    return false;
+                };
+                *len -= 1;
+                ids[pos] = ids[*len];
+                true
+            }
+            Self::Large(ids) => !ids.is_empty() && ids.remove(&id),
+        }
+    }
+}
+
 /// A validated query bound to an immutable directory (including its metric
 /// and revision). Callers can prefetch the IDs but cannot substitute a filter.
 pub struct ProbePlan<'a> {
@@ -48,24 +94,21 @@ impl<'a> SpfreshSearchCtx<'a> {
                 "nprobe and oversample must be >= 1".into(),
             ));
         }
-        let mut remaining = self
-            .candidate_lists
-            .map(|ids| ids.iter().copied().collect::<model::IntHashSet<_>>());
-        if remaining.as_ref().is_some_and(|ids| ids.is_empty()) {
-            return Ok(plan);
-        }
-        let max_eligible = remaining
-            .as_ref()
-            .map_or(dir.entries.len(), model::IntHashSet::len);
+        let mut remaining = self.candidate_lists.map(CandidateFilter::from_slice);
+        let max_eligible = match remaining.as_ref() {
+            Some(ids) if ids.len() == 0 => return Ok(plan),
+            Some(ids) => ids.len(),
+            None => dir.entries.len(),
+        };
         let mut distances = Vec::new();
         dir.select_probes(
             self.query,
             self.params.nprobe,
             max_eligible,
             &mut distances,
-            |id| remaining.as_mut().is_none_or(|ids| ids.remove(&id)),
+            |id| remaining.as_mut().is_none_or(|ids| ids.remove(id)),
         );
-        if remaining.is_some_and(|ids| !ids.is_empty()) {
+        if remaining.is_some_and(|ids| ids.len() != 0) {
             return Err(Error::InvalidArgument(
                 "candidate posting list id not found in directory".into(),
             ));
