@@ -7,7 +7,7 @@ use std::{ops::Range, sync::Arc};
 
 use model::{Error, Result, STRIPE_CHUNK_BYTES, exec::global_fanout_pool};
 
-use crate::simd;
+use crate::simd::{self, ACCUMULATE, OVERWRITE};
 
 pub(crate) const PARALLEL_STRIPE_MIN_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_STRIPE_WORKERS: usize = 4;
@@ -333,9 +333,9 @@ pub(crate) fn gf_mul_acc_slices<D: AsRef<[u8]>>(
     row: &[u8],
     range: Range<usize>,
 ) {
-    simd::gf_mul_slice(dst, &sources[0].as_ref()[range.clone()], row[0]);
+    simd::gf_mul_store::<OVERWRITE>(dst, &sources[0].as_ref()[range.clone()], row[0]);
     for (j, src) in sources.iter().enumerate().skip(1) {
-        simd::gf_mul_add(dst, &src.as_ref()[range.clone()], row[j]);
+        simd::gf_mul_store::<ACCUMULATE>(dst, &src.as_ref()[range.clone()], row[j]);
     }
 }
 
@@ -354,10 +354,10 @@ pub(crate) fn gf_mul_acc_indexed<S: AsMut<[u8]>>(
         }
         let (dst, src) = borrow_dst_src(shards, dst_idx, src_idx);
         if !initialized {
-            simd::gf_mul_slice(&mut dst[offset..end], &src[offset..end], coeff);
+            simd::gf_mul_store::<OVERWRITE>(&mut dst[offset..end], &src[offset..end], coeff);
             initialized = true;
         } else {
-            simd::gf_mul_add(&mut dst[offset..end], &src[offset..end], coeff);
+            simd::gf_mul_store::<ACCUMULATE>(&mut dst[offset..end], &src[offset..end], coeff);
         }
     }
     if !initialized {
@@ -373,10 +373,10 @@ pub(crate) fn gf_mul_acc_parity<S: AsMut<[u8]>>(
     end: usize,
 ) {
     let (dst, src) = borrow_dst_src(shards, dst_idx, 0);
-    simd::gf_mul_slice(&mut dst[offset..end], &src[offset..end], row[0]);
+    simd::gf_mul_store::<OVERWRITE>(&mut dst[offset..end], &src[offset..end], row[0]);
     for (j, &coeff) in row.iter().enumerate().skip(1) {
         let (dst, src) = borrow_dst_src(shards, dst_idx, j);
-        simd::gf_mul_add(&mut dst[offset..end], &src[offset..end], coeff);
+        simd::gf_mul_store::<ACCUMULATE>(&mut dst[offset..end], &src[offset..end], coeff);
     }
 }
 

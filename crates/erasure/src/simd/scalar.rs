@@ -16,16 +16,16 @@ pub(crate) fn xor_slices_scalar(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+/// Split-nibble table multiply; `dst` is read only when `XOR_DST` is set.
 #[inline]
-pub(super) fn gf_mul_add_table_scalar(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
+pub(super) fn gf_mul_store_scalar<const XOR_DST: bool>(
+    dst: &mut [u8],
+    src: &[u8],
+    lo: &[u8; 16],
+    hi: &[u8; 16],
+) {
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d ^= lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
-    }
-}
-
-#[inline]
-pub(super) fn gf_mul_slice_table_scalar(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
+        let p = lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
+        *d = if XOR_DST { *d ^ p } else { p };
     }
 }
